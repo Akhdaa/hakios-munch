@@ -3999,10 +3999,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	dt_prop_str(&w, "platform-name", "t8015");
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	/* made up, not a phone's own; MobileGestalt derives the UDID from it */
-	dt_prop_padded(&w, "serial-number", plat == &platform_munch ? "MCH0REDMIK40S" : "RDW00POCOX5P", 32);
-	dt_prop_padded(&w, "mlb-serial-number", plat == &platform_munch ? "MCH0REDMIK40SMLB00" : "RDW00POCOX5PMLB00", 32);
-	dt_prop_padded(&w, "model-number", "MQAC2", 32);
-	dt_prop_padded(&w, "region-info", "LL/A", 32);
+	dt_prop_padded(&w, "serial-number", plat == &platform_munch ? "G6TX31CXJCLF" : "RDW00POCOX5P", 32);
+	dt_prop_padded(&w, "mlb-serial-number", plat == &platform_munch ? "G2C8282008TJ3QLC" : "RDW00POCOX5PMLB00", 32);
+	dt_prop_padded(&w, "model-number", "MQA52", 32);
+	dt_prop_padded(&w, "region-info", "ZA/A", 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);

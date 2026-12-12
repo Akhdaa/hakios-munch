@@ -169,7 +169,7 @@ import sys
 #     has not got.
 # (Still worth knowing, and unaffected: the setup assistant is not the missing piece, since this port refuses it
 # (src/inject_sb.c forces -[SBSetupManager _setSetupRequiredReason:] to 0) -- it is not. We already ship
-# com.apple.purplebuddy.plist with SetupDone = True, MobileGestalt already answers RegionInfo = LL/A, and
+# com.apple.purplebuddy.plist with SetupDone = True, MobileGestalt already answers RegionInfo = ZA/A, and
 # a region is not a storefront. AMS has no country-to-storefront path to feed either: every countryCode
 # selector in AppleMediaServices derives the country FROM the bag (_countryCodeFromBag:), and the bag
 # cannot be fetched without a storefront -- AMSBagNetworkTask takes one as an argument. AMSDefaults holds
