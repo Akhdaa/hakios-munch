@@ -18,6 +18,7 @@
 #                      RC=<file>    etc/rc: rc.launchd (default) hands process 1 to the Darwin launchd
 #                                   after init's checks; rc.darwin runs a few Darwin programs and halts
 #                      GNSS=1        stage the X55 GNSS feeder, Location Services helper and locationd job
+#                                    (on by default for munch RAM builds; GNSS=0 leaves it out)
 #                      WIFI_AUTOJOIN=1 build the opt-in saved-network association helper
 #                      INCLUDE_WIFI_NETWORK=0 leave the saved Wi-Fi network out of this RAM image
 #                      WEATHER=1    build the opt-in local WeatherDaemon adapter
@@ -182,6 +183,10 @@ DARWIN_JOBS=${JOBS-"
 # (Count a QEMU run log with its duplicate lines removed: run-darwin.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
+# The device the image is for: the configuration's, or HAKIOS_DEVICE (a kit has no .config).
+is_munch() { [ "${HAKIOS_DEVICE:-}" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; }
+# munch: GNSS (Location Services on, the X55's GPS) is in every RAM build unless GNSS=0 is given
+if [ -z "${GNSS+x}" ] && [ -z "$FLASHBOOT" ] && is_munch; then GNSS=1; fi
 if [ "${GNSS:-0}" = 1 ] && [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.locationd[[:space:]]* ]]; then
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.locationd"
 fi
@@ -202,8 +207,6 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # (libhakios.tweaks is the tweak loader of the package manager's prefix, src/inject_tweaks.c: in
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
-# The device the image is for: the configuration's, or HAKIOS_DEVICE (a kit has no .config).
-is_munch() { [ "${HAKIOS_DEVICE:-}" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; }
 INJECT_SET=${INJECT+x}
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard
