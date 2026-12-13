@@ -494,13 +494,17 @@ rwd_format_of_metal(unsigned metal_pixel_format, uint32_t *fourcc, unsigned *byt
 	if (metal_pixel_format >= 500 && metal_pixel_format <= 629) {
 		/* Kept short enough to fit a 512-byte buffer whole: a refusal that is cut off
 		 * mid-reason is a refusal nobody can act on, which is the failure this file
-		 * exists to avoid. The three things it needs are in docs/metal.md 10.46. */
+		 * exists to avoid. (2026-12-07, R-9 G3) The road that exists now is named: 500
+		 * over a '420v'/'420f' surface is an RGBA8 copy converted from both planes when
+		 * boot-arg metal_ycbcr=1 is given, or ca_metal=1 registered the device in
+		 * backboardd (alioth_metal.m, -aliothYCbCrTextureFor:...); this import itself
+		 * still serves one plane. */
 		rwd_say(why, why_size, "pixel format %u is %s: YCbCr in TWO PLANES, and this "
-		    "import serves one. Missing: per-plane offset and row length from the kernel "
-		    "(kHakiosSurface reports only the count, HakiosGPU.cpp:849), a Gallium "
-		    "format for a biplanar Metal texture, and a YCbCr-to-RGB conversion. Refused "
-		    "whole rather than served as its luma plane, which would composite grey and "
-		    "look like a bug elsewhere", metal_pixel_format,
+		    "import serves one. Refused whole rather than served as its luma plane, which "
+		    "would composite grey and look like a bug elsewhere. 500 over a '420v'/'420f' "
+		    "surface is served as an RGBA8 copy converted from both planes with boot-arg "
+		    "metal_ycbcr=1, or with ca_metal=1 in backboardd (alioth_metal.m)",
+		    metal_pixel_format,
 		    metal_pixel_format == 500 ? "MTLPixelFormatYCBCR8_420_2P"
 					      : "one of Metal's private YCbCr formats (500-629)");
 		return -1;
@@ -585,6 +589,30 @@ rwd_import_available(void)
 	return rwd_import() != NULL;
 }
 
+/*
+ * (12-09, W9) A TEXTURE SMALLER THAN ITS SURFACE is Metal's, and it was refused here until today. Metal checks only that
+ * the descriptor is not larger (-[MTLIOAccelTexture initWithDevice:descriptor:iosurface:plane:...]: "Descriptor
+ * height*arrayLength > IOSurface height"), and Core Image counts on that: its surface cache hands a 35x35 intermediate a
+ * 64x64 surface it already has, through CIMetalTextureCreateFromPaddedIOSurface (CoreImage 0x194a37080: width and height
+ * checked against the plane's with <=, then the descriptor of the SMALL size). Every such refusal ("surface 426 is 64x64
+ * and the descriptor asks for 35x35", System Check 1.5 Pixels 12-09) left that texture nil; Core Image then bound nothing
+ * at its index and the driver left the next kernel out ("ciKernelMain reads texture 1 and 1 texture was bound") -- the
+ * blurs, sharpens and bloom of pix.ci drew nothing. The texture lies over the surface's top-left corner with the
+ * surface's own row length, which fd_resource_from_handle takes as the pitch (width x bytes <= pitch is its rule too).
+ * Said once a process, with the first sizes.
+ */
+static void
+rwd_padded_note(uint32_t id, unsigned width, unsigned height, const struct rwd_texture_shape *want)
+{
+	static int told;
+
+	if ((want->width != width || want->height != height) && !__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
+		printf("aliothdrawable: a %ux%u texture over the top-left corner of surface %u (%ux%u, MTLPixelFormat %u) -- "
+		       "a texture smaller than its surface, as Core Image's padded surfaces ask (said once)\n", want->width,
+		       want->height, id, width, height, want->pixel_format);
+	}
+}
+
 struct rwa_texture *
 rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
 			const struct rwd_texture_shape *want, struct rwd_surface *took,
@@ -634,11 +662,13 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 			    "another size");
 			return NULL;
 		}
-		if (pl.width != want->width || pl.height != want->height) {
-			rwd_say(why, why_size, "plane %lu of surface %u is %ux%u and the descriptor asks for %ux%u", plane, id,
-			    pl.width, pl.height, want->width, want->height);
+		/* (12-09, W9) no LARGER than the plane; a smaller texture lies over its top-left corner (rwd_padded_note) */
+		if (want->width > pl.width || want->height > pl.height) {
+			rwd_say(why, why_size, "plane %lu of surface %u is %ux%u and the descriptor asks for %ux%u, which is "
+			    "larger", plane, id, pl.width, pl.height, want->width, want->height);
 			return NULL;
 		}
+		rwd_padded_note(id, pl.width, pl.height, want);
 		if (pl.row_bytes % 64 != 0 || pl.row_bytes < pl.width * bpp) {
 			rwd_say(why, why_size, "plane %lu of surface %u has rows of %u bytes: freedreno takes multiples of 64 "
 			    "holding %u", plane, id, pl.row_bytes, pl.width * bpp);
@@ -693,11 +723,13 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
 		return NULL;
 	}
-	if (surface.width != want->width || surface.height != want->height) {
-		rwd_say(why, why_size, "surface %u is %ux%u and the descriptor asks for %ux%u",
+	/* (12-09, W9) no LARGER than the surface; a smaller texture lies over its top-left corner (rwd_padded_note) */
+	if (want->width > surface.width || want->height > surface.height) {
+		rwd_say(why, why_size, "surface %u is %ux%u and the descriptor asks for %ux%u, which is larger",
 		    id, surface.width, surface.height, want->width, want->height);
 		return NULL;
 	}
+	rwd_padded_note(id, surface.width, surface.height, want);
 	if (surface.pixelFormat != fourcc) {
 		rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is "
 		    "'%c%c%c%c'", id, (char)(surface.pixelFormat >> 24),

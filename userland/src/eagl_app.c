@@ -317,6 +317,9 @@ struct eagl {
 	 */
 	struct image images[1024];
 	unsigned image_count;
+	/* (2026-12-09, W10 P2e) images[] by texture name: open addressing, linear probing, the entry's index + 1 (0: empty)
+	 * -- twice the table's room, so a probe stays short (image_of) */
+	uint16_t image_slot[2048];
 	GLuint framebuffer;             /* the one bound */
 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
 	GLuint reader;                  /* a framebuffer of ours, to read a texture back */
@@ -791,15 +794,66 @@ summary(struct eagl *e)
 
 /* ---- IOSurfaces ----------------------------------------------------------------------------------- */
 
+/*
+ * (2026-12-09, W10 P2e) image_of() was a walk over every texture that stands for an IOSurface -- up to 1024, and the
+ * render server looks one up at each texture bind of a draw. Now e->image_slot finds it: a texture name's home slot,
+ * then the next ones until its entry or an empty slot. images[] itself is as before (image_new appends, image_forget
+ * moves the last entry into the hole); these three keep the index in step with it, and with nothing else -- every
+ * change of images[] goes through image_new and image_forget, and the context starts zeroed (calloc).
+ */
+#define IMAGE_SLOTS (sizeof(((struct eagl *)0)->image_slot) / sizeof(((struct eagl *)0)->image_slot[0]))
+_Static_assert((IMAGE_SLOTS & (IMAGE_SLOTS - 1)) == 0 && IMAGE_SLOTS >= 2 * sizeof(((struct eagl *)0)->images) /
+    sizeof(((struct eagl *)0)->images[0]) && IMAGE_SLOTS <= 65536, "image_slot: a power of two, twice images[]");
+
+static unsigned
+image_home(GLuint texture)
+{
+	return (unsigned)((texture * 2654435761u) >> 16) & (IMAGE_SLOTS - 1);
+}
+
+/* the slot holding `texture`'s entry, or the empty slot where it would go */
+static unsigned
+image_probe(const struct eagl *e, GLuint texture)
+{
+	unsigned s = image_home(texture);
+
+	while (e->image_slot[s] != 0 && e->images[e->image_slot[s] - 1].texture != texture) {
+		s = (s + 1) & (IMAGE_SLOTS - 1);
+	}
+	return s;
+}
+
+/* `texture`'s entry out of the index (it must be in it), the entries after it moved back so that none is behind a
+ * hole on its way from its home slot (Knuth's deletion for linear probing) */
+static void
+image_unindex(struct eagl *e, GLuint texture)
+{
+	unsigned hole = image_probe(e, texture), s = hole;
+
+	e->image_slot[hole] = 0;
+	for (;;) {
+		s = (s + 1) & (IMAGE_SLOTS - 1);
+		if (e->image_slot[s] == 0) {
+			return;
+		}
+		unsigned home = image_home(e->images[e->image_slot[s] - 1].texture);
+
+		/* (stays where it is when its home lies cyclically in (hole, s]) */
+		if (hole <= s ? (hole < home && home <= s) : (hole < home || home <= s)) {
+			continue;
+		}
+		e->image_slot[hole] = e->image_slot[s];
+		e->image_slot[s] = 0;
+		hole = s;
+	}
+}
+
 static struct image *
 image_of(struct eagl *e, GLuint texture)
 {
-	for (unsigned i = 0; i < e->image_count; i++) {
-		if (e->images[i].texture == texture) {
-			return &e->images[i];
-		}
-	}
-	return NULL;
+	unsigned s = image_probe(e, texture);
+
+	return e->image_slot[s] != 0 ? &e->images[e->image_slot[s] - 1] : NULL;
 }
 
 static struct image *
@@ -812,6 +866,7 @@ image_new(struct eagl *e, GLuint texture, IOSurfaceRef surface)
 			say("hakios-gl: more textures with IOSurfaces than there is room for\n");
 			return NULL;
 		}
+		e->image_slot[image_probe(e, texture)] = (uint16_t)(e->image_count + 1);   /* (W10 P2e: the index) */
 		image = &e->images[e->image_count++];
 	} else {
 		if (image->mirror != 0) {
@@ -835,7 +890,12 @@ image_forget(struct eagl *e, GLuint texture)
 			glDeleteTextures(1, &image->mirror);
 		}
 		CFRelease(image->surface);
+		/* (W10 P2e) out of the index, and the last entry -- moved into the hole -- found at its new place */
+		image_unindex(e, texture);
 		*image = e->images[--e->image_count];
+		if (image != &e->images[e->image_count]) {
+			e->image_slot[image_probe(e, image->texture)] = (uint16_t)(image - e->images + 1);
+		}
 	}
 }
 
@@ -1456,6 +1516,7 @@ frame_end(struct eagl *e, bool finished)
 	after = now_us();
 	e->in_frame = false;
 	e->frames++;
+	hakios_gl_frame_done();         /* (W11: the library's frame ends -- gl_flush_why, gl_reopen_sysmem; else nothing) */
 	if (latency_lines) {
 		/* "tl: g FRAME began US ended US DRAWS": microseconds of mach_absolute_time (tools/latency.py) */
 		say("tl: g %u began %llu ended %llu %u\n", e->frames, e->began, after, e->draws);
@@ -7170,7 +7231,8 @@ install(bool application)
 	}
 	/* the kernel's boot-args are where a run is told things */
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		drawn_seed = strstr(arguments, "gl_drawn_seed=1") != NULL;      /* (11-19: seed_drawn()) */
+		/* (11-19: seed_drawn(); 12-02: on unless =0, the daily line's) */
+		drawn_seed = strstr(arguments, "gl_drawn_seed=0") == NULL;
 		probe_on = !app_role && strstr(arguments, "glprobe=1") != NULL; /* (11-20: probe_poll()) */
 		if (probe_on) {
 			say("hakios-gl: glprobe=1: %s/go is looked for every 30 frames\n", PROBE_DIR);
@@ -7268,7 +7330,7 @@ install(bool application)
 			}
 		}
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
-		wrap_once = strstr(arguments, "gl_wrap_once=1") != NULL;
+		wrap_once = strstr(arguments, "gl_wrap_once=0") == NULL;      /* (2026-11-26, 精简) on unless =0 */
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		early_flush = strstr(arguments, "glearly=1") != NULL;
 		copy_targets = strstr(arguments, "gltargetcopy=1") != NULL;
