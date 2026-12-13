@@ -1031,6 +1031,30 @@ space_off(void)
  */
 static uint32_t space_users;
 
+/* (munch) The call mailbox: 128 KB of contiguous physical memory. The DSP reaches it through our SMMU page tables and the
+ * X55 through its own window, so below 4 GB and size-aligned are preferred, not required: each try relaxes one. */
+static unsigned voice_mailbox_tier;
+static kern_return_t
+voice_mailbox_take(vm_offset_t *out)
+{
+	const struct { ppnum_t max; ppnum_t align; } tries[] = {
+		{ (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1), (HAKIOS_VOICE_MAILBOX_BYTES >> PAGE_SHIFT) - 1 },
+		{ (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1), 0 },
+		{ 0, 0 },
+	};
+	kern_return_t kr = KERN_NO_SPACE;
+	for (unsigned i = 0; i < sizeof(tries) / sizeof(tries[0]); i++) {
+		kr = kmem_alloc_contig(kernel_map, out, HAKIOS_VOICE_MAILBOX_BYTES, PAGE_MASK, tries[i].max, tries[i].align,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+		if (kr == KERN_SUCCESS) {
+			voice_mailbox_tier = i + 1;
+			return kr;
+		}
+	}
+	*out = 0;
+	return kr;
+}
+
 static bool
 shared_get(unsigned user)
 {
@@ -1098,6 +1122,31 @@ hakios_audio_dsp_memory_put(void)
 	lck_mtx_unlock(&hakios_smmu_lock);
 }
 
+/* (munch) A mailbox taken after the SMMU context was set up: add its entries to our third-level table, as space_on()
+ * does for one taken at start, and make the SMMU forget what it cached. hakios_smmu_lock held. */
+static void
+voice_mailbox_late_map(void)
+{
+	if (space.passed || !space.on || space.tables == 0 || voice_mailbox == 0) {
+		return;
+	}
+	uint64_t *third = (uint64_t *)(space.tables + 8192);
+	uint64_t physical = kvtophys(voice_mailbox);
+	for (unsigned page = 0; page < HAKIOS_VOICE_MAILBOX_BYTES / 4096; page++) {
+		third[(VOICE_MAILBOX_IOVA >> 12 & 0x1ff) + page] = (physical + 4096 * page) | AUDIO_PTE;
+	}
+	for (vm_offset_t line = space.tables + 8192; line < space.tables + 3 * 4096; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy");
+	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, space.context);
+	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1 && ms < 100; ms++) {
+		sleep_ms(1);
+	}
+	say("sound: the voice mailbox is mapped for the DSP at %#llx\n", (unsigned long long)VOICE_MAILBOX_IOVA);
+}
+
 /* dekefake/hackios-op8pro 37f3812 (APSL 2.0): the X55 and ADSP share a
  * physically contiguous mailbox. Pin the existing audio SMMU context.
  */
@@ -1105,7 +1154,23 @@ bool
 hakios_audio_voice_mailbox(uintptr_t *memory, uint64_t *dsp_address)
 {
 	lck_mtx_lock(&hakios_smmu_lock);
-	bool ok = voice_mailbox != 0 && shared_get(2);
+	/* (munch) the start-up reservation can be missing; take the mailbox here once, below 4 GB, aligned to its size */
+	static bool voice_mailbox_late, voice_mailbox_said;
+	if (voice_mailbox == 0 && !voice_mailbox_late) {
+		voice_mailbox_late = true;
+		kern_return_t kr = voice_mailbox_take(&voice_mailbox);
+		say("sound: voice mailbox was not reserved at start; taken now: %d (kr %d, try %u, physical %#llx)\n",
+		    voice_mailbox != 0, kr, voice_mailbox_tier, voice_mailbox ? (unsigned long long)kvtophys(voice_mailbox) : 0ull);
+		if (voice_mailbox != 0) {
+			voice_mailbox_late_map();
+		}
+	}
+	const bool have_mailbox = voice_mailbox != 0;
+	bool ok = have_mailbox && shared_get(2);
+	if (!ok && !voice_mailbox_said) {
+		voice_mailbox_said = true;
+		say("sound: voice mailbox refused: mailbox %d, DSP space users %#x\n", have_mailbox, space_users);
+	}
 
 	if (ok) {
 		*memory = voice_mailbox;
@@ -2233,11 +2298,11 @@ sound_reserve(void)
 	PE_parse_boot_argn("voice_audio", &stage, sizeof(stage));
 	char flash_root[32];
 	if (((voice == 1 && audio == 1) || (stage >= 1 && stage <= 3)) && !PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root)) &&
-	    kmem_alloc_contig(kernel_map, &voice_mailbox, HAKIOS_VOICE_MAILBOX_BYTES,
-	    PAGE_MASK, (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1),
-	    (HAKIOS_VOICE_MAILBOX_BYTES >> PAGE_SHIFT) - 1, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	    voice_mailbox_take(&voice_mailbox) != KERN_SUCCESS) {
 		voice_mailbox = 0;
+	}
+	if (((voice == 1 && audio == 1) || (stage >= 1 && stage <= 3))) {
+		printf("sound: voice mailbox reserved at start: %d\n", voice_mailbox != 0);
 	}
 	if (voice_mailbox != 0 && voice == 1 && audio == 1 && kmem_alloc_contig(kernel_map, &voice_work, VOICE_WORK_BYTES,
 	    PAGE_MASK, (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1), 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,

@@ -1925,13 +1925,31 @@ input_thread(__unused void *arg)
 					/* (2026-12-06, prox=1) something is near the screen -- a pocket, a face: the tap does not wake */
 					say("hakios: input: a tap with the display off, but something is near (proximity, raw %d): no wake\n", raw);
 				} else if (tap) {
-					struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN,
-					    .finger = HAKIOS_BUTTON_LOCK };
+					/*
+					 * (2026-12-13, the owner: a double tap, not one) munch wakes on a second tap within 500 ms and
+					 * 8 % of the screen of the first, as the kernel's touch_wake=2 does; a lone tap only arms it.
+					 */
+					static uint64_t last_tap_us;
+					static uint32_t last_tap_x, last_tap_y;
+					uint64_t now_us = micros(t.time);
+					bool second = last_tap_us != 0 && now_us - last_tap_us <= 500000 &&
+					    (t.x > last_tap_x ? t.x - last_tap_x : last_tap_x - t.x) < 65535 * 8 / 100 &&
+					    (t.y > last_tap_y ? t.y - last_tap_y : last_tap_y - t.y) < 65535 * 8 / 100;
 
-					say("hakios: input: a tap with the display off and Tap to Wake on: the lock button for it\n");
-					send_button(buttons, &press);
-					press.type = HAKIOS_BUTTON_UP;
-					send_button(buttons, &press);
+					if (!second) {
+						last_tap_us = now_us;
+						last_tap_x = t.x;
+						last_tap_y = t.y;
+					} else {
+						struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN,
+						    .finger = HAKIOS_BUTTON_LOCK };
+
+						last_tap_us = 0;
+						say("hakios: input: a double tap with the display off and Tap to Wake on: the lock button for it\n");
+						send_button(buttons, &press);
+						press.type = HAKIOS_BUTTON_UP;
+						send_button(buttons, &press);
+					}
 				}
 			} else if (t.type == HAKIOS_TOUCH_MOVE &&
 			    ((t.x > wake_down[f].x ? t.x - wake_down[f].x : wake_down[f].x - t.x) >= 65535 * 3 / 100 ||

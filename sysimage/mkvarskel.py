@@ -33,6 +33,14 @@ EXTRA = [   # path, mode, uid, gid
     ('/private/var/mobile/Library/Caches', 0o755, 501, 501),
     ('/private/var/mobile/Library/Preferences', 0o755, 501, 501),
     ('/private/var/mobile/Library/Logs', 0o755, 501, 501),
+    # CommCenter (_wireless, 25) sets a SIM's carrier bundle up here: links, overrides, country bundles. Without
+    # them the match ends in kSetupError and the APN stays empty (munch run 10, 2026-12-13).
+    ('/private/var/mobile/Library/Carrier Bundles', 0o775, 25, 501),
+    ('/private/var/mobile/Library/Carrier Bundles/iPhone', 0o775, 25, 501),
+    ('/private/var/mobile/Library/Carrier Bundles/BundleLinks', 0o775, 25, 501),
+    ('/private/var/mobile/Library/Carrier Bundles/Overlay', 0o775, 25, 501),
+    ('/private/var/mobile/Library/CountryBundles', 0o775, 25, 501),
+    ('/private/var/mobile/Library/CountryBundles/iPhone', 0o775, 25, 501),
     ('/private/var/root/Library/Caches', 0o700, 0, 0),
     ('/private/var/root/Library/Preferences', 0o700, 0, 0),
     ('/private/var/root/Library/Logs', 0o700, 0, 0),

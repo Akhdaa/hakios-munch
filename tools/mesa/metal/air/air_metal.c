@@ -141,7 +141,16 @@ struct rwa_device {
       struct pipe_sampler_view *views[RWA_MAX_TEXTURES];
       void *samplers[RWA_MAX_TEXTURES];
       unsigned num_views, num_samplers;
+      /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: the images too (the context holds a reference on each one's
+       * resource, so a destroyed texture's resource cannot come back at the same address while it is kept) */
+      struct pipe_image_view images[RWA_MAX_TEXTURES];
+      unsigned num_images;
    } kept[2];
+
+   /* (12-09) SOFTWARE SCREENS ONLY: the samplers bind_stage last bound for a fragment stage, which a draw's
+    * framebuffer-fetch copies bind again from unit 0 with theirs after them -- the draw module's polygon-stipple
+    * stage wraps softpipe's bind_sampler_states and asserts that every bind starts at 0 */
+   void *sw_frag_samplers[RWA_MAX_TEXTURES];
 
    /* (the K40's, 11-16) rwa_device_set_lock: the caller's lock around every call into this library, let go while a
     * module is translated (AIR -> NIR touches no Gallium state and keeps none of its own) and, from 11-17, while a render
@@ -215,7 +224,86 @@ struct rwa_device {
     * construction: a buffer joins only when something is encoded into it.
     */
    struct rwa_buffer *encoded;
+
+   /* (2026-12-09, W10 P0.3) what draws and dispatches bound, RWA_BC_* (air_metal.h rwa_device_bind_counts) */
+   uint64_t bind_counts[RWA_BIND_COUNTS];
+
+   /* (2026-12-09, W10 P0.3) WHAT THE CONTEXT HOLDS for a draw's fragment [0] and vertex [1] stage, as this library
+    * last bound it: each constant buffer slot's resource, offset and size (res NULL: not known, or a copy -- a copy is
+    * never the same twice), the shader buffers, and the vertex buffers. A bind can then be told to be the same as
+    * what is there: counted (bind_counts), and with HAKIOS_METAL_BIND_FILTER=1 not made again (P2c).
+    *
+    * Why a pointer here cannot be a NEW resource at an old one's address: Gallium holds a reference on whatever is
+    * bound (util_copy_constant_buffer, fd_set_shader_buffers, util_set_vertex_buffers_mask), and this library never
+    * unbinds a buffer slot after a draw (struct rwa_bound), so a resource named here is alive for as long as it is
+    * named. Forgotten -- every entry unknown again -- wherever anything else binds or unbinds those slots
+    * (held_forget: a pipeline destroyed, a software screen's constant data, the device closed). freedreno's own
+    * blitter puts back what it saved (fd_blitter_pipe_end), and a new batch makes freedreno track every binding
+    * again by itself (fd_context_batch: fd_context_all_dirty), so neither leaves this record wrong. */
+   struct {
+      struct rwa_held_cb {
+         struct pipe_resource *res;
+         unsigned offset, size;
+      } cb[PIPE_MAX_CONSTANT_BUFFERS];
+      struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
+      unsigned num_ssbo, sb_writable;
+      bool sb_known;
+   } held[2];
+   struct pipe_vertex_buffer held_vb[PIPE_MAX_ATTRIBS];
+   unsigned held_nvb;
+   bool held_vb_known;
+
+   /* (2026-12-09, W10 P2b) HAKIOS_METAL_UBO_RANGE=1: a constant buffer served by a copy is copied only up to the
+    * stage's last read of it (ubo_read_ends), where the stage's loads say how far that is (device_switches) */
+   bool ubo_range;
+
+   /* (2026-12-09, W10 P2c) HAKIOS_METAL_BIND_FILTER=1: a draw's constant, shader and vertex buffer binds that are the
+    * same as what the context holds (rwa_device.held) are not made again -- each made freedreno mark its state dirty,
+    * re-emit it and track the buffer in the batch again (fd_set_constant_buffer, fd_set_shader_buffers,
+    * fd_set_vertex_buffers). The views and samplers are filtered already (rwa_device.kept, 11-16). */
+   bool bind_filter;
+
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: a draw does again only what can differ from the draw before it.
+    *   - lean_att: the attachments' checks (rwa_render_draw), skipped for the same pipeline, attachments, tile mask
+    *     and lean_gen as the last draw that passed them;
+    *   - lean_check[stage]: check_bindings, skipped when every resource the stage declares is bound to the same object
+    *     (an argument buffer's member: the same set buffer at the same offset) as at the last pass with the same
+    *     lean_gen -- the direct buffers' offsets, which change from draw to draw, checked again each time
+    *     (check_direct_buffer);
+    *   - lean_scissor: the scissor set only when it differs from what was set (freedreno marks it dirty at every set
+    *     and rebuilds its state group);
+    *   - kept[].images: a keep_bound draw's images left bound like its views and bound only where they differ;
+    *   - argbuf_member: one lookup of the encoding instead of two, moved to the front of its buffer's list (the next
+    *     draw finds it first), and the message's name formatted only when a check fails.
+    * lean_gen: what a skipped check saw may only change through a destroy (an address may come back as a new object)
+    * or an argument-buffer encoding (a record changes), and each of those adds one -- unconditionally, it is cheap. */
+   bool draw_lean;
+   uint64_t lean_gen;
+   struct {
+      uint64_t gen;               /* lean_gen when stored; 0: nothing stored */
+      const struct rwa_render *render;
+      struct rwa_texture *color[PIPE_MAX_COLOR_BUFS], *depth;
+      unsigned color_count, tile_mask, w, h;
+   } lean_att;
+   struct rwa_lean_check {
+      uint64_t gen;
+      const struct air_shader_info *info;
+      unsigned n;
+      const void *key[3 * 32];    /* per resource: the object(s) it resolved to (lean_check_key) */
+   } lean_check[2];
+   struct pipe_scissor_state lean_scissor;
+   bool lean_scissor_set;
 };
+
+/* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
+static void
+held_forget(struct rwa_device *device)
+{
+   memset(device->held, 0, sizeof(device->held));
+   memset(device->held_vb, 0, sizeof(device->held_vb));
+   device->held_nvb = 0;
+   device->held_vb_known = false;
+}
 
 /*
  * WHAT AN MTLArgumentEncoder LEAVES BEHIND, which is a record and not bytes.
@@ -430,6 +518,9 @@ struct rwa_compute {
       void *cso;
       unsigned block[3];
       unsigned shared[AIR_TG_BUFFERS];  /* the threadgroup buffers' lengths it was compiled with */
+      /* (2026-12-09, W10 P2b) how far this state reads each constant buffer slot (ubo_read_ends, with
+       * HAKIOS_METAL_UBO_RANGE): its own, as the block size baked in may fold an offset */
+      unsigned ubo_end[PIPE_MAX_CONSTANT_BUFFERS];
    } states[RWA_COMPUTE_STATES];
    unsigned next_state;           /* the entry made next once all are taken */
 };
@@ -495,13 +586,1129 @@ compute_cap(struct pipe_screen *screen, enum pipe_compute_cap cap, uint64_t *out
    return true;
 }
 
+/* ---------------------------------------------------------------------------------------
+ * SOFTPIPE ONLY (12-09, W9 A1a: the PC's test bench, work/wsl/metal-softpipe-check.sh).
+ *
+ * softpipe takes NIR through nir_to_tgsi, and TGSI lacks several things the frontend emits: 8- and
+ * 16-bit values, irem, ffma, demote, framebuffer fetch, load_constant and scratch. Each of these
+ * killed the process making or running the pipeline -- 542 of the bench's 674 functions on 12-09 --
+ * and none of them is a fault of the translation. The passes below take them out on a SOFTWARE
+ * screen only: finalize_for_gallium runs them when the screen is softpipe and never on freedreno,
+ * so the phone's NIR and everything ir3 is handed are what they were. Ported from upstream and
+ * adapted to Mesa 25.0's NIR (def->parent_instr for nir_def_instr, nir_metadata_preserve for
+ * nir_progress, nir_def_rewrite_uses_after's third argument).
+ */
+
+/* the constant buffer a load of the shader's constant data becomes (constant_data_to_ubo): past
+ * Metal's 31 buffer indices (upstream's nir_air.h AIR_CONSTANT_DATA_UBO) -- softpipe's */
+#define RWA_SW_CONSTANT_UBO 31
+/* (12-09, W9 A4) llvmpipe keeps 16 constant buffers (LP_MAX_TGSI_CONST_BUFFERS) and asserts at 31
+ * (llvmpipe_set_constant_buffer): there the constant data goes just past the shader's own (sw_constant_ubo) */
+#define RWA_LP_CONSTANT_UBOS 16
+
+/* (12-09, W9 A4) which software screen: softpipe takes NIR through nir_to_tgsi (TGSI), llvmpipe -- the sweep's
+ * renderer for subgroup code, which TGSI has no instructions for -- through its own NIR backend (gallivm) */
+static bool
+screen_is_softpipe(struct pipe_screen *screen)
+{
+   return !strcmp(screen->get_name(screen), "softpipe");
+}
+
+static bool
+screen_is_llvmpipe(struct pipe_screen *screen)
+{
+   return !strncmp(screen->get_name(screen), "llvmpipe", 8);   /* "llvmpipe (LLVM 19.1.7, 256 bits)" */
+}
+
+/* the constant buffer index a shader's constant data is read from on a software screen: softpipe's 31, or on
+ * llvmpipe the first index past the shader's own constant buffers (Metal's [[buffer(n)]] are the indices, so
+ * num_ubos is one past the highest), at most its last. The same answer for a translated shader and for the clone
+ * the driver is given, which is lowered before anything changes its num_ubos (finalize_for_gallium). */
+static unsigned
+sw_constant_ubo(struct pipe_screen *screen, const nir_shader *nir)
+{
+   if (!screen_is_llvmpipe(screen))
+      return RWA_SW_CONSTANT_UBO;
+   return MIN2(nir->info.num_ubos, RWA_LP_CONSTANT_UBOS - 1);
+}
+/* the units a framebuffer fetch's copies are read from (sw_fbfetch_instr), past the textures this
+ * library binds */
+#define RWA_FBFETCH_UNIT RWA_MAX_TEXTURES
+
+static bool
+sw_progress(nir_function_impl *impl, bool progress, nir_metadata preserved)
+{
+   nir_metadata_preserve(impl, progress ? preserved : nir_metadata_all);
+   return progress;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: lp_split_ffma (components/metal/tools/mesa/air/air_metal.c
+ * 401-416). TGSI's MAD is not a fused multiply-add, and nir_to_tgsi has no case for ffma ("Unknown NIR opcode:
+ * ffma"): split. The fused and the unfused results differ by a rounding. */
+static bool
+lp_split_ffma(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   (void)data;
+   if (alu->op != nir_op_ffma)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned n = alu->def.num_components;
+   nir_def *r = nir_fadd(b, nir_fmul(b, nir_mov_alu(b, alu->src[0], n), nir_mov_alu(b, alu->src[1], n)),
+                         nir_mov_alu(b, alu->src[2], n));
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_lower_irem (air_metal.c 418-432). TGSI has IDIV and a MOD
+ * nir_to_tgsi gives imod, and no case for irem ("Unknown NIR opcode: irem"). a - (a / b) * b, the quotient truncated
+ * toward zero as IDIV's is, is irem's own definition (the sign of the dividend). */
+static bool
+sw_lower_irem(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   (void)data;
+   if (alu->op != nir_op_irem)
+      return false;
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned n = alu->def.num_components;
+   nir_def *x = nir_mov_alu(b, alu->src[0], n), *y = nir_mov_alu(b, alu->src[1], n);
+   nir_def_replace(&alu->def, nir_isub(b, x, nir_imul(b, nir_idiv(b, x, y), y)));
+   return true;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: widen_16bit and its helpers w16_read_as_int, w16_is_int,
+ * w16_quantize, w16_sext, w16_load, w16_type32 (air_metal.c 434-808).
+ *
+ * TGSI has no 8- or 16-bit registers: a half that reaches it is "Unknown NIR opcode: f2f16" and an abort, a byte
+ * loaded from a constant buffer an assertion in ntt_emit_load_ubo, a 16-bit texture result "unknown texture type".
+ * So every narrow value is widened:
+ *
+ *   a half becomes the float32 holding the same number, and f2f16 rounds to half exactly (through
+ *   pack_half_2x16 and back, which TGSI has as PK2H and UP2H);
+ *   an 8- or 16-bit integer becomes the 32-bit one zero-extended, masked again after the operations that
+ *   can carry past its width, and sign-extended for the operations that read a sign;
+ *   a narrow load from a constant or device buffer becomes the 32-bit words around it, the bytes or
+ *   halves taken out of them;
+ *   textures and images say float32 or (u)int32 where they said the 16-bit type (I/O variables are
+ *   software_widen_io's, which runs first).
+ *
+ * Whether a 16-bit value is a half or an integer is what made it (an ALU op's output type) or, for a
+ * load, a constant, a phi or a select, what reads it; an 8-bit one is an integer.
+ */
+static int w16_made_kind(nir_def *def, unsigned depth);
+
+static bool
+w16_read_as_int(nir_def *def, unsigned depth)
+{
+   nir_foreach_use(src, def) {
+      nir_instr *use = nir_src_parent_instr(src);
+      if (use->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(use);
+         const nir_op_info *info = &nir_op_infos[alu->op];
+         for (unsigned i = 0; i < info->num_inputs; i++) {
+            if (&alu->src[i].src != src)
+               continue;
+            /* (the K40's) mov, vecN and bcsel's two values first: in Mesa 25.0 their inputs are typed uint,
+             * so the test below called every half they gather an integer -- k_gradient16's 0.5h and 1.0h
+             * in its half4 store were stored as the integers 0x3800 and 0x3c00 */
+            /* (12-09, W9 A4) and what the other values they gather are, first: a constant beside a half is a
+             * half (w16_made_kind) */
+            if (nir_op_is_vec_or_mov(alu->op) || (alu->op == nir_op_bcsel && i > 0)) {
+               int k = depth < 4 && alu->def.bit_size == def->bit_size ? w16_made_kind(&alu->def, depth + 1) : -1;
+               if (k >= 0)
+                  return k;
+               return depth < 4 && alu->def.bit_size == def->bit_size && w16_read_as_int(&alu->def, depth + 1);
+            }
+            nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
+            if (base == nir_type_int || base == nir_type_uint)
+               return true;
+            if (base == nir_type_float)
+               return false;
+            /* mov, vecN, bcsel's two values: what reads those decides */
+            if (depth < 4 && alu->def.bit_size == def->bit_size)
+               return w16_read_as_int(&alu->def, depth + 1);
+         }
+      } else if (use->type == nir_instr_type_phi && depth < 4) {
+         int k = w16_made_kind(&nir_instr_as_phi(use)->def, depth + 1);   /* (12-09: its other values, first) */
+         if (k >= 0)
+            return k;
+         return w16_read_as_int(&nir_instr_as_phi(use)->def, depth + 1);
+      } else if (use->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         if (nir_intrinsic_has_src_type(intr)) {
+            nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+            return base == nir_type_int || base == nir_type_uint;
+         }
+      }
+   }
+   return false;
+}
+
+/* (12-09, W9 A4) what MADE a 16-bit value, when that says its kind: 1 an integer, 0 a half, -1 nothing typed --
+ * looking through mov, vecN, bcsel's two values and phis to what they gather (Mesa 25.0 types mov's and vecN's
+ * output uint, so read directly every vector of halves was an "integer": Espresso's half4 store packed the float32
+ * of each half's number as its bits, and wrote zeros) */
+static int
+w16_made_kind(nir_def *def, unsigned depth)
+{
+   nir_instr *p = def->parent_instr;
+   if (p->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(p);
+      if (nir_op_is_vec_or_mov(alu->op) || alu->op == nir_op_bcsel) {
+         for (unsigned i = alu->op == nir_op_bcsel ? 1 : 0; depth < 4 && i < nir_op_infos[alu->op].num_inputs; i++) {
+            int k = w16_made_kind(alu->src[i].src.ssa, depth + 1);
+            if (k >= 0)
+               return k;
+         }
+         return -1;
+      }
+      /* a half of a word (unpack_32_2x16_split_*): its bits or the half they are, as its readers say -- widen_16bit
+       * makes it whichever they read, and its uint16 output type says nothing */
+      if (alu->op == nir_op_unpack_32_2x16_split_x || alu->op == nir_op_unpack_32_2x16_split_y)
+         return -1;
+      nir_alu_type base = nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type);
+      return base == nir_type_int || base == nir_type_uint ? 1 : base == nir_type_float ? 0 : -1;
+   }
+   if (p->type == nir_instr_type_tex) {
+      nir_alu_type base = nir_alu_type_get_base_type(nir_instr_as_tex(p)->dest_type);
+      return base == nir_type_int || base == nir_type_uint ? 1 : 0;
+   }
+   if (p->type == nir_instr_type_phi && depth < 4) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(p)) {
+         int k = w16_made_kind(src->src.ssa, depth + 1);
+         if (k >= 0)
+            return k;
+      }
+   }
+   return -1;
+}
+
+static bool
+w16_is_int(nir_def *def)
+{
+   if (def->bit_size == 8)
+      return true;
+   /* what made it, where that is typed; else what reads it (a load, a constant, a phi of those) */
+   int k = w16_made_kind(def, 0);
+   if (k >= 0)
+      return k;
+   return w16_read_as_int(def, 0);
+}
+
+/* x (a float32) rounded to the nearest half and back, per component */
+static nir_def *
+w16_quantize(nir_builder *b, nir_def *x)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++) {
+      nir_def *packed = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), nir_imm_float(b, 0)));
+      c[i] = nir_channel(b, nir_unpack_half_2x16(b, packed), 0);
+   }
+   return nir_vec(b, c, x->num_components);
+}
+
+/* (12-09, W9 A4) a widened half (the float32 of its number) as the 16 bits of the half, zero-extended, per
+ * component -- and the other way, a widened 16-bit integer's bits as the half they are */
+static nir_def *
+w16_half_bits(nir_builder *b, nir_def *x)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++)
+      c[i] = nir_iand_imm(b, nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), nir_imm_float(b, 0))), 0xffff);
+   return nir_vec(b, c, x->num_components);
+}
+
+static nir_def *
+w16_bits_half(nir_builder *b, nir_def *x)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++)
+      c[i] = nir_channel(b, nir_unpack_half_2x16(b, nir_iand_imm(b, nir_channel(b, x, i), 0xffff)), 0);
+   return nir_vec(b, c, x->num_components);
+}
+
+/* a widened BITS-bit integer, sign-extended to 32 */
+static nir_def *
+w16_sext(nir_builder *b, nir_def *x, unsigned bits)
+{
+   return nir_ishr_imm(b, nir_ishl_imm(b, x, 32 - bits), 32 - bits);
+}
+
+/* a narrow load of N components from a constant or device buffer, as 32-bit words */
+static nir_def *
+w16_load(nir_builder *b, nir_intrinsic_instr *intr, bool as_int)
+{
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   nir_def *index = intr->src[0].ssa, *offset = intr->src[1].ssa;
+   unsigned bytes = intr->def.bit_size / 8;
+   for (unsigned i = 0; i < intr->def.num_components; i++) {
+      nir_def *byte = nir_iadd_imm(b, offset, bytes * i);
+      nir_def *at = nir_iand_imm(b, byte, ~3u);
+      nir_def *word = intr->intrinsic == nir_intrinsic_load_ubo
+                         ? nir_load_ubo(b, 1, 32, index, at, .align_mul = 4, .range = ~0u)
+                         : nir_load_ssbo(b, 1, 32, index, at, .align_mul = 4);
+      nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, byte, bytes == 1 ? 3 : 2), 8);
+      nir_def *v = nir_iand_imm(b, nir_ushr(b, word, shift), BITFIELD_MASK(intr->def.bit_size));
+      c[i] = as_int ? v : nir_channel(b, nir_unpack_half_2x16(b, v), 0);
+   }
+   return nir_vec(b, c, intr->def.num_components);
+}
+
+/* (12-09) widen_16bit's record of a def it put in place of a narrow one: width | 0x100 for an integer, 0 for none */
+static unsigned
+w16_carried(struct hash_table *t, nir_def *d)
+{
+   struct hash_entry *e = _mesa_hash_table_search(t, d);
+   return e ? (unsigned)(uintptr_t)e->data : 0;
+}
+
+static nir_alu_type
+w16_type32(nir_alu_type t)
+{
+   unsigned size = nir_alu_type_get_type_size(t);
+   return size == 8 || size == 16 ? nir_alu_type_get_base_type(t) | 32 : t;
+}
+
+static bool
+widen_16bit(nir_shader *nir)
+{
+   bool any = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool progress = false;
+      nir_index_ssa_defs(impl);
+      /* what everything was, before anything changes: the narrow width (0 for none), and whether
+       * the value is an integer (indexed by the defs there were: what this pass makes is 32 bits
+       * and past the end) */
+      unsigned known = impl->ssa_alloc;
+      uint8_t *width = rzalloc_array(NULL, uint8_t, known + 1);
+      BITSET_WORD *is_int = rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc));
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def && (def->bit_size == 8 || def->bit_size == 16)) {
+               width[def->index] = def->bit_size;
+               if (w16_is_int(def))
+                  BITSET_SET(is_int, def->index);
+            }
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+#define WIDTH(s) ((s)->index < known ? width[(s)->index] : 0)
+      /* (12-09, W9 A4) and for the reinterpretation below only: the width and kind of a def this pass put in
+       * place of a narrow one (an f2f16 rounded through pack_half_2x16, a narrow load as its word's bits, a
+       * constant, a sum masked again) -- the uses of the narrow def read that one now. (WIDTH stays what it
+       * was, 0 for those: the rest of the pass is unchanged.) */
+      struct hash_table *carried = _mesa_pointer_hash_table_create(NULL);
+#define CARRY(d, w, i) _mesa_hash_table_insert(carried, (d), (void *)(uintptr_t)((w) | ((i) ? 0x100u : 0)))
+#define NARROW(s) ((s)->index < known ? width[(s)->index] | (BITSET_TEST(is_int, (s)->index) ? 0x100u : 0) \
+                                      : w16_carried(carried, (s)))
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            unsigned dw = def && (def->bit_size == 8 || def->bit_size == 16) ? def->bit_size : 0;
+
+            switch (instr->type) {
+            case nir_instr_type_alu: {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               const nir_op_info *info = &nir_op_infos[alu->op];
+               /* (12-09, W9 A4) a 16-bit value read as the OTHER kind of number -- a half's bits read by an
+                * integer operation (u2u32, a shift, a mask: what nir_lower_mem_access_bit_sizes makes of a half
+                * stored into a dword, and LLVM's bitcast of a half to an i16), or an integer's bits read as a
+                * half -- converted to what the reader takes: widened, a half is the float32 of its number and an
+                * integer its value, which are not the same 32 bits. Espresso's float-to-half converts and the
+                * tessellation-factor kernels stored the float32's own bits (0xC0600000 for -3.5h) over both halves
+                * of the word. (Not for mov, vecN and bcsel's values, which carry either kind and whose readers
+                * decide, nor for pack_32_2x16_split, which takes each half by its kind below.) */
+               if (!nir_op_is_vec_or_mov(alu->op) && alu->op != nir_op_pack_32_2x16_split) {
+                  b.cursor = nir_before_instr(instr);
+                  for (unsigned i = 0; i < info->num_inputs; i++) {
+                     nir_def *s = alu->src[i].src.ssa;
+                     unsigned k = NARROW(s);
+                     if ((k & 0xff) != 16 || (alu->op == nir_op_bcsel && i > 0))
+                        continue;
+                     nir_alu_type base = nir_alu_type_get_base_type(info->input_types[i]);
+                     bool src_int = k & 0x100;
+                     if ((base == nir_type_int || base == nir_type_uint) && !src_int)
+                        nir_src_rewrite(&alu->src[i].src, w16_half_bits(&b, s));
+                     else if (base == nir_type_float && src_int)
+                        nir_src_rewrite(&alu->src[i].src, w16_bits_half(&b, s));
+                     else
+                        continue;
+                     progress = true;
+                  }
+               }
+               unsigned sw = info->num_inputs ? WIDTH(alu->src[0].src.ssa) : 0;
+               nir_def *r = NULL, *x = NULL;
+               int r_int = -1;
+               b.cursor = nir_before_instr(instr);
+               if (info->num_inputs)
+                  x = nir_ssa_for_alu_src(&b, alu, 0);
+               switch (alu->op) {
+               case nir_op_f2f16:
+                  r = sw ? x : w16_quantize(&b, x);
+                  break;
+               case nir_op_f2f32:
+                  if (sw)
+                     r = x;
+                  break;
+               case nir_op_u2u8: case nir_op_u2u16: case nir_op_i2i8: case nir_op_i2i16:
+                  /* to a narrower or the same width: the low bits; to a wider one: as it is */
+                  r = sw && sw <= dw ? x
+                                     : nir_iand_imm(&b, sw ? x : nir_u2u32(&b, x), BITFIELD_MASK(dw));
+                  if (sw && sw < dw && (alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16))
+                     r = nir_iand_imm(&b, w16_sext(&b, x, sw), BITFIELD_MASK(dw));
+                  break;
+               case nir_op_u2u32:
+                  if (sw)
+                     r = x;
+                  break;
+               /* a half of a word (what nir_lower_pack makes of a narrow load out of a wider
+                * one): its bits, or the half they are where what reads it reads a float */
+               case nir_op_unpack_32_2x16_split_x:
+               case nir_op_unpack_32_2x16_split_y: {
+                  nir_def *bits = alu->op == nir_op_unpack_32_2x16_split_x
+                                     ? nir_iand_imm(&b, x, 0xffff) : nir_ushr_imm(&b, x, 16);
+                  r_int = w16_read_as_int(&alu->def, 0);
+                  r = r_int ? bits : nir_channel(&b, nir_unpack_half_2x16(&b, bits), 0);
+                  break;
+               }
+               /* and two halves into a word: each the bits it is, a float as its half */
+               case nir_op_pack_32_2x16_split: {
+                  nir_def *h[2];
+                  for (unsigned i = 0; i < 2; i++) {
+                     nir_def *s = nir_ssa_for_alu_src(&b, alu, i);
+                     /* (12-09, W9 A4: NARROW, which knows a half this pass already rounded -- f2f16's
+                      * replacement -- as a half: WIDTH called it a 32-bit integer and packed its float32's low
+                      * bits, zero, as lane 0 of Espresso's half4 store) */
+                     unsigned k = NARROW(alu->src[i].src.ssa);
+                     bool int_src = !(k & 0xff) || (k & 0x100);
+                     h[i] = int_src ? nir_iand_imm(&b, nir_u2u32(&b, s), 0xffff)
+                                    : nir_pack_half_2x16(&b, nir_vec2(&b, s, nir_imm_float(&b, 0)));
+                  }
+                  r = nir_ior(&b, h[0], nir_ishl_imm(&b, h[1], 16));
+                  break;
+               }
+               case nir_op_i2i32:
+                  if (sw)
+                     r = w16_sext(&b, x, sw);
+                  break;
+               case nir_op_u2f16: case nir_op_u2f32:
+                  if (alu->op == nir_op_u2f16 || sw)
+                     r = nir_u2f32(&b, sw ? x : nir_u2u32(&b, x));
+                  break;
+               case nir_op_i2f16: case nir_op_i2f32:
+                  if (alu->op == nir_op_i2f16 || sw)
+                     r = nir_i2f32(&b, sw ? w16_sext(&b, x, sw) : nir_i2i32(&b, x));
+                  break;
+               case nir_op_f2u8: case nir_op_f2u16: case nir_op_f2i8: case nir_op_f2i16:
+                  r = nir_iand_imm(&b, alu->op == nir_op_f2u8 || alu->op == nir_op_f2u16 ? nir_f2u32(&b, x)
+                                                                                         : nir_f2i32(&b, x),
+                                   BITFIELD_MASK(dw));
+                  break;
+               case nir_op_b2f16:
+                  r = nir_b2f32(&b, x);
+                  break;
+               case nir_op_b2i8: case nir_op_b2i16:
+                  r = nir_b2i32(&b, x);
+                  break;
+               /* the packed normalised conversions: TGSI has none of them ("Unknown NIR opcode:
+                * unpack_unorm_4x8"), so they are the arithmetic GLSL's specification gives them */
+               case nir_op_unpack_unorm_4x8: case nir_op_unpack_snorm_4x8:
+               case nir_op_unpack_unorm_2x16: case nir_op_unpack_snorm_2x16: {
+                  bool snorm = alu->op == nir_op_unpack_snorm_4x8 || alu->op == nir_op_unpack_snorm_2x16;
+                  unsigned n = alu->op == nir_op_unpack_unorm_4x8 || alu->op == nir_op_unpack_snorm_4x8 ? 4 : 2;
+                  unsigned bits = 32 / n;
+                  float max = (float)((1u << (snorm ? bits - 1 : bits)) - 1);
+                  nir_def *c[4];
+                  for (unsigned i = 0; i < n; i++) {
+                     nir_def *f = snorm ? nir_i2f32(&b, nir_ishr_imm(&b, nir_ishl_imm(&b, x, 32 - bits * (i + 1)), 32 - bits))
+                                        : nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, x, bits * i), BITFIELD_MASK(bits)));
+                     f = nir_fmul_imm(&b, f, 1.0 / max);
+                     c[i] = snorm ? nir_fmax(&b, f, nir_imm_float(&b, -1.0)) : f;
+                  }
+                  r = nir_vec(&b, c, n);
+                  break;
+               }
+               case nir_op_pack_unorm_4x8: case nir_op_pack_snorm_4x8:
+               case nir_op_pack_unorm_2x16: case nir_op_pack_snorm_2x16: {
+                  bool snorm = alu->op == nir_op_pack_snorm_4x8 || alu->op == nir_op_pack_snorm_2x16;
+                  unsigned n = alu->op == nir_op_pack_unorm_4x8 || alu->op == nir_op_pack_snorm_4x8 ? 4 : 2;
+                  unsigned bits = 32 / n;
+                  float max = (float)((1u << (snorm ? bits - 1 : bits)) - 1);
+                  r = nir_imm_int(&b, 0);
+                  for (unsigned i = 0; i < n; i++) {
+                     nir_def *f = nir_channel(&b, x, i);
+                     f = snorm ? nir_fmin(&b, nir_fmax(&b, f, nir_imm_float(&b, -1.0)), nir_imm_float(&b, 1.0))
+                               : nir_fsat(&b, f);
+                     nir_def *q = nir_f2i32(&b, nir_fround_even(&b, nir_fmul_imm(&b, f, max)));
+                     q = nir_ishl_imm(&b, nir_iand_imm(&b, q, BITFIELD_MASK(bits)), bits * i);
+                     r = nir_ior(&b, r, q);
+                  }
+                  break;
+               }
+               default:
+                  break;
+               }
+               if (r) {
+                  /* (its kind: what it was, or for a half of a word what it was made, its bits or the half) */
+                  if (dw && def->index < known)
+                     CARRY(r, dw, r_int >= 0 ? r_int : BITSET_TEST(is_int, def->index));
+                  nir_def_replace(&alu->def, r);
+                  progress = true;
+                  break;
+               }
+               /* an operation that reads a sign: the narrow integers it reads, sign-extended */
+               switch (alu->op) {
+               case nir_op_ilt: case nir_op_ige: case nir_op_imin: case nir_op_imax:
+               case nir_op_ishr: case nir_op_idiv: case nir_op_irem: case nir_op_imod:
+               case nir_op_isign: case nir_op_iabs:
+                  for (unsigned i = 0; i < info->num_inputs; i++) {
+                     nir_def *s = alu->src[i].src.ssa;
+                     if (WIDTH(s) && !(alu->op == nir_op_ishr && i == 1)) {
+                        nir_src_rewrite(&alu->src[i].src, w16_sext(&b, s, WIDTH(s)));
+                        progress = true;
+                     }
+                  }
+                  break;
+               default:
+                  break;
+               }
+               if (dw) {
+                  alu->def.bit_size = 32;
+                  progress = true;
+                  /* what can carry past the width, masked again */
+                  switch (alu->op) {
+                  case nir_op_iadd: case nir_op_isub: case nir_op_imul: case nir_op_ishl:
+                  case nir_op_ineg: case nir_op_inot: case nir_op_ishr: case nir_op_isign:
+                  case nir_op_iabs: case nir_op_idiv: case nir_op_irem: case nir_op_imod:
+                  case nir_op_imin: case nir_op_imax: {
+                     b.cursor = nir_after_instr(instr);
+                     nir_def *m = nir_iand_imm(&b, &alu->def, BITFIELD_MASK(dw));
+                     nir_def_rewrite_uses_after(&alu->def, m, m->parent_instr);
+                     if (def->index < known)
+                        CARRY(m, dw, BITSET_TEST(is_int, def->index));
+                     break;
+                  }
+                  default:
+                     break;
+                  }
+               }
+               break;
+            }
+            case nir_instr_type_load_const: {
+               if (!dw)
+                  break;
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               nir_const_value v[NIR_MAX_VEC_COMPONENTS];
+               bool as_int = BITSET_TEST(is_int, def->index);
+               for (unsigned i = 0; i < def->num_components; i++)
+                  v[i] = dw == 8 ? nir_const_value_for_uint(lc->value[i].u8, 32)
+                         : as_int ? nir_const_value_for_uint(lc->value[i].u16, 32)
+                                  : nir_const_value_for_float(_mesa_half_to_float(lc->value[i].u16), 32);
+               b.cursor = nir_before_instr(instr);
+               nir_def *k = nir_build_imm(&b, def->num_components, 32, v);
+               CARRY(k, dw, as_int);
+               nir_def_replace(def, k);
+               progress = true;
+               break;
+            }
+            case nir_instr_type_undef:
+            case nir_instr_type_phi:
+               if (dw) {
+                  def->bit_size = 32;
+                  progress = true;
+               }
+               break;
+            case nir_instr_type_tex: {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (dw) {
+                  tex->def.bit_size = 32;
+                  tex->dest_type = w16_type32(tex->dest_type);
+                  progress = true;
+               }
+               break;
+            }
+            case nir_instr_type_intrinsic: {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (dw && (intr->intrinsic == nir_intrinsic_load_ubo ||
+                          intr->intrinsic == nir_intrinsic_load_ssbo)) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def *l = w16_load(&b, intr, BITSET_TEST(is_int, def->index));
+                  CARRY(l, dw, BITSET_TEST(is_int, def->index));
+                  nir_def_replace(def, l);
+                  progress = true;
+                  break;
+               }
+               if (dw) {
+                  def->bit_size = 32;
+                  progress = true;
+               }
+               if (nir_intrinsic_has_dest_type(intr) && w16_type32(nir_intrinsic_dest_type(intr)) !=
+                                                           nir_intrinsic_dest_type(intr)) {
+                  nir_intrinsic_set_dest_type(intr, w16_type32(nir_intrinsic_dest_type(intr)));
+                  progress = true;
+               }
+               if (nir_intrinsic_has_src_type(intr) && w16_type32(nir_intrinsic_src_type(intr)) !=
+                                                          nir_intrinsic_src_type(intr)) {
+                  nir_intrinsic_set_src_type(intr, w16_type32(nir_intrinsic_src_type(intr)));
+                  progress = true;
+               }
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+#undef WIDTH
+#undef CARRY
+#undef NARROW
+      _mesa_hash_table_destroy(carried, NULL);
+      ralloc_free(width);
+      ralloc_free(is_int);
+      any |= sw_progress(impl, progress, nir_metadata_none);
+   }
+   return any;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: software_widen_outputs (air_metal.c 7268-7318), and the
+ * K40's extension to INPUTS: upstream's frontend makes every varying 32 bits (its make_io_var), ours keeps a
+ * half varying 16-bit, as the phone's ir3 takes it -- so on a software screen every 16-bit vector or scalar
+ * input and output variable (a vertex attribute, a varying on either side, a colour output) is made its 32-bit
+ * kind here, before widen_16bit: a load of one converted down to the 16 bits the shader computes in (which
+ * widen_16bit then widens), a store converted up. softpipe has no 16-bit arithmetic at all. */
+static void
+software_widen_io(nir_shader *nir)
+{
+   bool any = false;
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+      const struct glsl_type *t = var->type;
+      if (!glsl_type_is_vector_or_scalar(t))
+         continue;
+      unsigned n = glsl_get_vector_elements(t);
+      if (glsl_get_base_type(t) == GLSL_TYPE_FLOAT16)
+         var->type = glsl_vec_type(n);
+      else if (glsl_get_base_type(t) == GLSL_TYPE_INT16)
+         var->type = glsl_vector_type(GLSL_TYPE_INT, n);
+      else if (glsl_get_base_type(t) == GLSL_TYPE_UINT16)
+         var->type = glsl_vector_type(GLSL_TYPE_UINT, n);
+      else
+         continue;
+      any = true;
+   }
+   if (!any)
+      return;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (d->deref_type == nir_deref_type_var &&
+                   (d->var->data.mode & (nir_var_shader_in | nir_var_shader_out)))
+                  d->type = d->var->type;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *io = nir_instr_as_intrinsic(instr);
+            if (io->intrinsic != nir_intrinsic_load_deref && io->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            nir_deref_instr *d = nir_src_as_deref(io->src[0]);
+            if (d->deref_type != nir_deref_type_var ||
+                !(d->var->data.mode & (nir_var_shader_in | nir_var_shader_out)))
+               continue;
+            enum glsl_base_type base = glsl_get_base_type(d->var->type);
+            if (io->intrinsic == nir_intrinsic_store_deref) {
+               if (io->src[1].ssa->bit_size != 16 || glsl_get_bit_size(d->type) != 32)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *v = base == GLSL_TYPE_FLOAT ? nir_f2f32(&b, io->src[1].ssa)
+                          : base == GLSL_TYPE_INT   ? nir_i2i32(&b, io->src[1].ssa)
+                                                    : nir_u2u32(&b, io->src[1].ssa);
+               nir_src_rewrite(&io->src[1], v);
+            } else {
+               if (io->def.bit_size != 16 || glsl_get_bit_size(d->type) != 32)
+                  continue;
+               io->def.bit_size = 32;
+               b.cursor = nir_after_instr(instr);
+               nir_def *v = base == GLSL_TYPE_FLOAT ? nir_f2f16(&b, &io->def) : nir_i2i16(&b, &io->def);
+               nir_def_rewrite_uses_after(&io->def, v, v->parent_instr);
+            }
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: constant_data_to_ubo (air_metal.c 820-848). The shader's
+ * constant data read as the constant buffer at index UBO (sw_constant_ubo: RWA_SW_CONSTANT_UBO on softpipe):
+ * nir_to_tgsi has no load_constant ("Unknown intrinsic" and then an assertion in ureg_swizzle), nor has llvmpipe's
+ * NIR backend; sw_bind_constant_data binds the data there. */
+static bool
+constant_data_to_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const unsigned *ubo = data;
+   if (intr->intrinsic != nir_intrinsic_load_constant)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *off = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+   nir_def *v = nir_load_ubo(b, intr->def.num_components, intr->def.bit_size,
+                             nir_imm_int(b, *ubo), off,
+                             .align_mul = nir_intrinsic_align_mul(intr),
+                             .align_offset = nir_intrinsic_align_offset(intr),
+                             .range_base = 0, .range = ~0u);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+static bool
+constant_data_to_ubo(nir_shader *nir, unsigned ubo)
+{
+   if (!nir->constant_data_size)
+      return false;
+   bool progress = nir_shader_intrinsics_pass(nir, constant_data_to_ubo_instr,
+                                              nir_metadata_control_flow, &ubo);
+   nir->info.num_ubos = MAX2(nir->info.num_ubos, ubo + 1);
+   return progress;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: scratch_to_temp_array (air_metal.c 810-819, 850-920).
+ * Private memory as a local array of words, for a screen without scratch: nir_to_tgsi has no case for
+ * load_scratch and store_scratch ("Unknown intrinsic", then an assertion in ureg_swizzle). A local array is what
+ * TGSI has, so each scratch access becomes an access to word offset/4 of one. The accesses are 32-bit words
+ * (widen_16bit has run) or 64-bit ones as two words, low first; anything else is left alone, and nir_to_tgsi
+ * says so as before. (air_finalize.c's scratch_to_local_array does this for ir3 only within 256 bytes.) */
+static bool
+scratch_to_temp_array(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl || !nir->scratch_size)
+      return false;
+   unsigned words = DIV_ROUND_UP(nir->scratch_size, 4);
+   nir_variable *arr = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), words, 4),
+                                                 "scratch_words");
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+         if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
+            continue;
+         nir_def *value = load ? NULL : intr->src[0].ssa;
+         unsigned bits = load ? intr->def.bit_size : value->bit_size;
+         if (bits != 32 && bits != 64)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *word = nir_ushr_imm(&b, intr->src[load ? 0 : 1].ssa, 2);
+         nir_deref_instr *base = nir_build_deref_var(&b, arr);
+         if (bits == 64) {
+            /* a 64-bit value as two words, low first */
+            unsigned n = load ? intr->def.num_components : value->num_components;
+            unsigned mask = load ? 0 : nir_intrinsic_write_mask(intr);
+            nir_def *comps[4];
+            for (unsigned k = 0; k < n; k++) {
+               nir_deref_instr *lo = nir_build_deref_array(&b, base, nir_iadd_imm(&b, word, 2 * k));
+               nir_deref_instr *hi = nir_build_deref_array(&b, base, nir_iadd_imm(&b, word, 2 * k + 1));
+               if (load) {
+                  comps[k] = nir_pack_64_2x32_split(&b, nir_load_deref(&b, lo), nir_load_deref(&b, hi));
+               } else if (mask & (1u << k)) {
+                  nir_def *v = nir_channel(&b, value, k);
+                  nir_store_deref(&b, lo, nir_unpack_64_2x32_split_x(&b, v), 1);
+                  nir_store_deref(&b, hi, nir_unpack_64_2x32_split_y(&b, v), 1);
+               }
+            }
+            if (load)
+               nir_def_replace(&intr->def, nir_vec(&b, comps, n));
+            else
+               nir_instr_remove(instr);
+            progress = true;
+            continue;
+         }
+         if (load) {
+            nir_def *comps[4];
+            for (unsigned k = 0; k < intr->def.num_components; k++)
+               comps[k] = nir_load_deref(&b, nir_build_deref_array(&b, base,
+                                                                    nir_iadd_imm(&b, word, k)));
+            nir_def_replace(&intr->def, nir_vec(&b, comps, intr->def.num_components));
+         } else {
+            unsigned mask = nir_intrinsic_write_mask(intr);
+            for (unsigned k = 0; k < value->num_components; k++)
+               if (mask & (1u << k))
+                  nir_store_deref(&b, nir_build_deref_array(&b, base, nir_iadd_imm(&b, word, k)),
+                                  nir_channel(&b, value, k), 1);
+            nir_instr_remove(instr);
+         }
+         progress = true;
+      }
+   }
+   if (progress)
+      nir->scratch_size = 0;
+   return sw_progress(impl, progress, nir_metadata_none);
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: demote_to_terminate (air_metal.c 922-937). demote(_if) as
+ * terminate(_if): tgsi_exec has no case for DEMOTE and asserts. A discarded fragment that keeps running only
+ * matters to the derivatives of its quad after the discard; softpipe's KILL ends it, which is what it can do. */
+static bool
+demote_to_terminate(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic == nir_intrinsic_demote) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_terminate(b);
+   } else if (intr->intrinsic == nir_intrinsic_demote_if) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_terminate_if(b, intr->src[0].ssa);
+   } else {
+      return false;
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_mem_access_size_align (air_metal.c 1049-1066).
+ * softpipe's buffers are dwords: nir_to_tgsi stores a byte or a half of a buffer as a whole word, which zeroes
+ * the bytes beside it. So a narrow buffer access is made of dwords before widen_16bit sees it -- a load with a
+ * shift, a store as the pair of atomics NIR keeps for this -- which is what ir3 does for the phone. */
+static nir_mem_access_size_align
+sw_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size,
+                         uint32_t align_mul, uint32_t align_offset, bool offset_is_const,
+                         enum gl_access_qualifier access, const void *cb_data)
+{
+   (void)intrin; (void)offset_is_const; (void)access; (void)cb_data;
+   uint32_t align = nir_combined_align(align_mul, align_offset);
+   if (bit_size >= 32 && align >= 4 && !(bytes & 3))
+      return (nir_mem_access_size_align){ .num_components = MIN2(bytes / 4, 4),
+                                          .bit_size = 32, .align = 4,
+                                          .shift = nir_mem_access_shift_method_scalar };
+   return (nir_mem_access_size_align){ .num_components = 1, .bit_size = 32, .align = 4,
+                                       .shift = nir_mem_access_shift_method_scalar };
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_fbfetch_instr and fbfetch_mask (air_metal.c 1092-1157).
+ * A framebuffer fetch (`[[color(n)]]`, load_output with fb_fetch_output) as a texel fetch from a copy of the
+ * attachment taken before the draw (rwa_render_draw), at the fragment's own pixel, from unit
+ * RWA_FBFETCH_UNIT + n. TGSI's interpreter has no FBFETCH -- an assertion in the host's tgsi_exec. A copy before
+ * the draw is what one draw sees of the draws before it. (The K40's: the pixel is read off the shader's frag
+ * coord VARIABLE, which air_finalize.c turns into the position varying softpipe fills; the intrinsic upstream
+ * uses reads zeros there.) */
+static bool
+sw_fbfetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_output || !nir_intrinsic_io_semantics(intr).fb_fetch_output)
+      return false;
+   unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
+   if (rt >= 8)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_variable *coord = nir_get_variable_with_location(b->shader, nir_var_system_value,
+                                                        SYSTEM_VALUE_FRAG_COORD, glsl_vec4_type());
+   nir_def *pos = nir_f2i32(b, nir_trim_vector(b, nir_load_var(b, coord), 2));
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->texture_index = RWA_FBFETCH_UNIT + rt;
+   tex->sampler_index = RWA_FBFETCH_UNIT + rt;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, pos);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   BITSET_SET(b->shader->info.textures_used, RWA_FBFETCH_UNIT + rt);
+   BITSET_SET(b->shader->info.textures_used_by_txf, RWA_FBFETCH_UNIT + rt);
+   nir_def *v = nir_channels(b, &tex->def,
+                             BITFIELD_MASK(intr->def.num_components) << nir_intrinsic_component(intr));
+   if (intr->def.bit_size != 32)
+      v = nir_f2fN(b, v, intr->def.bit_size);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+/* which attachments a fragment stage reads with a framebuffer fetch, one bit each */
+static unsigned
+fbfetch_mask(nir_shader *nir)
+{
+   unsigned mask = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_output &&
+                nir_intrinsic_io_semantics(intr).fb_fetch_output) {
+               unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0;
+               if (rt < 8)
+                  mask |= 1u << rt;
+            }
+         }
+      }
+   }
+   return mask;
+}
+
+/* from oosexgang/hakios-xnu-kernel common e72c3edd: sw_samplerless_units (air_metal.c 1159-1177). A texture
+ * instruction that takes no sampler -- a fetch, a size or level query -- finds its view by the unit TGSI names
+ * for the sampler, and that number was 0 for every one of them: a kernel reading two textures read the first
+ * twice. Its unit is its texture's. (Compute stages only, as upstream.) */
+static void
+sw_samplerless_units(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!nir_tex_instr_need_sampler(tex))
+               tex->sampler_index = tex->texture_index;
+         }
+      }
+   }
+}
+
+/* The software screen's passes, in upstream's order (its finalize_for_gallium, air_metal.c 1194-1229), before
+ * the frontend's own finalize: software_widen_io first (the K40's), then the rest. */
+static void
+software_lowering(nir_shader *nir)
+{
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      sw_samplerless_units(nir);
+   /* (12-09, W9 A4) a compact clip- or cull-distance array (the translator's float[N] at CLIP_DIST0) as the vec4s
+    * TGSI has: nir_lower_io's type_size_vec4 counts a float[6] as six slots, and nir_to_tgsi -- softpipe has no
+    * compact arrays, which Gallium's GL frontend lowers exactly so for such a screen -- made each of them a CLIPDIST
+    * register: semantic index 2 and up, and draw_create_vertex_shader's assertion (VectorKit's four Flyover vertex
+    * functions, six clip planes). freedreno takes the compact array as it is. (The pass knows the arrays by GLSL's
+    * names; the translator names them after the Metal member, so they are given GLSL's here, by location.) */
+   if (nir->info.stage != MESA_SHADER_COMPUTE) {
+      nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
+         if (!var->data.compact || !glsl_type_is_array(var->type))
+            continue;
+         if (var->data.location == VARYING_SLOT_CLIP_DIST0)
+            var->name = ralloc_strdup(var, "gl_ClipDistance");
+         else if (var->data.location == VARYING_SLOT_CULL_DIST0)
+            var->name = ralloc_strdup(var, "gl_CullDistance");
+      }
+      bool vec4s = false;
+      NIR_PASS(vec4s, nir, nir_lower_clip_cull_distance_to_vec4s);
+      if (vec4s) {
+         /* (the old array is a shader_temp now, its stores left for dead code -- GL's linker's next two steps,
+          * or nir_to_tgsi meets them as "Unknown intrinsic: store_deref") */
+         nir_fixup_deref_modes(nir);
+         NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
+      }
+   }
+   software_widen_io(nir);
+   NIR_PASS(_, nir, constant_data_to_ubo, RWA_SW_CONSTANT_UBO);
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes,
+            &(nir_lower_mem_access_bit_sizes_options){
+               .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
+               .may_lower_unaligned_stores_to_atomics = true });
+   /* (its byte of a dword comes out as unpack_32_4x8, which widen_16bit does not take apart: to shifts and
+    * masks first) */
+   NIR_PASS(_, nir, nir_lower_pack);
+   NIR_PASS(_, nir, nir_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, widen_16bit);
+   NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_alu_pass, sw_lower_irem, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool fetched = false;
+      NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow, NULL);
+      if (fetched) {
+         nir->info.fs.uses_fbfetch_output = false;
+         nir->info.outputs_read = 0;
+      }
+   }
+   NIR_PASS(_, nir, scratch_to_temp_array);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
+/* (12-09, W9 A4) LLVMPIPE ONLY (the PC's bench: the sweep runs subgroup code there, which TGSI cannot express).
+ * llvmpipe takes NIR through gallivm's own backend and none of softpipe's TGSI gaps are its gaps -- it has 8- and
+ * 16-bit arithmetic, ffma, irem, scratch -- so software_lowering is not for it. What it lacks of what the frontend
+ * hands a Gallium driver, before air_finalize_for_gallium: load_constant (the constant data as a constant buffer it
+ * has, sw_constant_ubo), demote (terminate), a framebuffer fetch as load_output (sw_fbfetch_instr, as on softpipe:
+ * rwa_render_draw binds the copies for every software screen). */
+static void
+llvmpipe_lowering(nir_shader *nir, struct pipe_screen *screen)
+{
+   NIR_PASS(_, nir, constant_data_to_ubo, sw_constant_ubo(screen, nir));
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool fetched = false;
+      NIR_PASS(fetched, nir, nir_shader_intrinsics_pass, sw_fbfetch_instr, nir_metadata_control_flow, NULL);
+      if (fetched) {
+         nir->info.fs.uses_fbfetch_output = false;
+         nir->info.outputs_read = 0;
+      }
+   }
+}
+
+/* ... and after it what a GL or Vulkan frontend does for llvmpipe and this library did not (12-09: 96 of the sweep's
+ * 418 llvmpipe functions died making or running the pipeline -- comparisons as 1-bit booleans its do_alu_action has
+ * no case for, a 1-bit local its register lowering declares 32 bits wide, quad operations its visit_intrinsic does
+ * not take): the subgroup operations it has no case for rewritten into the ones it has (quad and rotate into
+ * shuffles, first_invocation into a ballot -- nir_lower_subgroups, with llvmpipe's own options plus those), the
+ * samplers and textures the code uses named in the info -- llvmpipe compiles the bound samplers' states into the
+ * variant for
+ * those, and nothing else sets samplers_used (upstream's, "glassref, 28 Oct") -- and screen->finalize_nir, which is
+ * llvmpipe's lp_build_opt_nir: its texture, ALU and subgroup lowering and nir_lower_bool_to_int32. (Mesa 25.0's
+ * llvmpipe has an ffma of its own: upstream's lp_split_ffma is not needed here.) */
+static void
+llvmpipe_finalize(nir_shader *nir, struct pipe_screen *screen)
+{
+   uint64_t width = 0;
+   compute_cap(screen, PIPE_COMPUTE_CAP_SUBGROUP_SIZES, &width);   /* lp_native_vector_width / 32 */
+   const nir_lower_subgroups_options subgroups = {
+      .subgroup_size = width ? (uint8_t)width : 8,
+      .ballot_bit_size = 32,
+      .ballot_components = 1,
+      .lower_to_scalar = true,
+      .lower_subgroup_masks = true,
+      .lower_relative_shuffle = true,
+      .lower_inverse_ballot = true,
+      .lower_vote_bool_eq = true,
+      .lower_first_invocation_to_ballot = true,
+      .lower_quad = true,
+      .lower_quad_broadcast_dynamic = true,
+      .lower_quad_vote = true,
+      .lower_rotate_to_shuffle = true,
+      .lower_rotate_clustered_to_shuffle = true,
+   };
+   NIR_PASS(_, nir, nir_lower_subgroups, &subgroups);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->texture_index < ARRAY_SIZE(nir->info.textures_used) * BITSET_WORDBITS)
+               BITSET_SET(nir->info.textures_used, tex->texture_index);
+            if (nir_tex_instr_need_sampler(tex) &&
+                tex->sampler_index < ARRAY_SIZE(nir->info.samplers_used) * BITSET_WORDBITS)
+               BITSET_SET(nir->info.samplers_used, tex->sampler_index);
+         }
+      }
+   }
+   /* (W10 P3.2) and is_helper_invocation, which llvmpipe has no case for either (it has load_helper_invocation):
+    * a fragment quad vote's helper lanes (air_intrinsics.c quad_vote; CoreRE's fsOverdrawDebug) -- NIR's own
+    * lowering, a variable demotes clear, into SSA again */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool helpers = false;
+      NIR_PASS(helpers, nir, nir_lower_is_helper_invocation);
+      if (helpers) {
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+   /* (W10 P3.2) the translator's block-end markers (air_to_nir.c: a nop where a block's phi stores go), which
+    * llvmpipe's visit_intrinsic has no case for: CoreRE's fsOverdrawDebug, a fragment function of one block whose
+    * quad vote is its only work, kept one to here ("Unsupported intrinsic: @nop" in the sweep) */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_nop)
+               nir_instr_remove(instr);
+         }
+      }
+   }
+   if (screen->finalize_nir)
+      free(screen->finalize_nir(screen, nir));
+}
+
 /* What a Gallium driver expects of a shader it is handed -- (the K40's, 11-18) one function of the frontend now,
  * air_finalize_for_gallium (air_finalize.c), the road the PC's ir3_compiler takes too (air-ir3.patch): until 11-18
- * the PC did its own passes, and a lowering that lived only here was never exercised there (round b84). */
+ * the PC did its own passes, and a lowering that lived only here was never exercised there (round b84).
+ * (12-09) On softpipe -- the PC's test bench, never the phone -- software_lowering first.
+ * (12-09, W9 A4) On llvmpipe -- the bench's renderer for subgroup code -- llvmpipe_lowering first, the I/O left as
+ * variables, llvmpipe_finalize last. Any other screen (freedreno) gets exactly air_finalize_for_gallium. */
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool base_group)
 {
+   if (screen_is_softpipe(screen)) {
+      software_lowering(nir);
+   } else if (screen_is_llvmpipe(screen)) {
+      llvmpipe_lowering(nir, screen);
+      air_finalize_for_gallium_io(nir, screen->caps.fs_position_is_sysval, base_group, false);
+      llvmpipe_finalize(nir, screen);
+      return;
+   }
    air_finalize_for_gallium(nir, screen->caps.fs_position_is_sysval, base_group);
+}
+
+/* the shader's constant data where constant_data_to_ubo made it read from (software screens) */
+static void
+sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, const nir_shader *nir)
+{
+   struct pipe_context *pipe = device->pipe;
+
+   if (!nir || !nir->constant_data_size)
+      return;
+   struct pipe_constant_buffer cdata = {
+      .user_buffer = nir->constant_data, .buffer_size = nir->constant_data_size,
+   };
+   unsigned slot = sw_constant_ubo(pipe->screen, nir);
+   pipe->set_constant_buffer(pipe, stage, slot, false, &cdata);
+   /* (2026-12-09, W10 P0.3) a copy of another kind (rwa_device.bind_counts), and the slot no longer what it held */
+   device->bind_counts[RWA_BC_COPY_OTHER]++;
+   device->bind_counts[RWA_BC_COPY_OTHER_BYTES] += nir->constant_data_size;
+   int k = stage == PIPE_SHADER_FRAGMENT ? 0 : stage == PIPE_SHADER_VERTEX ? 1 : -1;
+   if (k >= 0 && slot < PIPE_MAX_CONSTANT_BUFFERS)
+      device->held[k].cb[slot].res = NULL;
+}
+
+/*
+ * (2026-12-09, W10 P2b) The device's switches, from the environment (the K40's driver sets them from boot-args,
+ * alioth_metal.m); none is on unless asked for.
+ *
+ * HAKIOS_METAL_UBO_ALIGN=16 (or 32): a constant buffer at an offset of that multiple is bound where it is instead of
+ * being copied (bind_stage). freedreno's 64 (freedreno_screen.c: constant_buffer_offset_alignment = 64, with no
+ * reason given; turnip's minUniformBufferOffsetAlignment is 64 the same way) is not what its own code needs of the
+ * address, as far as the code and the register database show:
+ *   - the UBO descriptor is a byte address (a6xx.xml A6XX_UBO: BASE_LO 0-31, BASE_HI 0-16, no shr), and
+ *     fd6_emit_ubos writes the binding's offset into it as it is: an ldc through it has no alignment of its own;
+ *   - the ranges ir3 pushes into the constant file go through CP_LOAD_STATE6 SS6_INDIRECT, whose EXT_SRC_ADDR is
+ *     dword-granular (adreno_pm4.xml: low 2, shr 2); ir3_emit_user_consts asserts only (offset % 16) == 0 of the
+ *     source (the binding's offset plus the range's start), and fd6_emit_const_bo asserts dst_off % 4 and
+ *     num_unit % 4 -- the destination and the size in units of four vec4s, 64 bytes, which is ir3's
+ *     const_upload_unit (4 from a4xx on, ir3_compiler.c); ir3_nir_analyze_ubo_ranges rounds each range to that
+ *     unit RELATIVE TO THE BINDING (get_ubo_load_range), so a 16-byte binding offset keeps the source 16-aligned.
+ * So 64 is the granularity of what is pushed, and 16 is what freedreno itself checks. Whether the A650's command
+ * processor reads a 16-aligned source correctly is not in any of that: System Check's pix.draw.ubo_offsets is the
+ * test (work/out/w10/pix-ubo-offsets.md). A diagnostic: it only ever lowers the screen's number, never below 16
+ * (Metal's 4 would put a binding inside a vec4).
+ *
+ * HAKIOS_METAL_UBO_RANGE=1: rwa_device.ubo_range. HAKIOS_METAL_BIND_FILTER=1: rwa_device.bind_filter (P2c).
+ */
+static void
+device_switches(struct rwa_device *device)
+{
+   const char *e = getenv("HAKIOS_METAL_UBO_ALIGN");
+
+   if (e) {
+      unsigned want = (unsigned)atoi(e);
+
+      if ((want == 16 || want == 32) && want < device->ubo_offset_align)
+         device->ubo_offset_align = want;
+   }
+   e = getenv("HAKIOS_METAL_UBO_RANGE");
+   device->ubo_range = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
+   device->bind_filter = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_DRAW_LEAN");     /* (W11 A2: rwa_device.draw_lean) */
+   device->draw_lean = e && e[0] == '1';
+   device->lean_gen = 1;                     /* (0 is a cache's "nothing stored") */
 }
 
 struct rwa_device *
@@ -648,6 +1855,7 @@ rwa_device_open(char *why, size_t why_size)
     */
    device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
    device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
+   device_switches(device);   /* (2026-12-09, W10) */
 
    return device;
 
@@ -674,6 +1882,8 @@ kept_drop_stage(struct rwa_device *device, unsigned k)
       void *none[RWA_MAX_TEXTURES] = { 0 };
       pipe->bind_sampler_states(pipe, stage, 0, device->kept[k].num_samplers, none);
    }
+   if (device->kept[k].num_images)   /* (W11 A2: HAKIOS_METAL_DRAW_LEAN=1 only) */
+      pipe->set_shader_images(pipe, stage, 0, 0, device->kept[k].num_images, NULL);
    memset(&device->kept[k], 0, sizeof(device->kept[k]));
 }
 
@@ -682,6 +1892,18 @@ kept_drop(struct rwa_device *device)
 {
    kept_drop_stage(device, 0);
    kept_drop_stage(device, 1);
+}
+
+/* (2026-12-10, W11 A2) whether a kept image is of this resource (then kept_drop as the texture goes, so that the
+ * context lets go of its reference now and not at the stage's next image bind) */
+static bool
+kept_holds_image(const struct rwa_device *device, const struct pipe_resource *res)
+{
+   for (unsigned k = 0; res && k < 2; k++)
+      for (unsigned i = 0; i < device->kept[k].num_images; i++)
+         if (device->kept[k].images[i].resource == res)
+            return true;
+   return false;
 }
 
 /* whether a view or a sampler state is among what is kept bound (then kept_drop before it goes) */
@@ -872,6 +2094,7 @@ rwa_buffer_destroy(struct rwa_buffer *buffer)
     */
    argbuf_scrub(buffer->device, buffer, NULL, NULL);
    argbuf_forget_all(buffer);
+   buffer->device->lean_gen++;   /* (W11 A2: its address may come back as a new buffer; rwa_device.draw_lean) */
    pipe_buffer_unmap(buffer->device->pipe, buffer->xfer);
    pipe_resource_reference(&buffer->res, NULL);
    free(buffer);
@@ -1173,6 +2396,31 @@ static bool
 format_is_depth_stencil(enum pipe_format f)
 {
    return format_has_depth(f) || format_has_stencil(f);
+}
+
+/*
+ * (the K40's, 12-09) A colour attachment's clear value as Gallium reads it. MTLClearColor is four doubles whatever the
+ * attachment's format, and the driver hands them over as floats; Gallium's union is read as .ui of a pure unsigned
+ * format and .i of a pure signed one (freedreno packs the GMEM clear and the 2D engine's solid colour from those), so
+ * the floats' BITS were taken for the integers: System Check's Pixels tab (pix.fmt.*int.clear) cleared R8Uint to 3
+ * and read 255 (3.0f is 0x40400000, saturated to the channel), R32Sint to -3 and read -1069547520. Now the value
+ * itself, as a cast takes it: NaN 0, saturated at the 32-bit ends (the format's own range is freedreno's to clamp to,
+ * as it did with the bits). A float holds every integer up to 2^24 exactly; past that the driver's floats already
+ * rounded the double.
+ */
+static void
+clear_value(enum pipe_format format, const float *rgba, union pipe_color_union *out)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      double v = rgba ? rgba[c] : 0.0;
+
+      if (util_format_is_pure_uint(format))
+         out->ui[c] = !(v > 0.0) ? 0u : v >= 4294967295.0 ? UINT32_MAX : (uint32_t)v;
+      else if (util_format_is_pure_sint(format))
+         out->i[c] = v != v ? 0 : v <= -2147483648.0 ? INT32_MIN : v >= 2147483647.0 ? INT32_MAX : (int32_t)v;
+      else
+         out->f[c] = (float)v;
+   }
 }
 
 /*
@@ -1877,8 +3125,12 @@ rwa_texture_destroy(struct rwa_texture *texture)
    if (!texture)
       return;
    argbuf_scrub(texture->device, NULL, texture, NULL);
+   texture->device->lean_gen++;   /* (W11 A2: its address may come back as a new texture; rwa_device.draw_lean) */
    /* (the K40's, 11-16) a view kept bound by keep_bound draws is taken out of the context first (rwa_device.kept) */
    if (texture->view && kept_holds(texture->device, texture->view, NULL))
+      kept_drop(texture->device);
+   /* (W11 A2) and a kept image of it (HAKIOS_METAL_DRAW_LEAN=1), so that its resource goes with it */
+   else if (kept_holds_image(texture->device, texture->res))
       kept_drop(texture->device);
    /* The view first: it holds a reference of its own on the resource. Nothing has to
     * be unbound here, because rwa_dispatch unbinds every texture it bound once its
@@ -2783,6 +4035,7 @@ rwa_sampler_destroy(struct rwa_sampler *sampler)
     * freed memory until something else is bound over it.
     */
    argbuf_scrub(sampler->device, NULL, NULL, sampler);
+   sampler->device->lean_gen++;   /* (W11 A2: rwa_device.draw_lean) */
    /* (the K40's, 11-16) ... except what keep_bound draws left bound (rwa_device.kept): out of the context first */
    if (kept_holds(sampler->device, NULL, sampler->cso) || kept_holds(sampler->device, NULL, sampler->cso_compare))
       kept_drop(sampler->device);
@@ -2812,6 +4065,31 @@ argbuf_find(const struct rwa_buffer *dest, size_t offset)
    for (struct rwa_argbuf_encoding *e = dest ? dest->encodings : NULL; e; e = e->next) {
       if (e->offset == offset)
          return e;
+   }
+   return NULL;
+}
+
+/* (2026-12-10, W11 A2) argbuf_find for a draw under HAKIOS_METAL_DRAW_LEAN=1: the encoding found is moved to the front
+ * of its buffer's list, so that the next draw of the same set finds it first however many encodings the buffer holds
+ * (an application that packs every object's set into one buffer). The list's order means nothing else: offsets are
+ * unique in it, and everything else walks all of it (argbuf_scrub, argbuf_forget_all). Under the caller's lock, as
+ * every other touch of the list. */
+static struct rwa_argbuf_encoding *
+argbuf_find_front(struct rwa_buffer *dest, size_t offset)
+{
+   struct rwa_argbuf_encoding **link = dest ? &dest->encodings : NULL;
+
+   for (; link && *link; link = &(*link)->next) {
+      struct rwa_argbuf_encoding *e = *link;
+
+      if (e->offset != offset)
+         continue;
+      if (link != &dest->encodings) {
+         *link = e->next;
+         e->next = dest->encodings;
+         dest->encodings = e;
+      }
+      return e;
    }
    return NULL;
 }
@@ -2875,6 +4153,7 @@ argbuf_begin_member(struct rwa_buffer *dest, size_t dest_offset, unsigned id,
                          "-setArgumentBuffer:offset: has to name one first", what);
       return NULL;
    }
+   dest->device->lean_gen++;   /* (W11 A2: a record may change; rwa_device.draw_lean) */
    if (id >= RWA_MAX_ARGBUF_MEMBERS) {
       say(why, why_size, "%s was encoded at id %u and this library records %u members of "
                          "a set", what, id, RWA_MAX_ARGBUF_MEMBERS);
@@ -3166,8 +4445,14 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
     * nothing to bind -- and nothing distinguishes such a buffer from a correctly encoded
     * one except the absence of that record. The alternative to this sentence is not a
     * worse picture, it is drawing over whatever resource index 0 happens to hold.
+    *
+    * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: one lookup for both questions, the encoding moved to the front of
+    * the buffer's list (argbuf_find_front); the same answers.
     */
-   if (rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
+   const bool lean = bind->buffer->device->draw_lean;
+   const struct rwa_argbuf_encoding *found = lean ? argbuf_find_front(bind->buffer, bind->offset) : NULL;
+
+   if (lean ? !found || found->members == 0 : rwa_argbuf_encoded_members(bind->buffer, bind->offset) == 0) {
       say(why, why_size, "the buffer bound as the argument buffer at Metal buffer index "
                          "%u (offset %zu) was never filled through an MTLArgumentEncoder, "
                          "so there is no record of what %s's %s `%s` (id %u) should be. "
@@ -3179,7 +4464,7 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
       return -1;
    }
 
-   const struct rwa_argbuf_encoding *e = argbuf_find(bind->buffer, bind->offset);
+   const struct rwa_argbuf_encoding *e = lean ? found : argbuf_find(bind->buffer, bind->offset);
    const struct rwa_argbuf_slot *sl =
       e && r->argbuf_id < e->slots ? &e->slot[r->argbuf_id] : NULL;
 
@@ -3223,15 +4508,24 @@ argbuf_member(const struct air_resource *r, const struct rwa_buffer_bind *table,
    if (want == RWA_ARGBUF_BUFFER) {
       /* Metal's own offset:, honoured, by the rule a direct argument's offset follows:
        * see buffer_offset_ok, which is where both sentences live.
+       *
+       * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: buffer_offset_ok is a pure check, so it is asked first without
+       * the member's name and again with it only when it says no -- as check_bindings does for a direct buffer (11-17);
+       * the same sentence either way.
        */
       char what[192];
 
-      snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
-                                   "Metal buffer index %u (member `%s`)", r->argbuf_id,
-               r->argbuf_set, member);
-      if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what, why,
-                           why_size) != 0)
-         return -1;
+      if (lean && buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name,
+                                   "a member", why, why_size) == 0) {
+         /* (fits: no name needed) */
+      } else {
+         snprintf(what, sizeof(what), "the buffer encoded at id %u of the argument buffer at "
+                                      "Metal buffer index %u (member `%s`)", r->argbuf_id,
+                  r->argbuf_set, member);
+         if (buffer_offset_ok(sl->buffer->device, r, sl->buffer, sl->offset, name, what, why,
+                              why_size) != 0)
+            return -1;
+      }
       if (buffer)
          *buffer = sl->buffer;
       if (offset)
@@ -3484,6 +4778,16 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
          continue;
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
+         /* (12-09, W9 A4) LLVMPIPE ONLY (the PC's bench): it keeps 16 constant buffers and asserts on a 17th
+          * (llvmpipe_set_constant_buffer) -- MPSNDArray's ndArrayPooling kernels read [[buffer(23)]] and (29) as
+          * constant buffers. Refused by name there, as softpipe's limits are; freedreno takes 31 (never here). */
+         if (device->software && r->index >= RWA_LP_CONSTANT_UBOS && screen_is_llvmpipe(device->screen)) {
+            say(why, why_size, "%s reads constant buffer %u, and llvmpipe keeps %u",
+                compute->info.entry_point ? compute->info.entry_point : "the kernel", r->index,
+                RWA_LP_CONSTANT_UBOS);
+            goto fail;
+         }
+         FALLTHROUGH;
       case AIR_RESOURCE_DEVICE_BUFFER:
          compute->caps.buffers = MAX2(compute->caps.buffers, r->index + 1);
          break;
@@ -3543,6 +4847,16 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
    compute->caps.static_shared_bytes = compute->info.threadgroup_bytes;
    compute->caps.max_threads_per_group = device->max_threads_per_group;
    compute->caps.thread_execution_width = device->thread_execution_width;
+   /* (W10 P3.2) a kernel that takes a 64-bit SIMD-group vote (simd_ballot, simd_active_threads_mask) is held to
+    * one 64-lane wave (air_intrinsics.c ballot64: SUBGROUP_SIZE_REQUIRE_64, tools/mesa/metal/ir3-wavesize-require.patch
+    * -> IR3_SINGLE_ONLY), and on the GPU that is its width -- what it reports, not the screen's 32. (A software
+    * screen keeps its own: llvmpipe's vector width is the SIMD-group there.) */
+   if (!device->software && compute->nir->info.subgroup_size == SUBGROUP_SIZE_REQUIRE_64)
+      compute->caps.thread_execution_width = 64;
+   /* (W10 P3.5) a kernel translated on Metal's 32-lane SIMD-group (boot-arg metal_simd32=1: every SIMD-group function
+    * clustered to 32 lanes of the wave, air_intrinsics.c) reports that width, which is then the truth */
+   if (compute->info.simd_width)
+      compute->caps.thread_execution_width = compute->info.simd_width;
    /* And which of those buffer indices are sets rather than arguments, so that a driver
     * knows which of its bound buffers to pass as rwa_dispatch_buffers' array.
     */
@@ -3615,17 +4929,21 @@ rwa_compute_destroy(struct rwa_compute *compute)
  * threadgroup size into the code, so the shader as translated has to stay untouched for
  * the next size.
  */
+static void ubo_read_ends(nir_shader *nir, unsigned end[PIPE_MAX_CONSTANT_BUFFERS]);   /* (W10 P2b, by the stages) */
+
 static void *
 compute_state_for(struct rwa_compute *compute, const unsigned block[3], const unsigned shared_extra[AIR_TG_BUFFERS],
-                  char *why, size_t why_size)
+                  const unsigned **ubo_end, char *why, size_t why_size)
 {
    struct rwa_device *device = compute->device;
 
    for (unsigned i = 0; i < RWA_COMPUTE_STATES; i++) {
       if (compute->states[i].cso && compute->states[i].block[0] == block[0] &&
           compute->states[i].block[1] == block[1] && compute->states[i].block[2] == block[2] &&
-          !memcmp(compute->states[i].shared, shared_extra, sizeof(compute->states[i].shared)))
+          !memcmp(compute->states[i].shared, shared_extra, sizeof(compute->states[i].shared))) {
+         *ubo_end = compute->states[i].ubo_end;   /* (2026-12-09, W10 P2b) */
          return compute->states[i].cso;
+      }
    }
 
    /* (the K40's, 11-17) a free entry, or the oldest made */
@@ -3655,6 +4973,10 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], const un
    air_place_threadgroup_buffers(cs, shared_extra);
 
    finalize_for_gallium(cs, device->screen, !device->software);
+   /* (2026-12-09, W10 P2b) how far it reads its constant buffers, before the driver takes the shader */
+   unsigned reads[PIPE_MAX_CONSTANT_BUFFERS] = { 0 };
+   if (device->ubo_range)
+      ubo_read_ends(cs, reads);
 
    void *cso = device->pipe->create_compute_state(device->pipe,
       &(struct pipe_compute_state){
@@ -3697,6 +5019,8 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], const un
    compute->states[slot].block[1] = block[1];
    compute->states[slot].block[2] = block[2];
    memcpy(compute->states[slot].shared, shared_extra, sizeof(compute->states[slot].shared));
+   memcpy(compute->states[slot].ubo_end, reads, sizeof(reads));
+   *ubo_end = compute->states[slot].ubo_end;
    /* (11-18) NOT waited for here as a render pipeline's stages are (rwa_render_draw): a6xx's compute state is an
     * fd6_compute_state WRAPPING its ir3_shader_state (fd6_compute.cc), and ir3_get_shader on it waited on a fence that
     * is not one -- round b111 hung at System Check's metal.heap (28be3d1, fixed in the next commit) */
@@ -4027,6 +5351,60 @@ argbuf_mask_of(const struct air_shader_info *info, const char *name, unsigned *m
    return 0;
 }
 
+/* `r->size` is air.buffer_size, which a member never carries: the frontend
+ * adds a member's resource with a size of zero because the nested descriptor
+ * has no such key (air_to_nir.c's allocate_argbuf_indices). Where it IS
+ * carried, what the shader can read has to be there AFTER the offset: a
+ * buffer bound 1164 bytes in is 1164 bytes shorter for the shader than it is
+ * for the application.
+ * (2026-12-10, W11 A2: out of check_bindings unchanged, for a member and a direct buffer alike)
+ */
+static int
+buffer_size_ok(const struct air_resource *r, const struct rwa_buffer *b, size_t moffset,
+               const char *name, char *why, size_t why_size)
+{
+   if (r->size && b->size - MIN2(b->size, moffset) < r->size) {
+      say(why, why_size, "buffer %u is %zu bytes%s and %s declares it as %u",
+          r->index, b->size - MIN2(b->size, moffset),
+          moffset ? " after the offset it is bound at" : "", name, r->size);
+      return -1;
+   }
+   return 0;
+}
+
+/* A direct buffer argument that IS bound (check_bindings has asked): its offset and its size.
+ * (2026-12-10, W11 A2: out of check_bindings unchanged -- the part of its checks that can differ between two draws
+ * of the same objects, which check_bindings_lean asks again every draw)
+ */
+static int
+check_direct_buffer(const struct air_resource *r, const struct rwa_bindings *bindings,
+                    const struct rwa_buffer_bind *table, unsigned table_count,
+                    const char *name, char *why, size_t why_size)
+{
+   struct rwa_buffer *b = bindings->buffers[r->index];
+   size_t moffset = 0;
+
+   /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
+    * have nowhere to put: an application that packs several uniform blocks
+    * into one allocation and moves the offset per draw is the ordinary case,
+    * and the window server of this port does it 55 times a boot.
+    */
+   if (direct_buffer_offset(r, bindings, table, table_count, name, &moffset, why,
+                            why_size) != 0)
+      return -1;
+   /* (the K40's, 11-17) the name formatted only for the message: this snprintf on every
+    * buffer of every draw was 1.3% of Flutter's raster thread (psample, round b33);
+    * buffer_offset_ok is a pure check, asked again with the name when it says no */
+   if (buffer_offset_ok(b->device, r, b, moffset, name, "a buffer", why, why_size) != 0) {
+      char what[96];
+
+      snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
+      (void)buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size);
+      return -1;
+   }
+   return buffer_size_ok(r, b, moffset, name, why, why_size);
+}
+
 /*
  * Everything a stage declares has to be bound, of the right kind and big enough -- and
  * the refusals are the same sentences whether the stage is a dispatch's kernel or a
@@ -4079,8 +5457,6 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
       switch (r->kind) {
       case AIR_RESOURCE_CONSTANT_BUFFER:
       case AIR_RESOURCE_DEVICE_BUFFER: {
-         struct rwa_buffer *b = mbuffer;
-
          if (!member) {
             if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
                say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
@@ -4088,39 +5464,14 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
                    bindings->buffer_count == 1 ? " was" : "s were");
                return -1;
             }
-            b = bindings->buffers[r->index];
-            /* METAL'S OWN `offset:` on a buffer argument, which this contract used to
-             * have nowhere to put: an application that packs several uniform blocks
-             * into one allocation and moves the offset per draw is the ordinary case,
-             * and the window server of this port does it 55 times a boot.
-             */
-            if (direct_buffer_offset(r, bindings, table, table_count, name, &moffset, why,
-                                     why_size) != 0)
+            /* (2026-12-10, W11 A2: its offset's checks and its size, one function, which
+             * check_bindings_lean asks again on its own every draw) */
+            if (check_direct_buffer(r, bindings, table, table_count, name, why, why_size) != 0)
                return -1;
-            /* (the K40's, 11-17) the name formatted only for the message: this snprintf on every
-             * buffer of every draw was 1.3% of Flutter's raster thread (psample, round b33);
-             * buffer_offset_ok is a pure check, asked again with the name when it says no */
-            if (buffer_offset_ok(b->device, r, b, moffset, name, "a buffer", why, why_size) != 0) {
-               char what[96];
-
-               snprintf(what, sizeof(what), "buffer %u of %s", r->index, name);
-               (void)buffer_offset_ok(b->device, r, b, moffset, name, what, why, why_size);
-               return -1;
-            }
+            break;
          }
-         /* `r->size` is air.buffer_size, which a member never carries: the frontend
-          * adds a member's resource with a size of zero because the nested descriptor
-          * has no such key (air_to_nir.c's allocate_argbuf_indices). Where it IS
-          * carried, what the shader can read has to be there AFTER the offset: a
-          * buffer bound 1164 bytes in is 1164 bytes shorter for the shader than it is
-          * for the application.
-          */
-         if (r->size && b->size - MIN2(b->size, moffset) < r->size) {
-            say(why, why_size, "buffer %u is %zu bytes%s and %s declares it as %u",
-                r->index, b->size - MIN2(b->size, moffset),
-                moffset ? " after the offset it is bound at" : "", name, r->size);
+         if (buffer_size_ok(r, mbuffer, moffset, name, why, why_size) != 0)
             return -1;
-         }
          break;
       }
 
@@ -4190,6 +5541,94 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
    return 0;
 }
 
+/*
+ * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: check_bindings, skipped when the stage's resources resolve to the same
+ * objects as at its last pass (rwa_device.lean_check).
+ *
+ * The key is three words a resource, NULL where nothing is bound: a member of an argument buffer -- its set's buffer and
+ * offset (what the member resolves to is the encoder's record there, which only an encoding or a destroy changes, and
+ * each of those adds one to lean_gen); a direct buffer -- the buffer at its index and the buffer table's at the same
+ * index (direct_buffer_offset compares the two); a texture -- the texture. Everything check_bindings asks of an object
+ * is fixed for its life (a buffer's size, a texture's shape, usage and resource), so the same objects pass the same
+ * checks -- but for a direct buffer's OFFSET, which a draw may move (Flutter moves it every draw), and which is
+ * checked again each time by the very function check_bindings uses (check_direct_buffer). Resources in the same order,
+ * so the first refusal is the one check_bindings would give. false: too many resources to keep a key for.
+ */
+static bool
+lean_check_key(const struct air_shader_info *info, const struct rwa_bindings *bindings,
+               const struct rwa_buffer_bind *table, unsigned table_count, const void **key)
+{
+   if (info->num_resources > 32)
+      return false;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      const void **k = &key[3 * i];
+
+      k[0] = k[1] = k[2] = NULL;
+      if (r->unused && r->argbuf_set == ~0u)
+         continue;   /* (check_bindings skips it) */
+      if (r->argbuf_set != ~0u) {
+         if (table && r->argbuf_set < table_count) {
+            k[0] = table[r->argbuf_set].buffer;
+            k[1] = (const void *)(uintptr_t)table[r->argbuf_set].offset;
+         }
+         k[2] = (const void *)(uintptr_t)1;   /* (a member's key is never a direct binding's) */
+         continue;
+      }
+      switch (r->kind) {
+      case AIR_RESOURCE_CONSTANT_BUFFER:
+      case AIR_RESOURCE_DEVICE_BUFFER:
+         k[0] = r->index < bindings->buffer_count ? bindings->buffers[r->index] : NULL;
+         k[1] = table && r->index < table_count ? table[r->index].buffer : NULL;
+         break;
+      case AIR_RESOURCE_TEXTURE:
+      case AIR_RESOURCE_IMAGE:
+         k[0] = r->index < bindings->texture_count ? bindings->textures[r->index] : NULL;
+         break;
+      default:
+         break;   /* (a sampler or threadgroup memory: nothing bound is checked) */
+      }
+   }
+   return true;
+}
+
+static int
+check_bindings_lean(struct rwa_device *device, unsigned k, const struct air_shader_info *info,
+                    const struct rwa_slot *slots, const struct rwa_bindings *bindings,
+                    const struct rwa_buffer_bind *table, unsigned table_count,
+                    const char *name, char *why, size_t why_size)
+{
+   struct rwa_lean_check *c = &device->lean_check[k];
+   const void *key[ARRAY_SIZE(c->key)];
+   const bool keyed = lean_check_key(info, bindings, table, table_count, key);
+   const unsigned n = 3 * info->num_resources;
+
+   if (keyed && c->gen == device->lean_gen && c->info == info && c->n == n &&
+       memcmp(c->key, key, n * sizeof(key[0])) == 0) {
+      for (unsigned i = 0; i < info->num_resources; i++) {
+         const struct air_resource *r = &info->resources[i];
+
+         if (r->argbuf_set != ~0u || r->unused ||
+             (r->kind != AIR_RESOURCE_CONSTANT_BUFFER && r->kind != AIR_RESOURCE_DEVICE_BUFFER))
+            continue;
+         if (check_direct_buffer(r, bindings, table, table_count, name, why, why_size) != 0)
+            return -1;
+      }
+      device->bind_counts[RWA_BC_LEAN_CHECKS]++;
+      return 0;
+   }
+   c->gen = 0;
+   if (check_bindings(info, slots, bindings, table, table_count, name, why, why_size) != 0)
+      return -1;
+   if (keyed) {
+      c->info = info;
+      c->n = n;
+      memcpy(c->key, key, n * sizeof(key[0]));
+      c->gen = device->lean_gen;
+   }
+   return 0;
+}
+
 /* What bind_stage bound, so unbind_stage can take it all back once the fence is in. The
  * buffers are not here on purpose: they are left bound and rebound by the next draw or
  * dispatch, because Gallium holds a reference on a bound resource -- it is the sampler
@@ -4212,11 +5651,13 @@ struct rwa_bound {
  * `compare_sampler` is slot_shapes' answer for the same stage: which sampler slots a
  * shadow texture instruction reads, which is what decides, per slot, which of a
  * sampler's two state objects is bound.
+ * (2026-12-09, W10 P2b) `ubo_end`: how far the stage reads each constant buffer slot (ubo_read_ends; 0 not known),
+ * which bounds a copy with HAKIOS_METAL_UBO_RANGE=1.
  */
 static int
 bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
            const struct air_shader_info *info, void **own_sampler,
-           const bool *compare_sampler,
+           const bool *compare_sampler, const unsigned *ubo_end,
            const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
            unsigned table_count, const char *name, struct rwa_bound *bound, bool keep, char *why,
            size_t why_size)
@@ -4350,11 +5791,49 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          if (boffset % device->ubo_offset_align == 0) {
             cb.buffer = b->res;
          } else {
-            size_t want = r->size && r->size <= left ? r->size : left;
+            bool rest = !(r->size && r->size <= left);
+            size_t want = rest ? left : r->size;
 
+            /* (2026-12-09, W10 P2b) HAKIOS_METAL_UBO_RANGE=1: no further than the stage reads, in whole vec4s,
+             * where its loads say how far that is -- a 48-byte block of a megabyte copies 48, not the megabyte */
+            if (device->ubo_range && ubo_end && ubo_end[r->index]) {
+               size_t reads = ALIGN_POT((size_t)ubo_end[r->index], 16);
+
+               if (reads < want) {
+                  device->bind_counts[RWA_BC_COPY_TRIMMED_BYTES] += want - reads;
+                  want = reads;
+               }
+            }
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
             cb.buffer_size = (unsigned)want;
+            /* (2026-12-09, W10 P0.3) a copy for its offset, and whether it took the rest of the buffer */
+            device->bind_counts[RWA_BC_COPY_OFFSET]++;
+            device->bind_counts[RWA_BC_COPY_OFFSET_BYTES] += want;
+            if (rest) {
+               device->bind_counts[RWA_BC_COPY_REST]++;
+               device->bind_counts[RWA_BC_COPY_REST_BYTES] += want;
+            }
+         }
+         /* (2026-12-09, W10 P0.3) a draw's stage: whether its slot holds this already (rwa_device.held) */
+         device->bind_counts[RWA_BC_CB]++;
+         if (k >= 0) {
+            struct rwa_held_cb *h = &device->held[k].cb[r->index];
+
+            if (cb.buffer && h->res == cb.buffer && h->offset == cb.buffer_offset && h->size == cb.buffer_size) {
+               device->bind_counts[RWA_BC_CB_SAME]++;
+               /* (2026-12-09, W10 P2c) metal_bind_filter=1: the slot holds exactly this -- the same resource at the
+                * same offset and size; an offset-only change is not the same. Only a resource, never a copy (its
+                * bytes are taken now). The GPU reads the buffer when the batch runs either way, so nothing about
+                * what it reads changes; and a new batch tracks every binding again by itself. */
+               if (device->bind_filter) {
+                  device->bind_counts[RWA_BC_CB_SKIPPED]++;
+                  break;
+               }
+            }
+            h->res = cb.buffer;     /* (NULL for a copy: never the same) */
+            h->offset = cb.buffer_offset;
+            h->size = cb.buffer_size;
          }
          pipe->set_constant_buffer(pipe, stage, r->index, false, &cb);
          break;
@@ -4511,10 +5990,59 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       num_samplers = MAX2(num_samplers, i + 1);
    }
 
-   if (num_ssbo)
-      pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
-   if (num_images)
+   if (num_ssbo) {
+      /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
+       * resources at the same offsets and sizes, written the same (rwa_device.held) */
+      bool same = false;
+
+      if (k >= 0) {
+         same = device->held[k].sb_known && device->held[k].num_ssbo == num_ssbo &&
+                device->held[k].sb_writable == writable;
+         for (unsigned i = 0; same && i < num_ssbo; i++)
+            same = device->held[k].sb[i].buffer == sb[i].buffer &&
+                   device->held[k].sb[i].buffer_offset == sb[i].buffer_offset &&
+                   device->held[k].sb[i].buffer_size == sb[i].buffer_size;
+         device->bind_counts[RWA_BC_SB]++;
+         if (same)
+            device->bind_counts[RWA_BC_SB_SAME]++;
+         memcpy(device->held[k].sb, sb, num_ssbo * sizeof(sb[0]));
+         device->held[k].num_ssbo = num_ssbo;
+         device->held[k].sb_writable = writable;
+         device->held[k].sb_known = true;
+      }
+      /* (2026-12-09, W10 P2c) metal_bind_filter=1: not bound again when the same. A write by an earlier draw of this
+       * batch is ordered by the GPU's own order in the batch; a write by another batch (a blit, a dispatch) flushes
+       * the batch that reads it first (fd_batch_resource_write, fd_batch_flush), and the next draw starts a new batch,
+       * which tracks every binding again (fd_context_batch: fd_context_all_dirty) */
+      if (same && device->bind_filter)
+         device->bind_counts[RWA_BC_SB_SKIPPED]++;
+      else
+         pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+   }
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: a keep_bound draw's images stay bound like its views and are bound
+    * only where they differ -- none more and none fewer than this draw's, as for the views below. freedreno marks the
+    * stage's images dirty at every bind and rebuilds its descriptor set for them (fd6_set_shader_images), and they were
+    * bound before each draw and unbound after it. The context holds a reference on each one's resource, so no new
+    * resource can be at a kept one's address; rwa_texture_destroy lets them go with the texture (kept_holds_image). */
+   const bool keep_images = k >= 0 && keep && device->draw_lean;
+
+   if (keep_images) {
+      struct rwa_device *d = device;
+      unsigned had_images = d->kept[k].num_images;
+
+      if (num_images || had_images)
+         d->bind_counts[RWA_BC_LEAN_IMAGES]++;
+      if (num_images != had_images || memcmp(images, d->kept[k].images, num_images * sizeof(images[0])) != 0) {
+         pipe->set_shader_images(pipe, stage, 0, num_images, had_images > num_images ? had_images - num_images : 0,
+                                 images);
+         memcpy(d->kept[k].images, images, sizeof(d->kept[k].images));
+         d->kept[k].num_images = num_images;
+      } else if (num_images) {
+         d->bind_counts[RWA_BC_LEAN_IMAGES_SAME]++;
+      }
+   } else if (num_images) {
       pipe->set_shader_images(pipe, stage, 0, num_images, 0, images);
+   }
    if (k >= 0 && keep) {
       struct rwa_device *d = device;
       unsigned had_views = d->kept[k].num_views, had_samplers = d->kept[k].num_samplers;
@@ -4522,17 +6050,25 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
       /* the same views at the same slots, none more and none fewer: nothing to bind; else these, and the slots the
        * last draw had beyond them let go */
+      if (num_views || had_views)
+         d->bind_counts[RWA_BC_VIEWS]++;   /* (2026-12-09, W10 P0.3: and below, the same as kept) */
       if (num_views != had_views || memcmp(views, d->kept[k].views, num_views * sizeof(views[0])) != 0) {
          pipe->set_sampler_views(pipe, stage, 0, num_views, had_views > num_views ? had_views - num_views : 0, false,
                                  views);
          memcpy(d->kept[k].views, views, sizeof(d->kept[k].views));
          d->kept[k].num_views = num_views;
+      } else if (num_views) {
+         d->bind_counts[RWA_BC_VIEWS_SAME]++;
       }
       /* (samplers[] is zero past num_samplers, so binding ns of them clears what the last draw had beyond) */
+      if (num_samplers || had_samplers)
+         d->bind_counts[RWA_BC_SAMPLERS]++;
       if (num_samplers != had_samplers || memcmp(samplers, d->kept[k].samplers, ns * sizeof(samplers[0])) != 0) {
          pipe->bind_sampler_states(pipe, stage, 0, ns, samplers);
          memcpy(d->kept[k].samplers, samplers, sizeof(d->kept[k].samplers));
          d->kept[k].num_samplers = num_samplers;
+      } else if (num_samplers) {
+         d->bind_counts[RWA_BC_SAMPLERS_SAME]++;
       }
       bound->num_views = bound->num_samplers = 0;   /* (left bound: nothing for unbind_stage to take back) */
    } else {
@@ -4544,8 +6080,11 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       bound->num_samplers = num_samplers;
    }
 
+   if (device->software && stage == PIPE_SHADER_FRAGMENT)
+      memcpy(device->sw_frag_samplers, samplers, sizeof(device->sw_frag_samplers));   /* (12-09: rwa_render_draw) */
+
    bound->num_ssbo = num_ssbo;
-   bound->num_images = num_images;
+   bound->num_images = keep_images ? 0 : num_images;   /* (W11 A2: kept images are left bound, as kept views) */
    return 0;
 }
 
@@ -4729,7 +6268,8 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
    unsigned tg_lengths[AIR_TG_BUFFERS];
    for (unsigned i = 0; i < AIR_TG_BUFFERS; i++)
       tg_lengths[i] = (compute->dynamic_mask & (1u << i)) ? compute->dynamic_bytes[i] : 0;
-   void *cso = compute_state_for(compute, group_size, tg_lengths, why, why_size);
+   const unsigned *ubo_end = NULL;   /* (2026-12-09, W10 P2b) */
+   void *cso = compute_state_for(compute, group_size, tg_lengths, &ubo_end, why, why_size);
    if (!cso)
       return -1;
    pipe->bind_compute_state(pipe, cso);
@@ -4741,9 +6281,11 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
     */
    struct rwa_bound bound = { 0 };
    if (bind_stage(device, PIPE_SHADER_COMPUTE, &compute->info, compute->own_sampler,
-                  compute->compare_sampler,
+                  compute->compare_sampler, ubo_end,
                   bindings, table, table_count, name, &bound, false, why, why_size) != 0)
       return -1;
+   if (device->software)
+      sw_bind_constant_data(device, PIPE_SHADER_COMPUTE, compute->nir);   /* (12-09: constant_data_to_ubo) */
 
    struct pipe_grid_info grid = {
       .work_dim = 3,
@@ -4767,6 +6309,13 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
       grid.input = input;
    }
    pipe->launch_grid(pipe, &grid);
+   /* (2026-12-09, W10 P2c) freedreno runs a dispatch in a batch of its own that is NOT flushed now
+    * (fd_launch_grid: fd_context_batch_nondraw), ordered AFTER the draw batch that reads what it writes
+    * (fd_batch_resource_write: a dependency). A later draw of that batch whose bindings are filtered away would be
+    * tracked no further and run before the dispatch it follows; one that binds again reads the buffer, finds the
+    * dispatch's write and flushes both in order (fd_batch_resource_read_slowpath, fd_draw_vbo's batch->flushed loop).
+    * So after a dispatch every draw binding is made again once (rwa_device.held). */
+   held_forget(device);
 
    /* Waited for here, and not left to rwa_finish, because this is the call that can
     * say which dispatch did not come back -- and because the buffers are mapped the
@@ -4846,6 +6395,25 @@ rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_siz
       return -1;
    }
    return 0;
+}
+
+/* (2026-12-10, W11 A1) A fence asked about without waiting and without letting it go: the
+ * screen's fence_finish with a timeout of 0. On freedreno that call is more than a question --
+ * fence_flush hands the kernel every submit freedreno kept back to merge with later ones
+ * (should_defer: a submit of 30 buffers or fewer waits for the next one that is not, or for a
+ * wait), and only then reads the GPU's fence word in memory (no wait, no call into the kernel
+ * for that part). So right after rwa_flush this is "submit now": the command buffer's work
+ * reaches the GPU at its commit instead of when somebody next waits. No context is touched
+ * (the fence's batch was flushed by rwa_flush), as for rwa_fence_wait. 1: the GPU has passed
+ * the fence (or there is none), 0: not yet. */
+int
+rwa_fence_peek(struct rwa_device *device, void *fence)
+{
+   struct pipe_fence_handle *f = fence;
+
+   if (!device || !f)
+      return 1;
+   return device->screen->fence_finish(device->screen, NULL, f, 0) ? 1 : 0;
 }
 
 /*
@@ -6090,6 +7658,9 @@ struct rwa_render {
     * compute state there is no threadgroup size to recompile for
     */
    void *vs_cso, *fs_cso;
+   /* (2026-12-09, W10 P2b) how far each stage reads each constant buffer slot (ubo_read_ends, with
+    * HAKIOS_METAL_UBO_RANGE; zeros otherwise) */
+   unsigned vs_ubo_end[PIPE_MAX_CONSTANT_BUFFERS], fs_ubo_end[PIPE_MAX_CONSTANT_BUFFERS];
    bool stages_ready;             /* (11-18) their compile waited for once, without the lock: rwa_render_draw */
    void *blend, *dsa, *rast, *velem;
 
@@ -6112,6 +7683,13 @@ struct rwa_render {
     * the draw binds the streams it names instead of the quad.
     */
    struct rwa_vertex_state vstate;
+
+   /* (12-09) SOFTWARE SCREENS ONLY: the translated stages, whose constant data sw_bind_constant_data binds at
+    * each draw (constant_data_to_ubo), and the attachments the fragment stage reads with a framebuffer fetch,
+    * copied before each draw for it to read (sw_fbfetch_instr) -- from oosexgang/hakios-xnu-kernel common
+    * e72c3edd: struct rwa_render.sw_fbfetch */
+   nir_shader *sw_fs, *sw_vs;
+   unsigned sw_fbfetch;
 };
 
 /* Clone, finalise and compile one stage, handing the driver a copy it may steal. The
@@ -6119,15 +7697,107 @@ struct rwa_render {
  * it may or may not have taken it, and neither driver in this build reaches this (both
  * return a state object and report a bad shader later, at the draw).
  */
+/*
+ * (2026-12-09, W10 P2b) How far into each constant buffer slot a stage reads, out of the NIR the driver is handed
+ * (after finalize_for_gallium): the end of its last load at a constant offset, or of a load's known range. 0 -- "not
+ * known" -- for a slot read at an offset with no bound, for every slot when a load's slot is not a constant, and for a
+ * slot not read at all; bind_stage then copies what it copied before. ir3 reads no byte past these (it rounds the
+ * ranges it pushes to 64 bytes, inside the copy's 64-aligned upload; see device_switches).
+ */
+static void
+ubo_read_ends(nir_shader *nir, unsigned end[PIPE_MAX_CONSTANT_BUFFERS])
+{
+   bool unknown[PIPE_MAX_CONSTANT_BUFFERS] = { 0 }, any_slot = false;
+
+   memset(end, 0, PIPE_MAX_CONSTANT_BUFFERS * sizeof(end[0]));
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo && intr->intrinsic != nir_intrinsic_load_ubo_vec4)
+               continue;
+            if (!nir_src_is_const(intr->src[0])) {
+               any_slot = true;
+               continue;
+            }
+            uint64_t slot = nir_src_as_uint(intr->src[0]), last;
+            if (slot >= PIPE_MAX_CONSTANT_BUFFERS)
+               continue;
+            unsigned bytes = intr->def.num_components * MAX2(intr->def.bit_size / 8, 1);
+            if (intr->intrinsic == nir_intrinsic_load_ubo_vec4) {
+               /* (softpipe's form: the offset in vec4s, a component within) the whole of the vec4s it touches */
+               if (!nir_src_is_const(intr->src[1])) {
+                  unknown[slot] = true;
+                  continue;
+               }
+               last = (nir_src_as_uint(intr->src[1]) + nir_intrinsic_base(intr)) * 16 +
+                      ALIGN_POT((uint64_t)(nir_intrinsic_component(intr) * MAX2(intr->def.bit_size / 8, 1) + bytes), 16);
+            } else if (nir_src_is_const(intr->src[1])) {
+               last = nir_src_as_uint(intr->src[1]) + bytes;
+            } else if (nir_intrinsic_range(intr) != ~0u) {
+               last = (uint64_t)nir_intrinsic_range_base(intr) + nir_intrinsic_range(intr);
+            } else {
+               unknown[slot] = true;
+               continue;
+            }
+            end[slot] = (unsigned)MAX2((uint64_t)end[slot], MIN2(last, (uint64_t)UINT32_MAX));
+         }
+      }
+   }
+   for (unsigned i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++)
+      if (unknown[i] || any_slot)
+         end[i] = 0;
+}
+
+/* (2026-12-09, W10 P2b) `ubo_end`, when not NULL and HAKIOS_METAL_UBO_RANGE is on: ubo_read_ends of what the driver
+ * is given; zeros otherwise */
 static void *
-make_stage_cso(struct rwa_device *device, nir_shader *nir, char *why, size_t why_size)
+make_stage_cso(struct rwa_device *device, nir_shader *nir, unsigned *ubo_end, char *why, size_t why_size)
 {
    nir_shader *clone = nir_shader_clone(NULL, nir);
    if (!clone) {
       say(why, why_size, "out of memory compiling a shader stage");
       return NULL;
    }
+   /* from oosexgang/hakios-xnu-kernel common e72c3edd: make_stage_cso's software-screen refusal (air_metal.c
+    * 7333-7368). TGSI gives a sampler unit ONE texture target (tgsi_scan asserts it), where Metal lets one
+    * sampler sample textures of several kinds -- and a shader whose function constants are left undefined keeps
+    * both of the kinds they choose between. Refused by name on softpipe instead of dying there. (The K40's: keyed
+    * on the sampler unit TGSI declares, sampler_index, as this library does not renumber samples to their
+    * texture's unit the way upstream's software_pair_samplers does.) (12-09, W9 A4: softpipe's only -- llvmpipe
+    * has no TGSI.) */
+   if (device->software && screen_is_softpipe(device->screen)) {
+      uint8_t kind[PIPE_MAX_SAMPLERS] = { 0 };
+      nir_foreach_function_impl(impl, clone) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->sampler_index >= PIPE_MAX_SAMPLERS)
+                  continue;
+               uint8_t k = 1 + (tex->sampler_dim | tex->is_array << 4 | tex->is_shadow << 5);
+               if (kind[tex->sampler_index] && kind[tex->sampler_index] != k) {
+                  say(why, why_size, "the %s stage samples with sampler %u textures of two kinds, which "
+                                     "softpipe's TGSI cannot give one unit",
+                      nir->info.stage == MESA_SHADER_VERTEX ? "vertex" : "fragment", tex->sampler_index);
+                  ralloc_free(clone);
+                  return NULL;
+               }
+               kind[tex->sampler_index] = k;
+            }
+         }
+      }
+   }
    finalize_for_gallium(clone, device->screen, false);
+   if (ubo_end) {
+      if (device->ubo_range)
+         ubo_read_ends(clone, ubo_end);   /* (before the driver takes it) */
+      else
+         memset(ubo_end, 0, PIPE_MAX_CONSTANT_BUFFERS * sizeof(ubo_end[0]));
+   }
 
    struct pipe_shader_state templ = { .type = PIPE_SHADER_IR_NIR, .ir.nir = clone };
    struct pipe_context *pipe = device->pipe;
@@ -6384,12 +8054,65 @@ blend_factor_refusal(unsigned f)
 }
 
 /*
+ * (2026-12-10, W10 P4.7) MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR: what to do with it.
+ *
+ * What the two specifications say, read again (the comment in blend_factor_from_metal had Metal's half wrong):
+ *   - Metal: Apple's reference for MTLBlendFactor.sourceAlphaSaturated says "F(rgb) = min(Source.a, 1 - Dest.a)"
+ *     and "F(a) = 1" (developer.apple.com, documentation/metal/mtlblendfactor/sourcealphasaturated).
+ *   - GL (4.6, table 17.2), Vulkan (VK_BLEND_FACTOR_SRC_ALPHA_SATURATE), D3D (SRC_ALPHA_SAT) and WebGPU
+ *     ("src-alpha-saturated"): (f, f, f, 1) with f = min(As, 1 - Ad). Gallium's PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE is
+ *     GL's, and softpipe's alpha case is "multiply alpha by 1.0" (sp_quad_blend.c).
+ * So every specification agrees: the alpha factor is 1. What was never measured is the BLENDER: a6xx is given
+ * Gallium's factor as it is (fd_blend_factor -> FACTOR_SRC_ALPHA_SATURATE, 16 in adreno_common.xml, written into
+ * A6XX_RB_MRT_BLEND_CONTROL's ALPHA_SRC_FACTOR / ALPHA_DEST_FACTOR by fd6_blend.cc with no fix-up), and turnip does
+ * the same for Vulkan (tu6_blend_factor, tu_pipeline.cc) -- both conformant drivers on a6xx, whose conformance suites
+ * want 1 for the alpha factor -- while a2xx needed the fix-up (fd2_blend.c: "hardware doesn't support
+ * SRC_ALPHA_SATURATE for alpha, but it is equivalent to ONE"). Nobody has read what the A650 itself gives.
+ *
+ *   0 (the default): refused by the field's name, as before;
+ *   1 boot-arg metal_blend_probe=1 (HAKIOS_METAL_BLEND_PROBE=1 in a host build): a DIAGNOSTIC -- built with Gallium's
+ *     PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE as it is, so the A650's blender decides, and each such pipeline says so on
+ *     the console; System Check's pix.draw.blend.saturate_probe reads the alpha it gives (0.75 for Metal's reading,
+ *     0.375 for min(As, 1 - Ad): work/out/w10/pix-blend-probe.md);
+ *   2 boot-arg metal_blend_satalpha=1 (HAKIOS_METAL_BLEND_SATALPHA=1): PIPE_BLENDFACTOR_ONE, which IS Metal's
+ *     definition of the alpha factor, whatever the blender does with FACTOR_SRC_ALPHA_SATURATE. Said once a process.
+ * Both set: 2 (the probe has nothing to read then). Asked once.
+ */
+static unsigned
+blend_satalpha_mode(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *p = getenv("HAKIOS_METAL_BLEND_PROBE"), *s = getenv("HAKIOS_METAL_BLEND_SATALPHA");
+      bool probe = p != NULL && p[0] == '1', sat = s != NULL && s[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      /* (12-10) satalpha is a DEFAULT on the phone now (pix.draw.blend.saturate exact; Pixels 444/0/0):
+       * metal_blend_satalpha=0 turns it off (the probe then shows the factor as-is) */
+      if (s == NULL)
+         sat = true;
+      if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+         probe = probe || strstr(args, "metal_blend_probe=1") != NULL;
+         if (s == NULL)
+            for (const char *at = strstr(args, "metal_blend_satalpha=0"); at; at = strstr(at + 1, "metal_blend_satalpha=0"))
+               if ((at == args || at[-1] == ' ') && (at[22] == '\0' || at[22] == ' '))
+                  sat = false;
+      }
+#endif
+      mode = sat ? 2 : probe ? 1 : 0;
+   }
+   return (unsigned)mode;
+}
+
+/*
  * MTLBlendFactor as pipe_blendfactor. The table above says what a cast would have done
- * with each row.
+ * with each row. `sat_alpha` (may be NULL): set to blend_satalpha_mode() when an alpha
+ * factor of SourceAlphaSaturated was served under one of its switches.
  */
 static bool
 blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const char *what,
-                        char *why, size_t why_size)
+                        char *why, size_t why_size, unsigned *sat_alpha)
 {
    static const unsigned factor[] = {
       PIPE_BLENDFACTOR_ZERO,               /* MTLBlendFactorZero                     0 */
@@ -6423,31 +8146,31 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       return false;
    }
    /*
-    * MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR, and this is a narrow refusal
-    * over a narrow disagreement: for the three colour channels the factor is
-    * min(As, 1 - Ad) in Metal and in GL alike, and for the ALPHA channel GL defines it
-    * as 1. Both back ends implement GL's: softpipe's alpha cases are "multiply alpha by
-    * 1.0" and "NO-OP, leave blend_dest as-is" where its RGB cases compute the minimum
-    * (sp_quad_blend.c), and freedreno's own a2xx driver says it in a comment --
-    * "hardware doesn't support SRC_ALPHA_SATURATE for alpha, but it is equivalent to
-    * ONE" (fd2_blend.c), which is the GL reading stated as a property of Adreno
-    * hardware; a6xx passes the factor straight through with no fix-up at all
-    * (fd_blend_factor in freedreno_util.c, no special case in fd6_blend.cc).
-    *
-    * Apple's own enumeration carries no such exception and Metal writes one equation for
-    * all four channels. So the colour half is served -- the two readings agree on it --
-    * and the alpha half is refused by the field's name, because serving it would hand a
-    * Metal application GL's answer for a number the NEXT composite reads.
+    * MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR, a narrow refusal by default. For the three colour
+    * channels the factor is min(As, 1 - Ad) everywhere and is served. For the ALPHA channel (corrected 2026-12-10,
+    * W10 P4.7: this comment said Metal's equation gives min(As, 1 - Ad) for all four channels, and Apple's reference
+    * says F(a) = 1) Metal, GL, Vulkan and D3D all define the factor as 1 -- softpipe implements that ("multiply alpha
+    * by 1.0", sp_quad_blend.c), and a6xx is handed FACTOR_SRC_ALPHA_SATURATE with no fix-up (fd_blend_factor,
+    * fd6_blend.cc) where freedreno's a2xx needed one (fd2_blend.c: "equivalent to ONE"). What the A650's blender
+    * gives for it has not been read on the phone, so the default still refuses rather than hand a number the next
+    * composite reads to a blender nobody measured; blend_satalpha_mode above has the probe and the fix.
     */
    if (alpha_channel && f == 10 /* MTLBlendFactorSourceAlphaSaturated */) {
-      say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated, and the two "
-                         "specifications disagree about what that means for the ALPHA "
-                         "channel: GL (and softpipe, sp_quad_blend.c) define the alpha "
-                         "factor as 1 where Metal's own equation gives min(As, 1 - Ad) "
-                         "for all four channels. It is served for the RGB factors, where "
-                         "they agree. Nothing on this device says which the Adreno's "
-                         "blender does", what);
-      return false;
+      unsigned mode = blend_satalpha_mode();
+
+      if (mode == 0) {
+         say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated: Metal (like GL and "
+                            "Vulkan) defines its ALPHA factor as 1, and what the A650's "
+                            "blender gives for it has not been measured -- served for the "
+                            "RGB factors only. metal_blend_satalpha=1 serves it as One "
+                            "(Metal's definition); metal_blend_probe=1 builds it as it is, "
+                            "to read the hardware", what);
+         return false;
+      }
+      if (sat_alpha)
+         *sat_alpha = mode;
+      *out = mode == 2 ? PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE;
+      return true;
    }
    *out = factor[f];
    return true;
@@ -6543,9 +8266,9 @@ blend_tables_are_shaped_right(char *why, size_t why_size)
    static const unsigned pair[][2] = { { 1, 0 }, { 2, 3 }, { 4, 5 }, { 6, 7 }, { 8, 9 } };
    for (unsigned i = 0; i < ARRAY_SIZE(pair); i++) {
       if (!blend_factor_from_metal(pair[i][0], false, &plain, "", ignored,
-                                   sizeof(ignored)) ||
+                                   sizeof(ignored), NULL) ||
           !blend_factor_from_metal(pair[i][1], false, &inverted, "", ignored,
-                                   sizeof(ignored)) ||
+                                   sizeof(ignored), NULL) ||
           (plain | PIPE_BLENDFACTOR_INVERT_BIT) != inverted ||
           util_blendfactor_is_inverted((enum pipe_blendfactor)plain) ||
           !util_blendfactor_is_inverted((enum pipe_blendfactor)inverted)) {
@@ -6555,7 +8278,7 @@ blend_tables_are_shaped_right(char *why, size_t why_size)
          return false;
       }
    }
-   if (blend_factor_from_metal(19, false, &plain, "", ignored, sizeof(ignored)) ||
+   if (blend_factor_from_metal(19, false, &plain, "", ignored, sizeof(ignored), NULL) ||
        !blend_factor_name(18) || blend_factor_name(19)) {
       say(why, why_size, "the blend factor table is not nineteen values wide");
       return false;
@@ -6615,14 +8338,17 @@ rt_blend_equal(const struct pipe_rt_blend_state *a, const struct pipe_rt_blend_s
  * fragment shader and every one of air_metal_test's own designated initialisers is that
  * case, so the proven path is not merely preserved, it is the same struct.
  */
+/* (W10 P4.7) `satalpha`: bit 2i set when attachment i's sourceAlphaBlendFactor, bit 2i + 1 when its
+ * destinationAlphaBlendFactor, is SourceAlphaSaturated served under metal_blend_probe / metal_blend_satalpha */
 static bool
 blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen *screen,
                        struct pipe_blend_state *out, unsigned *enabled_mask,
-                       unsigned *write_masks, char *why, size_t why_size)
+                       unsigned *write_masks, unsigned *satalpha, char *why, size_t why_size)
 {
    *out = (struct pipe_blend_state){ .rt[0].colormask = PIPE_MASK_RGBA };
    *enabled_mask = 0;
    *write_masks = 0;
+   *satalpha = 0;
 
    if (shape->color_blend_count == 0) {
       /* The state every draw before now used, and the mask reported for it is the
@@ -6716,25 +8442,27 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
 
       snprintf(what, sizeof(what), "colour attachment %u's sourceRGBBlendFactor", i);
       if (!blend_factor_from_metal(b->source_rgb_blend_factor, false, &v, what, why,
-                                   why_size))
+                                   why_size, NULL))
          return false;
       rt->rgb_src_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's destinationRGBBlendFactor", i);
       if (!blend_factor_from_metal(b->destination_rgb_blend_factor, false, &v, what, why,
-                                   why_size))
+                                   why_size, NULL))
          return false;
       rt->rgb_dst_factor = v;
+      unsigned sat_src = 0, sat_dst = 0;
       snprintf(what, sizeof(what), "colour attachment %u's sourceAlphaBlendFactor", i);
       if (!blend_factor_from_metal(b->source_alpha_blend_factor, true, &v, what, why,
-                                   why_size))
+                                   why_size, &sat_src))
          return false;
       rt->alpha_src_factor = v;
       snprintf(what, sizeof(what), "colour attachment %u's destinationAlphaBlendFactor",
                i);
       if (!blend_factor_from_metal(b->destination_alpha_blend_factor, true, &v, what, why,
-                                   why_size))
+                                   why_size, &sat_dst))
          return false;
       rt->alpha_dst_factor = v;
+      *satalpha |= (sat_src ? 1u : 0u) << (2 * i) | (sat_dst ? 1u : 0u) << (2 * i + 1);
 
       /*
        * MIN AND MAX WITH A FACTOR OTHER THAN ONE, refused by name, and this is the one
@@ -7008,6 +8736,142 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
    return nir;
 }
 
+/*
+ * (2026-12-10, W10 P4.7 / P7.1) A line that has to be READ on the phone: stderr, and on the device the console as
+ * well, in one write -- an application's stderr goes nowhere there (alioth_metal.m's rw_print says the same of its
+ * stdout and writes /dev/console beside it, as this does).
+ */
+static void
+console_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void
+console_line(const char *fmt, ...)
+{
+   char line[1024];
+   va_list ap;
+#ifdef __APPLE__
+   int n = snprintf(line, sizeof(line), "hakiosmetal[%s %d]: ", getprogname(), (int)getpid());
+#else
+   int n = snprintf(line, sizeof(line), "hakiosmetal: ");
+#endif
+
+   va_start(ap, fmt);
+   vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
+   va_end(ap);
+   fputs(line, stderr);
+#ifdef __APPLE__
+   static int console = -2;
+   if (console == -2)
+      console = open("/dev/console", O_WRONLY | O_NOCTTY);
+   if (console >= 0 && write(console, line, strlen(line)) < 0)
+      console = -1;
+#endif
+}
+
+/* (2026-12-10, W10 P7.1) what this library refused or served short, for the process (rwa_refusal_counts) */
+static uint64_t refusal_counts[RWA_RC_N];
+
+unsigned
+rwa_refusal_counts(uint64_t *out, unsigned n)
+{
+   for (unsigned i = 0; out && i < n && i < RWA_RC_N; i++)
+      out[i] = __atomic_load_n(&refusal_counts[i], __ATOMIC_RELAXED);
+   return RWA_RC_N;
+}
+
+/* (2026-12-10, W10 P7.1) boot-arg metal_strict=1 (HAKIOS_METAL_STRICT=1 in a host build), the driver's own switch read
+ * here too: what this library serves short by default (raster order groups) it refuses instead. Asked once. */
+static bool
+air_metal_strict(void)
+{
+   static int strict = -1;
+   if (strict < 0) {
+      const char *e = getenv("HAKIOS_METAL_STRICT");
+      bool on = e != NULL && e[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      if (!on && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+         on = strstr(args, "metal_strict=1") != NULL;
+#endif
+      strict = on;
+   }
+   return strict != 0;
+}
+
+/*
+ * (2026-12-10, W10 P7.1) A fragment shader with Metal's [[raster_order_group(n)]]: translated (nir_air.h says why
+ * the coarser guarantee would be a correct one), but nothing here sets the coarser guarantee either --
+ * pipe_blend_state.blend_coherent, freedreno's GRAS_SC_CNTL.SINGLE_PRIM_MODE, is never set -- so the shader runs
+ * WITHOUT the ordering it asked for, and the device answers areRasterOrderGroupsSupported NO. Counted
+ * (RWA_RC_ROG, the driver's "stats: refused:" line) and said once a process; with metal_strict=1 the pipeline is
+ * refused by name instead. false: refused (why says so).
+ */
+static bool
+raster_order_check(const struct air_shader_info *finfo, const char *entry, char *why, size_t why_size)
+{
+   static int said;
+
+   if (!finfo || finfo->raster_order_groups == 0)
+      return true;
+   bool strict = air_metal_strict();
+   __atomic_fetch_add(&refusal_counts[strict ? RWA_RC_ROG_REFUSED : RWA_RC_ROG], 1, __ATOMIC_RELAXED);
+   if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+      console_line("refused: raster order groups, first by fragment function %s (groups 0x%x): this device orders "
+                   "no fragments for them (areRasterOrderGroupsSupported is NO); %s\n", entry ? entry : "?",
+                   finfo->raster_order_groups,
+                   strict ? "metal_strict=1: the pipeline is refused"
+                          : "translated without the ordering (counted; metal_strict=1 refuses the pipeline)");
+   if (!strict)
+      return true;
+   say(why, why_size, "the fragment function %s uses [[raster_order_group]] (groups 0x%x), and this device "
+                      "orders no fragments for them (areRasterOrderGroupsSupported is NO): refused because "
+                      "metal_strict=1 is set", entry ? entry : "?", finfo->raster_order_groups);
+   return false;
+}
+
+/* (2026-12-10, W10 P4.7) a pipeline served an alpha factor of SourceAlphaSaturated under metal_blend_probe=1 (said
+ * for every such pipeline: the probe's point is to name them) or metal_blend_satalpha=1 (said once a process) */
+static void
+satalpha_log(const char *vertex_entry, const char *fragment_entry, unsigned satalpha)
+{
+   static int said_one;
+   unsigned mode = blend_satalpha_mode();
+   char where[160] = "";
+   size_t used = 0;
+
+   __atomic_fetch_add(&refusal_counts[mode == 2 ? RWA_RC_SATALPHA_ONE : RWA_RC_SATALPHA_PROBE], 1,
+                      __ATOMIC_RELAXED);
+   if (mode == 2 && __atomic_exchange_n(&said_one, 1, __ATOMIC_RELAXED))
+      return;
+   for (unsigned i = 0; i < 8 && used < sizeof(where) - 40; i++)
+      if (satalpha & (3u << (2 * i)))
+         used += (size_t)snprintf(where + used, sizeof(where) - used, "%sattachment %u %s", used ? ", " : "", i,
+                                  (satalpha >> (2 * i) & 3) == 3 ? "source+destination"
+                                  : (satalpha >> (2 * i) & 1) ? "source" : "destination");
+   if (mode == 2)
+      console_line("metal_blend_satalpha=1: an alpha factor of MTLBlendFactorSourceAlphaSaturated is served as One, "
+                   "Metal's F(a) = 1 (first: %s / %s, %s)\n", vertex_entry ? vertex_entry : "(generated)",
+                   fragment_entry ? fragment_entry : "(none)", where);
+   else
+      console_line("metal_blend_probe=1: pipeline %s / %s, %s alpha factor MTLBlendFactorSourceAlphaSaturated built "
+                   "as Gallium's SRC_ALPHA_SATURATE as it is (A6XX RB_MRT_BLEND_CONTROL ALPHA_*_FACTOR = "
+                   "FACTOR_SRC_ALPHA_SATURATE, 16): Metal's reading is a factor of 1, so the alpha drawn says which "
+                   "the A650 gives (work/out/w10/pix-blend-probe.md)\n",
+                   vertex_entry ? vertex_entry : "(generated)", fragment_entry ? fragment_entry : "(none)", where);
+}
+
+/* (W10 P3.5) boot-arg metal_simd32=1 reaches kernels only: the first vertex or fragment shader of a process whose
+ * SIMD-group functions keep the implementation's group (air_simd32_stage_note's note) says so on the console, once */
+static void
+simd32_stage_log(const struct air_shader_info *info)
+{
+   static int said;
+   for (unsigned i = 0; air_simd32_width() && i < info->num_notes; i++)
+      if (info->notes[i] && !strncmp(info->notes[i], "metal_simd32=1", 14) &&
+          !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+         fprintf(stderr, "hakiosmetal: %s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
+}
+
 /* (the K40's, 11-17) one stage module of a render pipeline, counted once (rwa_device.seen_*); nothing for a stage
  * with no module */
 static void
@@ -7239,6 +9103,7 @@ rwa_render_create(struct rwa_device *device,
          say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
          goto fail;
       }
+      simd32_stage_log(&render->finfo);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -7290,6 +9155,7 @@ rwa_render_create(struct rwa_device *device,
          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
          goto fail;
       }
+      simd32_stage_log(&render->vinfo);
       if (render->vinfo.stage != MESA_SHADER_VERTEX) {
          say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                             "takes a vertex function",
@@ -7383,14 +9249,20 @@ rwa_render_create(struct rwa_device *device,
     * (round b42) -- a frame lost on the run thread while the raster thread built a pipeline.
     */
    t_translated = os_time_get_nano();
-   render->fs_cso = make_stage_cso(device, fs, why, why_size);
+   if (device->software) {
+      /* (12-09) both under mem_ctx, as long as the pipeline (the generated stage has no constant data) */
+      render->sw_fbfetch = fbfetch_mask(fs);
+      render->sw_fs = fs;
+      render->sw_vs = render->generated_vertex ? NULL : vs;
+   }
+   render->fs_cso = make_stage_cso(device, fs, render->fs_ubo_end, why, why_size);
    if (!render->fs_cso)
       goto fail;
    /* (the K40's) the clip distances the vertex stage writes (air_to_nir.c translate_output), read
     * before the generated stage is freed below: the rasterizer enables that many planes
     */
    unsigned clip_planes = vs ? MIN2(vs->info.clip_distance_array_size, 8) : 0;
-   render->vs_cso = make_stage_cso(device, vs, why, why_size);
+   render->vs_cso = make_stage_cso(device, vs, render->vs_ubo_end, why, why_size);
    /* the generated stage is standalone (not under mem_ctx); the driver has a clone, so
     * the source is this library's to free either way
     */
@@ -7424,10 +9296,20 @@ rwa_render_create(struct rwa_device *device,
     */
    if (!blend_tables_are_shaped_right(why, why_size))
       goto fail;
-   struct pipe_blend_state blend;
-   if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
-                               &out.color_write_masks, why, why_size))
+   /* (2026-12-10, W10 P7.1) raster order groups: counted and said, refused only with metal_strict=1 */
+   if (!raster_order_check(&render->finfo, fragment_entry, why, why_size))
       goto fail;
+   struct pipe_blend_state blend;
+   unsigned satalpha = 0;
+   if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
+                               &out.color_write_masks, &satalpha, why, why_size)) {
+      /* (W10 P7.1) the SourceAlphaSaturated alpha refusal counted apart: it is the one a switch serves */
+      if (strstr(why, "is MTLBlendFactorSourceAlphaSaturated:") != NULL)
+         __atomic_fetch_add(&refusal_counts[RWA_RC_SATALPHA_REFUSED], 1, __ATOMIC_RELAXED);
+      goto fail;
+   }
+   if (satalpha)
+      satalpha_log(vertex_entry, fragment_entry, satalpha);
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
@@ -7617,6 +9499,39 @@ rwa_device_pipeline_times(struct rwa_device *device, uint64_t out[4])
       out[i] = device ? __atomic_exchange_n(&device->pipeline_times[i], 0, __ATOMIC_RELAXED) : 0;
 }
 
+/* (2026-12-10, W11 A2) freedreno's counters for the K40 port's switches (tools/mesa/fd-state-stream.patch:
+ * hakios_fd_stat, in the order of freedreno_ringbuffer.h's enum hakios_fd_stat_index, RWA_BC_FD_STREAM_RINGS on), in
+ * this library on the phone. A weak reference elsewhere: the PC checks build this file against a freedreno without
+ * that patch, where it is NULL and the counts read 0. */
+#if defined(__APPLE__)
+extern uint64_t hakios_fd_stat[];
+#else
+extern uint64_t hakios_fd_stat[] __attribute__((weak));
+#endif
+
+static uint64_t *
+fd_stat(void)
+{
+   return hakios_fd_stat;
+}
+
+/* (2026-12-09, W10 P0.3) air_metal.h; counted under the caller's lock, so read under it for exact numbers -- (W11 A2)
+ * freedreno's own too: it counts inside the Gallium calls this library makes, under the same lock */
+unsigned
+rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   unsigned filled = MIN2(n, (unsigned)RWA_BIND_COUNTS);
+   uint64_t *fd = fd_stat();
+
+   for (unsigned i = 0; i < filled; i++) {
+      if (i >= RWA_BC_FD_STREAM_RINGS)
+         out[i] = fd ? __atomic_exchange_n(&fd[i - RWA_BC_FD_STREAM_RINGS], 0, __ATOMIC_RELAXED) : 0;
+      else
+         out[i] = device ? __atomic_exchange_n(&device->bind_counts[i], 0, __ATOMIC_RELAXED) : 0;
+   }
+   return filled;
+}
+
 /* (the K40's, 11-16) the caller's lock (air_metal.h) */
 void
 rwa_device_set_lock(struct rwa_device *device, void (*lock)(void *), void (*unlock)(void *), void *context)
@@ -7636,7 +9551,9 @@ rwa_render_destroy(struct rwa_render *render)
    struct pipe_context *pipe = render->device->pipe;
 
    memset(&render->device->bound, 0, sizeof(render->device->bound));   /* (the K40's: rwa_device.bound says why) */
+   render->device->lean_gen++;  /* (W11 A2: its address may come back as a new pipeline; rwa_device.draw_lean) */
    kept_drop(render->device);   /* (the K40's, 11-16: its own samplers may be what is kept bound, rwa_device.kept) */
+   held_forget(render->device); /* (2026-12-09, W10: its vertex buffers are unbound below; rwa_device.held) */
    /* Unbound before deleted, each of them, for the reason delete_compute_state and
     * rwa_sampler_destroy give: a Gallium context holds a pointer to the state bound in
     * it, and softpipe's delete is a plain FREE, so a state deleted while bound leaves
@@ -8010,7 +9927,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
    }
-   for (unsigned i = 0; i < draw->color_count; i++) {
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: the checks below passed for this pipeline, these attachments and
+    * this tile mask at the last draw, and nothing they read can have changed since unless lean_gen has (a texture's
+    * shape, usage and format are fixed for its life; the pipeline's are its own) -- so they pass again, and the size
+    * they found is the pass's (rwa_device.lean_att) */
+   const bool att_known = device->draw_lean && device->lean_att.gen == device->lean_gen &&
+                          device->lean_att.render == render && device->lean_att.color_count == draw->color_count &&
+                          device->lean_att.tile_mask == tile_mask && device->lean_att.depth == draw->depth &&
+                          draw->color_count <= PIPE_MAX_COLOR_BUFS && (draw->color || draw->color_count == 0) &&
+                          (draw->color_count == 0 ||
+                           memcmp(device->lean_att.color, draw->color, draw->color_count * sizeof(draw->color[0])) == 0);
+   if (att_known) {
+      w = device->lean_att.w;
+      h = device->lean_att.h;
+      device->bind_counts[RWA_BC_LEAN_ATTACH]++;
+   }
+   for (unsigned i = 0; !att_known && i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
@@ -8053,7 +9985,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * without MTLTextureUsageRenderTarget has no PIPE_BIND_DEPTH_STENCIL and could not be
     * a zsbuf at all.
     */
-   if (draw->depth) {
+   if (draw->depth && !att_known) {
       struct rwa_texture *t = draw->depth;
       if (!attachment_shape_fits(t, samples, "the depth attachment", why, why_size))
          return -1;
@@ -8084,19 +10016,40 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
    }
+   /* (2026-12-10, W11 A2) passed: kept for the next draw (att_known above) */
+   if (device->draw_lean && !att_known && draw->color_count <= PIPE_MAX_COLOR_BUFS) {
+      device->lean_att.render = render;
+      device->lean_att.color_count = draw->color_count;
+      for (unsigned i = 0; i < draw->color_count; i++)
+         device->lean_att.color[i] = draw->color[i];
+      device->lean_att.depth = draw->depth;
+      device->lean_att.tile_mask = tile_mask;
+      device->lean_att.w = w;
+      device->lean_att.h = h;
+      device->lean_att.gen = device->lean_gen;
+   }
 
 
-   /* Everything each stage declares has to be bound, the same check a dispatch makes. */
-   if (check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
-                      draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
-                      why_size) != 0)
+   /* Everything each stage declares has to be bound, the same check a dispatch makes.
+    * (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: check_bindings_lean, the same answers. */
+   if ((device->draw_lean
+           ? check_bindings_lean(device, 0, &render->finfo, render->frag_slots, &draw->fragment,
+                                 draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname,
+                                 why, why_size)
+           : check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
+                            draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
+                            why_size)) != 0)
       return -1;
    const char *vname = NULL;
    if (!render->generated_vertex) {
       vname = render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader";
-      if (check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
-                         draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
-                         why_size) != 0)
+      if ((device->draw_lean
+              ? check_bindings_lean(device, 1, &render->vinfo, render->vert_slots, &draw->vertex,
+                                    draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
+                                    why, why_size)
+              : check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
+                               draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
+                               why_size)) != 0)
          return -1;
    }
 
@@ -8303,10 +10256,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    if (draw->scissor) {
       unsigned x0 = MIN2(draw->scissor[0], fb.width), y0 = MIN2(draw->scissor[1], fb.height);
-      pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
+      const struct pipe_scissor_state sc = {
          .minx = x0, .miny = y0,
          .maxx = MIN2(x0 + draw->scissor[2], fb.width),
-         .maxy = MIN2(y0 + draw->scissor[3], fb.height) });
+         .maxy = MIN2(y0 + draw->scissor[3], fb.height) };
+      /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: set only when it differs from what this library set last --
+       * freedreno marks the scissor dirty at every set and builds its state group again (fd6 FD6_GROUP_SCISSOR). Only
+       * this line sets the context's scissor; freedreno's blitter puts back what it saved (fd_blitter_pipe_end), a
+       * framebuffer change leaves it as it is (its disabled-scissor rectangle is its own), and a new batch emits it
+       * again by itself (fd_context_all_dirty). */
+      if (device->draw_lean && device->lean_scissor_set && memcmp(&device->lean_scissor, &sc, sizeof(sc)) == 0) {
+         device->bind_counts[RWA_BC_LEAN_SCISSOR]++;
+      } else {
+         pipe->set_scissor_states(pipe, 0, 1, &sc);
+         device->lean_scissor = sc;
+         device->lean_scissor_set = device->draw_lean;
+      }
    }
    if (device->bound.rast != rast) {
       pipe->bind_rasterizer_state(pipe, rast);
@@ -8392,30 +10357,65 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * set_vertex_buffers rather than in draw_vbo. Neither driver here does, so the
     * other order worked; it worked by permission and not by contract.
     */
+   bool velem_bound = false;   /* (2026-12-09, W10: the elements bound now, so the buffers must be too, below) */
    if (device->bound.velem != render->velem) {
       pipe->bind_vertex_elements_state(pipe, render->velem);
       device->bound.velem = render->velem;
+      velem_bound = true;
    }
-   pipe->set_vertex_buffers(pipe, nvb, vbs);
+   /* (2026-12-09, W10 P0.3) whether the context holds these vertex buffers already: the same resources at the same
+    * offsets in the same number of slots, the elements not bound again (rwa_device.held) */
+   bool vb_same = !velem_bound && device->held_vb_known && device->held_nvb == nvb;
+   for (unsigned v = 0; vb_same && v < nvb; v++)
+      vb_same = device->held_vb[v].buffer.resource == vbs[v].buffer.resource &&
+                device->held_vb[v].buffer_offset == vbs[v].buffer_offset &&
+                device->held_vb[v].is_user_buffer == vbs[v].is_user_buffer;
+   device->bind_counts[RWA_BC_DRAWS]++;
+   device->bind_counts[RWA_BC_VB]++;
+   if (vb_same)
+      device->bind_counts[RWA_BC_VB_SAME]++;
+   /* (2026-12-09, W10 P2c) metal_bind_filter=1: the same streams are not bound again -- the references taken for
+    * them above, which set_vertex_buffers would have taken over, let go here instead. Never when the elements were
+    * bound just now: p_context.h wants set_vertex_buffers after every bind_vertex_elements_state. */
+   if (vb_same && device->bind_filter) {
+      device->bind_counts[RWA_BC_VB_SKIPPED]++;
+      for (unsigned v = 0; v < nvb; v++)
+         if (!vbs[v].is_user_buffer)
+            pipe_resource_reference(&vbs[v].buffer.resource, NULL);
+   } else {
+      memcpy(device->held_vb, vbs, nvb * sizeof(vbs[0]));   /* (pointers only: the context holds the references) */
+      device->held_nvb = nvb;
+      device->held_vb_known = true;
+      pipe->set_vertex_buffers(pipe, nvb, vbs);
+   }
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+   struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */
+   void *sw_samplers[RWA_FBFETCH_UNIT + 8] = { 0 };
+   unsigned sw_fetch_units = 0;
    int rc = -1;
    if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
-                  render->frag_compare_sampler,
+                  render->frag_compare_sampler, render->fs_ubo_end,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                   fname, &fbound, draw->keep_bound != 0, why, why_size) != 0)
       goto unbind;
    if (!render->generated_vertex &&
        bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
-                  render->vert_compare_sampler,
+                  render->vert_compare_sampler, render->vs_ubo_end,
                   &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                   &vbound, draw->keep_bound != 0, why, why_size) != 0)
       goto unbind;
+   if (device->software) {
+      /* (12-09) the stages' constant data where constant_data_to_ubo made them read it */
+      sw_bind_constant_data(device, PIPE_SHADER_FRAGMENT, render->sw_fs);
+      if (!render->generated_vertex)
+         sw_bind_constant_data(device, PIPE_SHADER_VERTEX, render->sw_vs);
+   }
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
-    * to four floats is MTLLoadActionClear, and the union is filled from them -- for an
-    * integer attachment the bits of the float land in the right place when the colour
-    * is zero, which is the one air_run uses.
+    * to four floats is MTLLoadActionClear, and the union is filled from them -- as
+    * integers for an integer attachment (clear_value, 12-09: the floats' bits were
+    * right only for the zero air_run uses), so such an attachment is cleared on its own.
     *
     * Depth and stencil are each their own pointer and so their own load action, because
     * a pass that clears the depth and keeps the stencil is ordinary and one action for
@@ -8436,11 +10436,22 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             if (!(draw->clear_color_mask & (1u << i)) || !draw->color[i])
                continue;
             union pipe_color_union each;
-            memcpy(each.f, &draw->clear_colors[4 * i], sizeof(each.f));
+            clear_value(draw->color[i]->view_format, &draw->clear_colors[4 * i], &each);
             pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &each, 0.0, 0);
          }
       } else if (draw->clear_color) {
-         mask |= PIPE_CLEAR_COLOR;
+         /* (12-09) one colour for all: the float attachments in the one clear below, an integer one on its own */
+         for (unsigned i = 0; i < draw->color_count && i < PIPE_MAX_COLOR_BUFS; i++) {
+            if (!draw->color[i])
+               continue;
+            if (util_format_is_pure_integer(draw->color[i]->view_format)) {
+               union pipe_color_union each;
+               clear_value(draw->color[i]->view_format, draw->clear_color, &each);
+               pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &each, 0.0, 0);
+            } else {
+               mask |= PIPE_CLEAR_COLOR0 << i;
+            }
+         }
       }
       /* An aspect is cleared only if the attachment has it: clearing the stencil of a
        * Depth32Float buffer is a caller's mistake, but Gallium's clear would either
@@ -8456,6 +10467,50 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          pipe->clear(pipe, mask, NULL, &clear,
                      draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                      draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
+   }
+
+   /* from oosexgang/hakios-xnu-kernel common e72c3edd: rwa_render_draw's framebuffer-fetch copies (air_metal.c
+    * 9567-9601). SOFTPIPE ONLY: each attachment the fragment stage reads with a framebuffer fetch, copied as it is
+    * now -- after this pass's clears -- and bound at unit RWA_FBFETCH_UNIT + n, where sw_fbfetch_instr made the
+    * fetch a texel fetch; a sampler state beside each, since softpipe dereferences the state of every unit a
+    * shader touches -- bound from unit 0 with the stage's own before them (rwa_device.sw_frag_samplers). Let go
+    * at unbind. */
+   if (device->software && render->sw_fbfetch) {
+      memcpy(sw_samplers, device->sw_frag_samplers, sizeof(device->sw_frag_samplers));
+      for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
+         if (!(render->sw_fbfetch & (1u << i)) || !draw->color[i])
+            continue;
+         struct rwa_texture *ct = draw->color[i];
+         struct pipe_resource *src = ct->res;
+         unsigned level = ct->base_level, layer = ct->base_layer;
+         struct pipe_resource tmpl = {
+            .target = PIPE_TEXTURE_2D, .format = src->format,
+            .width0 = u_minify(src->width0, level), .height0 = u_minify(src->height0, level),
+            .depth0 = 1, .array_size = 1, .bind = PIPE_BIND_SAMPLER_VIEW,
+         };
+         struct pipe_resource *copy = device->screen->resource_create(device->screen, &tmpl);
+         if (!copy) {
+            say(why, why_size, "no copy of colour attachment %u to read its framebuffer fetch from", i);
+            goto unbind;
+         }
+         struct pipe_box box;
+         u_box_3d(0, 0, layer, tmpl.width0, tmpl.height0, 1, &box);
+         pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, src, level, &box);
+         struct pipe_sampler_view vt;
+         u_sampler_view_default_template(&vt, copy, copy->format);
+         sw_fetch[i] = pipe->create_sampler_view(pipe, copy, &vt);
+         pipe_resource_reference(&copy, NULL);
+         if (!sw_fetch[i]) {
+            say(why, why_size, "no view of colour attachment %u's copy for its framebuffer fetch", i);
+            goto unbind;
+         }
+         sw_samplers[RWA_FBFETCH_UNIT + i] = default_sampler(device);
+         sw_fetch_units = i + 1;
+      }
+      if (sw_fetch_units) {
+         pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, RWA_FBFETCH_UNIT, sw_fetch_units, 0, false, sw_fetch);
+         pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, RWA_FBFETCH_UNIT + sw_fetch_units, sw_samplers);
+      }
    }
 
    {
@@ -8515,6 +10570,18 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    rc = draw->keep_bound ? 0 : finish_or_say_why(device, true, "draw", why, why_size);
 
 unbind:
+   /* (12-09) the framebuffer-fetch copies first (software screens only): their units let go, the stage's own
+    * samplers bound again as bind_stage left them, so that unbind_stage -- or a keep_bound draw's record of
+    * them -- finds what it expects */
+   if (sw_fetch_units) {
+      for (unsigned i = 0; i < 8; i++)
+         sw_samplers[RWA_FBFETCH_UNIT + i] = NULL;
+      pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, RWA_FBFETCH_UNIT, 0, sw_fetch_units, false, NULL);
+      pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, RWA_FBFETCH_UNIT + sw_fetch_units, sw_samplers);
+   }
+   for (unsigned i = 0; i < 8; i++)
+      if (sw_fetch[i])
+         pipe_sampler_view_reference(&sw_fetch[i], NULL);
    unbind_stage(device, PIPE_SHADER_FRAGMENT, &fbound);
    if (!render->generated_vertex)
       unbind_stage(device, PIPE_SHADER_VERTEX, &vbound);
@@ -8596,7 +10663,8 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
          goto out;
       }
       fb.cbufs[i] = surf[i];
-      if (clear_color)
+      /* (12-09) an integer attachment is cleared on its own, its value as integers (clear_value) */
+      if (clear_color && !util_format_is_pure_integer(color[i]->view_format))
          mask |= PIPE_CLEAR_COLOR0 << i;
    }
    if (depth) {
@@ -8616,12 +10684,22 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
    pipe->set_framebuffer_state(pipe, &fb);
    for (unsigned c = 0; c < 4; c++)
       clear.f[c] = clear_color ? clear_color[c] : 0.0f;
+   bool cleared = false;
+   for (unsigned i = 0; clear_color && i < color_count; i++) {
+      if (!color[i] || !util_format_is_pure_integer(color[i]->view_format))
+         continue;
+      union pipe_color_union each;
+      clear_value(color[i]->view_format, clear_color, &each);
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, NULL, &each, 0.0, 0);
+      cleared = true;
+   }
    if (mask)
       pipe->clear(pipe, mask, NULL, &clear, clear_depth ? (double)*clear_depth : 0.0,
                   clear_stencil ? *clear_stencil & 0xff : 0);
+   cleared = cleared || mask != 0;
    if (kept)
       return 0;     /* (the command buffer's flush and fence say when it is done; the surfaces are the textures') */
-   rc = finish_or_say_why(device, mask != 0, "clear", why, why_size);
+   rc = finish_or_say_why(device, cleared, "clear", why, why_size);
    pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
 out:
    for (unsigned i = 0; i < color_count; i++)

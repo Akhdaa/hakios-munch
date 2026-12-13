@@ -7,6 +7,7 @@
 #import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -133,6 +134,15 @@ allow_all(unsigned poll)
 	}
 }
 
+static void
+location_enable_timeout(int signo)
+{
+	(void)signo;
+	static const char message[] = "loc_enable: Location Services did not answer within 30 s\n";
+	(void)write(STDERR_FILENO, message, sizeof(message) - 1);
+	_exit(2);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -140,7 +150,9 @@ main(int argc, char **argv)
 		char args[4096] = {0};
 		size_t size = sizeof(args) - 1;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-		    boot_arg_number(args, "munch_modem_loc=") == 0 || boot_arg_number(args, "munch_loc_enable=") == 0) {
+		    boot_arg_number(args, "munch_modem_loc=") == 0 ||
+		    boot_arg_number_default(args, "munch_loc_enable=", 1) == 0) {
+			/* munch_loc_enable=0  Leaves Location Services' switch as iOS has it (default 1: on, as alioth). */
 			return 0;
 		}
 		if (!gnss_ram_var(args)) {
@@ -173,11 +185,26 @@ main(int argc, char **argv)
 		if (![CLLocationManager respondsToSelector:@selector(setLocationServicesEnabled:)]) {
 			return 1;
 		}
-		for (unsigned i = 0; i < 20 && [CLLocationManager locationServicesEnabled] != want; i++) {
+		/* The native job can retry if CoreLocation's synchronous request wedges during boot. */
+		BOOL boot_job = argc == 1 && boot_arg_number(args, "munch_commcenter=") == 1;
+		if (boot_job) {
+			struct sigaction action = { .sa_handler = location_enable_timeout };
+			sigemptyset(&action.sa_mask);
+			if (sigaction(SIGALRM, &action, NULL) != 0) {
+				return 1;
+			}
+			alarm(30);
+		}
+		BOOL enabled = [CLLocationManager locationServicesEnabled];
+		for (unsigned i = 0; i < 20 && enabled != want; i++) {
 			[CLLocationManager setLocationServicesEnabled:want];
 			usleep(250000);
+			enabled = [CLLocationManager locationServicesEnabled];
 		}
-		if ([CLLocationManager locationServicesEnabled] != want) {
+		if (boot_job) {
+			alarm(0);
+		}
+		if (enabled != want) {
 			return 2;
 		}
 		printf("loc_enable: Location Services %s\n", want ? "enabled" : "disabled");

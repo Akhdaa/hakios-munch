@@ -22,7 +22,6 @@ bool munch_alt_clients_native(void);
 void munch_alt_clients_online(bool published);
 void munch_alt_clients_lost(void);
 void munch_alt_clients_link(bool available);
-bool munch_alt_clients_pdp(bool internet_active);
 void munch_alt_clients_tick(void);
 void munch_alt_clients_server(bool arrived, uint32_t service, uint32_t instance, uint32_t node, uint32_t port);
 bool munch_alt_clients_receive(uint32_t local, uint32_t node, uint32_t port, const void *body, uint32_t bytes);

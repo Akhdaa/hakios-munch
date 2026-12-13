@@ -30,6 +30,11 @@ signaturePromiseFromData:type:bag:]` and `-[AMSMescalFairPlay signData:error:]`.
 answer, each of them falls back to the phone's own path, which fails as it did before. sapd listens on
 the loopback address only and is not meant to be reached from another machine.
 
+**On POCO F4 (`munch`, iOS 16.5):** run `bash tools/appleid/setup.sh` to install missing host tools, build
+`apple-auth`, and build `sapd-ios` into `$HOME/hakios-build/sapd`. Then build `userland/build.sh` with
+`APPLEID=1` (`SAPD_DIR` is auto-detected from `$HOME/hakios-build/sapd`, or pass `SAPD_DIR=/path` /
+`SAPD_DIR=` explicitly). See `tools/appleid/README.md` for the full munch flow.
+
 ## Where it comes from
 
 There is no ready-made sapd to download, and none should be published: what the build produces

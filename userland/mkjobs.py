@@ -41,7 +41,8 @@ drive hardware that is not there or do things nobody wants here.
 
 With --munch-commcenter, stage the native baseband job set; labels enabled
 through OSLOG or OSLOG_DEBUG write os_log to /private/var/log/abm, which the
-com.hakios.abm-log job masks and forwards to the console.
+com.hakios.abm-log job masks and forwards to the console. With logging enabled,
+--abm-log-skeleton FILE stages the RAM directory and /dev/null fallback paths.
 """
 import os
 import plistlib
@@ -249,6 +250,11 @@ if '--staged-root' in args:
     i = args.index('--staged-root')
     staged_root = args[i + 1]
     del args[i:i + 2]
+abm_log_skeleton = None
+if '--abm-log-skeleton' in args:
+    i = args.index('--abm-log-skeleton')
+    abm_log_skeleton = args[i + 1]
+    del args[i:i + 2]
 args = [a for a in args if a not in ('--rest', '--munch-commcenter')]
 src_root, dest, labels = args[0], args[1], args[2:]
 oslog = os.environ.get('OSLOG', '').split()
@@ -295,7 +301,10 @@ munch_log_dir = '/private/var/log/abm'          # made by init from var.skel (bu
 
 
 def stage_munch_commcenter():
-    logged = 0
+    logged = [label for label in munch_phone_jobs
+              if 'all' in oslog or label in oslog or label in oslog_debug]
+    if logged and not abm_log_skeleton:
+        raise SystemExit('mkjobs.py: --abm-log-skeleton is required for CommCenter os_log')
     for label in munch_phone_jobs:
         name = f'{label}.plist'
         with open(f'{src}/{name}', 'rb') as f:
@@ -303,6 +312,9 @@ def stage_munch_commcenter():
         if label == 'com.apple.CommCenter':
             # The injected readiness wait runs before main.
             for service, options in job['MachServices'].items():
+                # ABM's QMI clients can connect before its own ATCS listener checks in.
+                if service == 'com.apple.commcenter.atcs.xpc':
+                    continue
                 if options is True:
                     options = {}
                     job['MachServices'][service] = options
@@ -314,7 +326,7 @@ def stage_munch_commcenter():
                 job.pop(key, None)
             job['StandardErrorPath'] = '/dev/console'
 
-        if 'all' in oslog or label in oslog or label in oslog_debug:
+        if label in logged:
             program = job.get('Program') or job['ProgramArguments'][0]
             if not present(program):
                 raise SystemExit(f'mkjobs.py: {label}: {program} missing from system image')
@@ -323,7 +335,6 @@ def stage_munch_commcenter():
             if label in oslog_debug:
                 environment['OS_ACTIVITY_MODE'] = 'debug'
             job['StandardErrorPath'] = f'{munch_log_dir}/{label}.log'
-            logged += 1
 
         # The alternate directory may share hard links with the base set.
         target = f'{dest}/{name}'
@@ -334,6 +345,11 @@ def stage_munch_commcenter():
         os.chmod(target, 0o644)
 
     if logged:
+        # Until init mounts capped ramfs here, stderr goes to /dev/null.
+        with open(abm_log_skeleton, 'a', encoding='ascii') as f:
+            f.write(f'r\t0755\t0\t0\t{munch_log_dir}\n')
+            for label in logged:
+                f.write(f'r\t/dev/null\t{munch_log_dir}/{label}.log\n')
         job = {
             'Label': 'com.hakios.abm-log',
             'ProgramArguments': [munch_log_relay, '--follow', munch_log_dir],

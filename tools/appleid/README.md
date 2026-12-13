@@ -19,7 +19,19 @@ No prebuilt `sapd` binaries, Apple SAP assets, credentials, EFS, or system image
 - For `tools/sapd/build-ios.sh`: Go 1.25+, CMake, Ninja, `pkg-config`, and `/usr/bin/clang`, `clang++`, `llvm-ar`, `llvm-ranlib`, `llvm-install-name-tool`.
 - Internet access on the first build to fetch `mbedTLS`, `apple-auth`, `ipatool` v2.7.0, Unicorn 2.1.4, and Apple's SAP assets.
 
-## Step 1: Build Apple ID static dependencies (once)
+## Quick setup (recommended)
+
+Run the one-shot setup script from the repository root. It installs Go, CMake, Ninja, and a `pkg-config` shim into `~/.local` if missing (no `sudo`), runs `tools/mk-appleid-deps.sh`, and builds `sapd-ios` + Apple SAP assets into `$HOME/hakios-build/sapd`:
+
+```sh
+bash tools/appleid/setup.sh
+```
+
+Pass `--rebuild` to force a clean rebuild of both `apple-auth` and `sapd-ios`.
+
+## Manual steps
+
+### Step 1: Build Apple ID static dependencies (once)
 
 From the repository root:
 

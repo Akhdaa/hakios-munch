@@ -137,6 +137,29 @@ select_ram_telephony_jobs(int passcode)
 	}
 }
 
+static void
+mount_abm_logs(void)
+{
+	static const char dir[] = "/private/var/log/abm";
+	struct stat st;
+	int supported = 0;
+	size_t size = sizeof(supported);
+	uint32_t cap_mb = 4;
+
+	if (stat(in_image("/LaunchDaemons.munch-commcenter/com.hakios.abm-log.plist"), &st) != 0) {
+		return;
+	}
+	if (sysctlbyname("kern.ramfs_mount_limit", &supported, &size, NULL, 0) != 0 ||
+	    size != sizeof(supported) || supported != 1 || mount("ramfs", dir, 0, &cap_mb) != 0) {
+		/* The staged stderr paths lead to /dev/null until the capped mount covers them. */
+		puts("init: capped ABM log mount unavailable, stderr discarded");
+		return;
+	}
+	if (chmod(dir, 01777) != 0) {
+		puts("init: could not set ABM log directory permissions");
+	}
+}
+
 /* JopangJovan/hackios-xnu-kernel-umi 924a0a0 (MIT) loads the stock job
  * after modem startup. Wait before handing PID 1 to launchd so demand for
  * a Mach service cannot start CommCenter before its IOKit provider exists. */
@@ -164,6 +187,7 @@ select_ram_commcenter_jobs(int passcode)
 	int online = 0;
 	size_t size = sizeof(online);
 	if (sysctlbyname("kern.hakios.munch_commcenter_online", &online, &size, NULL, 0) == 0) {
+		mount_abm_logs();
 		if (passcode) ram_jobs = "/LaunchDaemons.munch-commcenter";
 		else check(bind_dir(source, in_image("/LaunchDaemons")), "the Munch native CommCenter jobs");
 		return;
@@ -1117,7 +1141,9 @@ mount_writable(void)
 			*end = 0;
 		}
 		count = split_tabs(line, f, 6);
-		if (count == 5 && f[0][0] == 'd') {
+		/* 'r' entries are directories, links or files for volatile boots without the saver. */
+		const int ram_seed = f[0][0] == 'r' && !var_kept && ram_seeds;
+		if (count == 5 && (f[0][0] == 'd' || ram_seed)) {
 			int mode = (int)parse_number(f[1], 8);
 
 			/* on the kept volume most of them are there from the boots before */
@@ -1127,12 +1153,11 @@ mount_writable(void)
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
 			made++;
-		} else if (count == 3 && f[0][0] == 'l') {
+		} else if (count == 3 && (f[0][0] == 'l' || ram_seed)) {
 			symlink(f[1], f[2]);
-		} else if (count == 6 && (f[0][0] == 'f' || (f[0][0] == 'r' && !var_kept && ram_seeds))) {
+		} else if (count == 6 && (f[0][0] == 'f' || ram_seed)) {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image;
-			 * on the kept volume only if it is not there yet -- what Darwin made of it since is what counts.
-			 * The 'r' entries are overrides only when /private/var is in RAM and the saver is disabled. */
+			 * on the kept volume only if it is not there yet -- what Darwin made of it since is what counts. */
 			if (var_kept && lstat(f[4], &st) == 0) {
 				files++;
 			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),

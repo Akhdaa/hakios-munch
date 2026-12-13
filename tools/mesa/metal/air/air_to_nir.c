@@ -118,7 +118,7 @@ same_ptr(const struct air_ptr *a, const struct air_ptr *b)
           nir_src_as_uint(nir_src_for_ssa(b->offset));
 }
 
-static struct air_val *
+struct air_val *
 air_val_agg(struct air_ctx *c, unsigned n)
 {
    struct air_val *v = rzalloc(c->mem_ctx, struct air_val);
@@ -190,6 +190,40 @@ unsigned
 air_nir_components(const struct air_type *t)
 {
    return t->kind == AIR_TYPE_VECTOR ? t->count : 1;
+}
+
+/*
+ * (12-09, W9 A4) A VECTOR OF A WIDTH NIR HAS NO VECTOR FOR -- NIR's are 1 to 5, 8 and 16 lanes
+ * (nir_num_components_valid), LLVM's any number: NRFV3's ycc2rgb builds its 3x3 matrix as a <9 x float> of nine
+ * insertelements and takes the rows out with three shufflevectors. Built as a nine-lane NIR def it died: nir_op_vec
+ * asserts "bad component count" (and a release build, past the assertion, crashed printing the library's NIR).
+ * Such a vector is CARRIED as an aggregate of its lanes (AIR_VAL_AGG, one scalar each): a constant, an undef, an
+ * insertelement, an extractelement and a shufflevector take it and make it; anything else that meets it is refused
+ * by name ("an aggregate where a number belongs", air_get_ssa). No vector of a width NIR has is touched by this.
+ */
+static bool
+odd_vector(const struct air_type *t)
+{
+   return t && t->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(t->count);
+}
+
+/* lane k of a value that is a vector (an SSA def) or an odd-width vector's lanes (above); NULL past its end */
+static nir_def *
+vector_lane(struct air_ctx *c, struct air_val *v, unsigned k, unsigned bits)
+{
+   if (v->kind == AIR_VAL_SSA)
+      return k < v->def->num_components ? nir_channel(&c->b, v->def, k) : NULL;
+   if (v->kind != AIR_VAL_AGG || k >= v->num_elems)
+      return NULL;
+   if (!v->elems[k] || v->elems[k]->kind != AIR_VAL_SSA)
+      return nir_undef(&c->b, 1, bits);
+   return v->elems[k]->def;
+}
+
+static unsigned
+vector_lanes(const struct air_val *v)
+{
+   return v->kind == AIR_VAL_SSA ? v->def->num_components : v->kind == AIR_VAL_AGG ? v->num_elems : 0;
 }
 
 /* The glsl type a NIR function parameter needs to carry a value of this AIR
@@ -366,7 +400,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = t->elem };
          return air_val_ptr(c, p);
       }
-      if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY || odd_vector(t)) {
          unsigned n = t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count;
          struct air_val *v = air_val_agg(c, n);
          for (unsigned i = 0; i < n; i++) {
@@ -388,6 +422,12 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          /* fields stay NONE until insertvalue puts something there */
          return v;
       }
+      if (odd_vector(t)) {   /* (12-09: its lanes, each an undef scalar) */
+         struct air_val *v = air_val_agg(c, t->count);
+         for (unsigned i = 0; i < t->count; i++)
+            v->elems[i] = air_val_ssa(c, nir_undef(&c->b, 1, air_nir_bit_size(c, t->elem)));
+         return v;
+      }
       if (t->kind == AIR_TYPE_POINTER) {
          struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = t->elem };
          return air_val_ptr(c, p);
@@ -395,7 +435,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       return air_val_ssa(c, nir_undef(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
 
    case AIR_CONST_AGGREGATE: {
-      if (t->kind == AIR_TYPE_VECTOR) {
+      if (t->kind == AIR_TYPE_VECTOR && !odd_vector(t)) {   /* (an odd width: its lanes, below) */
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
          if (k->num_elems > NIR_MAX_VEC_COMPONENTS)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
@@ -415,7 +455,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       const struct air_type *et = t->kind == AIR_TYPE_STRUCT ? NULL : t->elem;
       if (!et)
          return air_error(c, "instruction: a data constant of a struct type"), NULL;
-      if (t->kind == AIR_TYPE_VECTOR) {
+      if (t->kind == AIR_TYPE_VECTOR && !odd_vector(t)) {   /* (an odd width: its lanes, below) */
          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
          if (k->num_elems > NIR_MAX_VEC_COMPONENTS)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
@@ -1150,15 +1190,47 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
       if (c->options && c->options->grid_inputs)
          return grid_input(c, AIR_GRID_INPUT_THREADS);
       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
-   case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
-   case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
-   case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
+   /* (W10 P3.3) in a simd32 module (air_ctx.simd32) the SIMD-group is Metal's 32 lanes: a 32-aligned cluster of
+    * ir3's 64- or 128-lane wave (a wave is consecutive threads: ir3_nir_lower_subgroup_id_cs forces linear
+    * dispatch), its lane the low 5 bits of the wave's, its index the clusters before it */
+   /* (W10 P3.5) and in a kernel with metal_simd32=1 (air_ctx.simd_lanes: the cluster's width K, 32 on the phone) the
+    * same at K: a vertex or fragment shader keeps the implementation's group then (air_simd32_stage_note) */
+   case AIR_SV_SIMD_LANE:
+      if (c->simd_lanes && c->nir->info.stage == MESA_SHADER_COMPUTE)   /* (= the wave's lane & 31 on ir3) */
+         return nir_iand_imm(&c->b, nir_load_local_invocation_index(&c->b), c->simd_lanes - 1);
+      if (c->simd_lanes)
+         return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), c->simd_lanes - 1);
+      air_simd32_stage_note(c);
+      return nir_load_subgroup_invocation(&c->b);
+   case AIR_SV_SIMD_INDEX:
+      if (c->simd_lanes && c->nir->info.stage == MESA_SHADER_COMPUTE)
+         return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), util_logbase2(c->simd_lanes));
+      if (c->simd_lanes)
+         return nir_iadd(&c->b, nir_imul(&c->b, nir_load_subgroup_id(&c->b),
+                                         nir_ushr_imm(&c->b, nir_load_subgroup_size(&c->b),
+                                                      util_logbase2(c->simd_lanes))),
+                         nir_ushr_imm(&c->b, nir_load_subgroup_invocation(&c->b), util_logbase2(c->simd_lanes)));
+      air_simd32_stage_note(c);
+      return nir_load_subgroup_id(&c->b);
+   case AIR_SV_SIMD_WIDTH:
+      if (c->simd_lanes)
+         return nir_imm_int(&c->b, c->simd_lanes);
+      air_simd32_stage_note(c);
+      return nir_load_subgroup_size(&c->b);
    /* ir3 has this one and computes it rather than reading a register:
     * ir3_nir_lower_subgroup_id_cs turns load_num_subgroups into
     * 1 + ((threads_per_threadgroup - 1) >> the SIMD-width shift), which folds
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
-   case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_SIMDS_PER_TG:
+      if (c->simd_lanes) {   /* (W10 P3.3) the threadgroup's 32-lane groups, the last maybe partly empty */
+         nir_def *size = nir_load_workgroup_size(&c->b);
+         nir_def *threads = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1)),
+                                     nir_channel(&c->b, size, 2));
+         return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, threads, c->simd_lanes - 1), util_logbase2(c->simd_lanes));
+      }
+      air_simd32_stage_note(c);
+      return nir_load_num_subgroups(&c->b);
    /* (the K40's, 11-17) the lane's place in its quad, the quad's in the threadgroup, and the threadgroup's quads
     * (rounded up: the last may be partly empty) -- iOS 16.5's VideoProcessing kernels read the first */
    case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
@@ -2037,6 +2109,43 @@ air_fc_locations_enabled(void)
 #endif
    }
    return on != 0;
+}
+
+/*
+ * (W10 P3.5) Boot-arg metal_simd32=1 (HAKIOS_AIR_SIMD32=1 in a host build), off by default: METAL'S 32-LANE
+ * SIMD-GROUP IN EVERY KERNEL, exactly -- the group a 32-lane cluster of the Adreno's 64- or 128-lane wave, every
+ * SIMD-group function taken over that cluster (air_intrinsics.c "metal_simd32"), so that a kernel with 32 written
+ * into it (Core Image's _ci_writeSIMD_420, ACT's icp_pass_*: tools/air/ci/simd-audit.py) is right, and
+ * threadExecutionWidth says 32 and is true. Off, a kernel's SIMD-group is the wave (air.get_simd_width reads 64 or
+ * 128). HAKIOS_AIR_SIMD32_LANES=4, 8 or 16 (tests) makes the cluster that wide: llvmpipe's SIMD-group is 4 to 16
+ * lanes, and the model's arithmetic is the same at any power of two (tools/air/kernelchecks.py runs it at 4 inside
+ * llvmpipe's 8). The cluster's width, 0 when off. Asked once.
+ */
+unsigned
+air_simd32_width(void)
+{
+   static int width = -1;
+   if (width < 0) {
+      const char *e = getenv("HAKIOS_AIR_SIMD32");
+      bool on = e != NULL && e[0] == '1';
+#ifdef __APPLE__
+      char args[1100] = "";
+      size_t len = sizeof(args) - 1;
+      /* (12-10) on the phone a DEFAULT now (metal.simd2 passes at width 32 everywhere): metal_simd32=0 turns it off;
+       * HAKIOS_AIR_SIMD32 set decides either way (the host builds CI runs keep their env-only behaviour) */
+      if (e == NULL) {
+         on = true;
+         if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0)
+            for (const char *at = strstr(args, "metal_simd32=0"); at; at = strstr(at + 1, "metal_simd32=0"))
+               if ((at == args || at[-1] == ' ') && (at[14] == '\0' || at[14] == ' '))
+                  on = false;
+      }
+#endif
+      const char *l = getenv("HAKIOS_AIR_SIMD32_LANES");
+      unsigned w = l && (!strcmp(l, "4") || !strcmp(l, "8") || !strcmp(l, "16")) ? (unsigned)atoi(l) : 32;
+      width = on ? (int)w : 0;
+   }
+   return (unsigned)width;
 }
 
 static int function_constant_index(struct air_ctx *c, const struct air_global *g);
@@ -3442,6 +3551,29 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_EXTRACTELT: {
+      if (odd_vector(in->operands[0]->type)) {
+         /* (12-09) a lane of an odd-width vector (odd_vector): the lane, or at a run-time index the lane it names */
+         struct air_val *agg = air_get(c, in->operands[0]);
+         nir_def *i = air_get_ssa(c, in->operands[1]);
+         if (!agg || !i)
+            return false;
+         unsigned bits = air_nir_bit_size(c, in->base.type), n = vector_lanes(agg);
+         if (agg->kind != AIR_VAL_AGG)
+            return air_error(c, "instruction: an extractelement of a %u-lane vector that is not its lanes", n);
+         if (i->bit_size == 1)
+            i = nir_b2i32(&c->b, i);
+         nir_def *r;
+         if (nir_src_is_const(nir_src_for_ssa(i))) {
+            uint64_t k = nir_src_as_uint(nir_src_for_ssa(i));
+            r = k < n ? vector_lane(c, agg, k, bits) : nir_undef(&c->b, 1, bits);
+         } else {
+            r = vector_lane(c, agg, 0, bits);
+            for (unsigned k = 1; k < n; k++)
+               r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, i, k), vector_lane(c, agg, k, bits), r);
+         }
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
       nir_def *v = air_get_ssa(c, in->operands[0]);
       nir_def *i = air_get_ssa(c, in->operands[1]);
       if (!v || !i)
@@ -3453,6 +3585,32 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_INSERTELT: {
+      if (odd_vector(in->base.type)) {
+         /* (12-09) a lane of an odd-width vector (odd_vector) replaced: new lanes, the one named the value -- at a
+          * run-time index each lane chosen by a compare, as nir_vector_insert does it */
+         struct air_val *agg = air_get(c, in->operands[0]);
+         nir_def *x = air_get_ssa(c, in->operands[1]);
+         nir_def *i = air_get_ssa(c, in->operands[2]);
+         if (!agg || !x || !i)
+            return false;
+         unsigned bits = air_nir_bit_size(c, in->base.type->elem), n = in->base.type->count;
+         if (agg->kind != AIR_VAL_AGG || agg->num_elems != n)
+            return air_error(c, "instruction: an insertelement into a %u-lane vector that is not its lanes", n);
+         if (i->bit_size == 1)
+            i = nir_b2i32(&c->b, i);
+         struct air_val *r = air_val_agg(c, n);
+         bool imm = nir_src_is_const(nir_src_for_ssa(i));
+         uint64_t at = imm ? nir_src_as_uint(nir_src_for_ssa(i)) : 0;
+         for (unsigned k = 0; k < n; k++) {
+            nir_def *lane = vector_lane(c, agg, k, bits);
+            if (imm)
+               r->elems[k] = air_val_ssa(c, k == at ? x : lane);
+            else
+               r->elems[k] = air_val_ssa(c, nir_bcsel(&c->b, nir_ieq_imm(&c->b, i, k), x, lane));
+         }
+         air_set(c, &in->base, r);
+         return true;
+      }
       nir_def *v = air_get_ssa(c, in->operands[0]);
       nir_def *x = air_get_ssa(c, in->operands[1]);
       nir_def *i = air_get_ssa(c, in->operands[2]);
@@ -3473,14 +3631,31 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_SHUFFLEVEC: {
-      nir_def *x = air_get_ssa(c, in->operands[0]);
-      nir_def *y = air_get_ssa(c, in->operands[1]);
+      /* (12-09) an odd-width vector (odd_vector) on either side, or as the result, is its lanes: the operands as
+       * values, a lane taken from either by vector_lane, the result built as lanes when it is one */
+      struct air_val *xv = NULL, *yv = NULL;
+      const bool lanes = odd_vector(in->operands[0]->type) || odd_vector(in->operands[1]->type) ||
+                         odd_vector(in->base.type);
+      nir_def *x = NULL, *y = NULL;
+      if (lanes) {
+         xv = air_get(c, in->operands[0]);
+         yv = air_get(c, in->operands[1]);
+         if (!xv || !yv)
+            return false;
+      } else {
+         x = air_get_ssa(c, in->operands[0]);
+         y = air_get_ssa(c, in->operands[1]);
+      }
       struct air_val *mv = air_get(c, in->operands[2]);
-      if (!x || !y || !mv)
+      if ((!lanes && (!x || !y)) || !mv)
          return false;
       unsigned n = air_nir_components(in->base.type);
-      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-      if (n > NIR_MAX_VEC_COMPONENTS)
+      /* (W10 P3.3) an odd-width result (odd_vector) may be wider than a NIR vector: MPSNeuralNetwork's
+       * MatrixFullyConnected kernels make a <64 x float> simdgroup_matrix container by a shufflevector */
+      nir_def *comps_vec[NIR_MAX_VEC_COMPONENTS];
+      nir_def **comps = n > NIR_MAX_VEC_COMPONENTS && odd_vector(in->base.type) ?
+                        ralloc_array(c->mem_ctx, nir_def *, n) : comps_vec;
+      if (n > NIR_MAX_VEC_COMPONENTS && !odd_vector(in->base.type))
          return air_error(c, "instruction: a shuffle of %u components", n);
       /* the mask is a constant vector, or zeroinitializer, or undef */
       const struct air_constant *mk = air_value_as_constant(in->operands[2]);
@@ -3516,6 +3691,19 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                              air_value_kind_name(in->operands[2]),
                              mk ? mk->num_elems : 0, n);
          }
+         if (lanes) {
+            unsigned bits = air_nir_bit_size(c, air_type_scalar(in->base.type));
+            unsigned nx = vector_lanes(xv), ny = vector_lanes(yv);
+            if (undef)
+               comps[i] = nir_undef(&c->b, 1, bits);
+            else if (sel < nx)
+               comps[i] = vector_lane(c, xv, sel, bits);
+            else if (sel - nx < ny)
+               comps[i] = vector_lane(c, yv, sel - nx, bits);
+            else
+               return air_error(c, "instruction: a shuffle index past its inputs");
+            continue;
+         }
          if (undef) {
             comps[i] = nir_undef(&c->b, 1, x->bit_size);
          } else if (sel < x->num_components) {
@@ -3525,6 +3713,13 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          } else {
             return air_error(c, "instruction: a shuffle index past its inputs");
          }
+      }
+      if (odd_vector(in->base.type)) {
+         struct air_val *r = air_val_agg(c, n);
+         for (unsigned i = 0; i < n; i++)
+            r->elems[i] = air_val_ssa(c, comps[i]);
+         air_set(c, &in->base, r);
+         return true;
       }
       air_set(c, &in->base, air_val_ssa(c, nir_vec(&c->b, comps, n)));
       return true;
@@ -3638,6 +3833,23 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       }
       if (reads_pointer_slot(c, p->ptr, in->base.type))
          return air_error(c, "instruction: a local that keeps a pointer read as a number");
+      if (odd_vector(in->base.type)) {
+         /* (W10 P3.3) an odd-width vector loaded lane by lane, each at its place in the vector's layout (the
+          * elements' store size apart, as LLVM lays a vector out) -- the lanes kept only (air_simd32_lanes: a
+          * simdgroup_matrix container's two) */
+         const struct air_type *et = in->base.type->elem;
+         unsigned esz = DIV_ROUND_UP(air_type_bit_size(et), 8);
+         struct air_val *v = air_val_agg(c, in->base.type->count);
+         for (unsigned k = 0; k < air_simd32_lanes(c, in->base.type); k++) {
+            nir_def *e = air_load_ptr(c, air_ptr_add(c, p->ptr, nir_imm_int(&c->b, k * esz)), et,
+                                      k ? MIN2(esz, MAX2(in->align, 1)) : in->align);
+            if (!e)
+               return false;
+            v->elems[k] = air_val_ssa(c, e);
+         }
+         air_set(c, &in->base, v);
+         return true;
+      }
       nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
       if (!res)
          return false;
@@ -3667,6 +3879,22 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (p->kind == AIR_VAL_PTR_SELECT)
          return air_error(c, "instruction: a store through a chosen pointer, which would "
                              "have to write both of them");
+      if (odd_vector(in->operands[0]->type) && sv->kind == AIR_VAL_AGG && p->kind == AIR_VAL_PTR) {
+         /* (W10 P3.3) lane by lane, as the load above; a lane that is undefined is not written */
+         const struct air_type *et = in->operands[0]->type->elem;
+         unsigned esz = DIV_ROUND_UP(air_type_bit_size(et), 8), bits = air_nir_bit_size(c, et);
+         for (unsigned k = 0; k < air_simd32_lanes(c, in->operands[0]->type); k++) {
+            nir_def *e = vector_lane(c, sv, k, bits);
+            if (!e)
+               return false;
+            if (e->parent_instr->type == nir_instr_type_undef)
+               continue;
+            if (!air_store_ptr(c, air_ptr_add(c, p->ptr, nir_imm_int(&c->b, k * esz)), e,
+                               k ? MIN2(esz, MAX2(in->align, 1)) : in->align))
+               return false;
+         }
+         return true;
+      }
       nir_def *v = air_get_ssa(c, in->operands[0]);
       if (!v)
          return false;
@@ -4652,6 +4880,16 @@ translate_body(struct air_ctx *c)
             return air_error(c, "instruction: a phi of %s, which NIR has no register for",
                              in->base.type->kind == AIR_TYPE_STRUCT ? "a struct"
                                                                     : "an array");
+         if (odd_vector(in->base.type)) {
+            /* (W10 P3.3) a phi of an odd-width vector (odd_vector: carried as its lanes) -- simdgroup_matrix
+             * accumulators in the MPS kernels' loops -- is a register per lane kept (air_simd32_lanes) */
+            unsigned n = air_simd32_lanes(c, in->base.type);
+            nir_def **regs = ralloc_array(c->mem_ctx, nir_def *, n);
+            for (unsigned k = 0; k < n; k++)
+               regs[k] = nir_decl_reg(&entry, 1, air_nir_bit_size(c, in->base.type->elem), 0);
+            _mesa_hash_table_insert(c->phi_regs, in, regs);
+            continue;
+         }
          nir_def *reg = nir_decl_reg(&entry, air_nir_components(in->base.type),
                                      air_nir_bit_size(c, in->base.type), 0);
          _mesa_hash_table_insert(c->phi_regs, in, reg);
@@ -4686,6 +4924,14 @@ translate_body(struct air_ctx *c)
             continue;
          }
          struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
+         if (odd_vector(in->base.type)) {   /* (W10 P3.3) its lanes, a register each */
+            nir_def **regs = e->data;
+            struct air_val *v = air_val_agg(c, in->base.type->count);
+            for (unsigned k = 0; k < air_simd32_lanes(c, in->base.type); k++)
+               v->elems[k] = air_val_ssa(c, nir_load_reg(&c->b, regs[k]));
+            air_set(c, &in->base, v);
+            continue;
+         }
          air_set(c, &in->base,
                  air_val_ssa(c, nir_load_reg(&c->b, e->data)));
       }
@@ -4812,6 +5058,20 @@ translate_body(struct air_ctx *c)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
             nir_def *val;
+            if (odd_vector(in->base.type)) {   /* (W10 P3.3) lane by lane into the phi's registers */
+               struct air_val *v = air_get(c, in->operands[k]);
+               if (!v)
+                  return false;
+               if (v->kind != AIR_VAL_AGG)
+                  return air_error(c, "instruction: a phi operand of a %u-lane vector that is not its lanes",
+                                   (unsigned)in->base.type->count);
+               nir_def **regs = re->data;
+               unsigned bits = air_nir_bit_size(c, in->base.type->elem);
+               for (unsigned l = 0; l < air_simd32_lanes(c, in->base.type); l++)
+                  nir_store_reg(&c->b, vector_lane(c, v, l, bits), regs[l]);
+               *(nir_cursor *)ce->data = c->b.cursor;
+               continue;
+            }
             if (in->base.type->kind == AIR_TYPE_POINTER) {
                /* (the K40's, 11-17) a pointer phi's offset register (resolve_pointer_phi): this operand's
                 * offset, and the operand must name the phi's own buffer -- the back edge's is checked here */
@@ -5313,6 +5573,46 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       return NULL;
    }
    c.fn = fn;
+   /* (W10 P3.3) a module that calls a simdgroup_matrix or simdgroup_async_copy function is translated on Metal's
+    * 32-lane SIMD-group (air_ctx.simd32): every one of them was refused before this, so nothing that translated
+    * changes */
+   for (unsigned i = 0; i < c.m->num_functions; i++) {
+      const char *nm = c.m->functions[i]->base.name;
+      if (c.m->functions[i]->is_declaration && nm &&
+          (!strncmp(nm, "air.simdgroup_matrix_8x8_", 25) || !strncmp(nm, "air.simdgroup_async_copy_", 25)))
+         c.simd32 = true;
+   }
+   /* (W10 P3.5) metal_simd32=1: a kernel on Metal's 32-lane SIMD-group, every SIMD-group function clustered to it
+    * (air_intrinsics.c "metal_simd32"); a simd32 module's group is 32 lanes either way. The width is the info's
+    * (simd_width), which the pipeline's threadExecutionWidth reports. */
+   if (air_simd32_width() && stage == MESA_SHADER_COMPUTE) {
+      c.simd_lanes = c.simd32 ? 32 : air_simd32_width();
+      c.simd_clustered = true;
+      c.info->simd_width = c.simd_lanes;
+   } else if (c.simd32) {
+      c.simd_lanes = 32;
+   }
+   /* ... and one with more copies than a shader can carry is refused by name: each copy is a loop of its own here
+    * (air_intrinsics.c async_copy_op), and MPSMatrix's MatrixMultiplyNNA14_M32_N128_singlebuffer_all_types --
+    * 3 136 copies over every type its function constants choose between -- ran past metal-check's 300 s of debug
+    * ir3 and past llvmpipe's nesting limit (LP_MAX_TGSI_NESTING) the day it first translated */
+   unsigned copies = 0;
+   for (unsigned i = 0; c.simd32 && i < c.m->num_functions; i++) {
+      const struct air_function *f = c.m->functions[i];
+      for (unsigned bi = 0; !f->is_declaration && bi < f->num_blocks; bi++)
+         for (unsigned k = 0; k < f->blocks[bi].num_insts; k++) {
+            const struct air_inst *ci = f->blocks[bi].insts[k];
+            copies += ci->op == AIR_OP_CALL && ci->num_operands && ci->operands[0]->name &&
+                      !strncmp(ci->operands[0]->name, "air.simdgroup_async_copy_", 25);
+         }
+   }
+   if (copies > 256) {
+      if (error)
+         *error = ralloc_asprintf(mem_ctx, "simd: %u simdgroup_async_copy calls, each a loop of its own here: more "
+                                  "than a shader carries (256)", copies);
+      ralloc_free(ctx);
+      return NULL;
+   }
 
    c.nir = nir_shader_create(mem_ctx, stage, nir_options, NULL);
    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");

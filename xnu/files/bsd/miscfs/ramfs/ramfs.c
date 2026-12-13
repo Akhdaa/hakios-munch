@@ -2055,15 +2055,30 @@ const struct vnodeopv_desc ramfs_vnodeop_opv_desc = {
 /* ------------------------------------------------------------------------ */
 /* Mount operations                                                         */
 
-/* mount(2) with no arguments: an empty filesystem appears. */
+/* Let init detect kernels that support the optional mount argument. */
+SYSCTL_INT(_kern, OID_AUTO, ramfs_mount_limit, CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 1, "ramfs mount accepts a uint32_t size limit in MiB");
+
+/* A null mount argument keeps the default size. */
 static int
-ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unused vfs_context_t ctx)
+ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_context_t ctx)
 {
 	struct ramfs_mount *rm;
 	struct vfsstatfs *sp;
+	uint32_t max_mb = 0;
 
 	if (vfs_isupdate(mp)) {
 		return 0;
+	}
+	if (data != USER_ADDR_NULL) {
+		int error = copyin(data, &max_mb, sizeof(max_mb));
+
+		if (error != 0) {
+			return error;
+		}
+		if (max_mb == 0) {
+			return EINVAL;
+		}
 	}
 	rm = kalloc_type(struct ramfs_mount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
@@ -2071,6 +2086,9 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	rm->rm_next_ino = RAMFS_ROOT_INO + 1;
 	/* a runaway writer must not be able to take the whole machine: what memory allows, see ramfs_memory_room() */
 	rm->rm_max_pages = ramfs_size_pages();
+	if (max_mb != 0) {
+		rm->rm_max_pages = MIN(rm->rm_max_pages, atop_64((uint64_t)max_mb << 20));
+	}
 	printf("ramfs: a volume of %llu MB (memory that can be had now, above jetsam's critical line and %llu MB kept)\n",
 	    (unsigned long long)(ptoa_64(rm->rm_max_pages) >> 20), (unsigned long long)(ptoa_64(ramfs_keep_pages) >> 20));
 
