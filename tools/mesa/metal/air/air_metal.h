@@ -658,6 +658,67 @@ void rwa_translation_disk(uint64_t out[3]);
 /* How many of those hits came from the image seed, reset on reading. */
 uint64_t rwa_translation_seed_hits(void);
 
+/* (2026-12-09, W10 P0.3) What draws and dispatches bound since the last call, zeroed, as RWA_BC_* counts in out[0 .. n-1]
+ * (a caller built against fewer entries asks for fewer). Counted always -- a few additions a bind, under the caller's
+ * lock; the K40's metal_stats=1 says them. "The same" is what the stage's slot held already, as this library last
+ * bound it: a resource at the same offset and size (a copy is never the same). Answers how many it filled. */
+enum {
+   RWA_BC_DRAWS,              /* draws that bound their stages */
+   RWA_BC_CB,                 /* constant buffers bound, draws' stages and dispatches */
+   RWA_BC_CB_SAME,            /* ... a draw's, the same as its slot held */
+   RWA_BC_CB_SKIPPED,         /* ... of those, not bound again (HAKIOS_METAL_BIND_FILTER=1) */
+   RWA_BC_COPY_OFFSET,        /* constant buffers served by a copy (a user_buffer): an offset not a multiple of the
+                               * screen's alignment (ubo_offset_align: 64 on a6xx, HAKIOS_METAL_UBO_ALIGN) */
+   RWA_BC_COPY_OFFSET_BYTES,
+   RWA_BC_COPY_REST,          /* ... of them, sized as the rest of the buffer: no air.buffer_size (or a bigger one) */
+   RWA_BC_COPY_REST_BYTES,
+   RWA_BC_COPY_OTHER,         /* other copies: a stage's own constant data (software screens only) */
+   RWA_BC_COPY_OTHER_BYTES,
+   RWA_BC_COPY_TRIMMED_BYTES, /* bytes a copy left out, past the stage's last read (HAKIOS_METAL_UBO_RANGE=1) */
+   RWA_BC_SB,                 /* a draw's stage's shader buffers bound (one set_shader_buffers) */
+   RWA_BC_SB_SAME,
+   RWA_BC_SB_SKIPPED,
+   RWA_BC_VB,                 /* a draw's vertex buffers bound (one set_vertex_buffers) */
+   RWA_BC_VB_SAME,
+   RWA_BC_VB_SKIPPED,
+   RWA_BC_VIEWS,              /* a keep_bound draw's stage's sampler views: asked for */
+   RWA_BC_VIEWS_SAME,         /* ... the same as kept, so not bound (rwa_device.kept, since 11-16) */
+   RWA_BC_SAMPLERS,
+   RWA_BC_SAMPLERS_SAME,
+   /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1 (rwa_device.draw_lean): */
+   RWA_BC_LEAN_ATTACH,        /* draws whose attachment checks were skipped: the same pipeline and attachments */
+   RWA_BC_LEAN_CHECKS,        /* draws' stages whose binding checks were skipped (only direct buffers' offsets checked) */
+   RWA_BC_LEAN_SCISSOR,       /* scissors not set again: the same as set */
+   RWA_BC_LEAN_IMAGES,        /* a keep_bound draw's stage's images: asked for */
+   RWA_BC_LEAN_IMAGES_SAME,   /* ... the same as kept, so not bound */
+   /* (2026-12-10, W11 A2) freedreno's, for the process (tools/mesa/fd-state-stream.patch's hakios_fd_stat; 0 where
+    * freedreno has not got it): */
+   RWA_BC_FD_STREAM_RINGS,    /* streaming rings without a BO reference of their own (HAKIOS_FD_STATE_STREAM=1) */
+   RWA_BC_FD_STREAM_SKIPS,    /* ... rings emitted whose BO was not looked up in the submit's table again */
+   RWA_BC_FD_STREAM_BOS,      /* ... streaming BOs made, and their bytes */
+   RWA_BC_FD_STREAM_BO_BYTES,
+   RWA_BC_FD_TABLE_RESERVED,  /* ... submits whose BO tables were made the last one's size at once */
+   RWA_BC_FD_DESC_SETS,       /* descriptor-set BOs made (always) */
+   RWA_BC_FD_DESC_KEPT,       /* ... slots bound as they were, their descriptors kept (HAKIOS_FD_KEEP_DESC=1,
+                               * tools/mesa/metal/fd6-keep-desc.patch) */
+   RWA_BIND_COUNTS
+};
+unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
+
+/* (2026-12-10, W10 P7.1) What this library refused or served short so far in this process, counted whatever any
+ * switch says; the K40's metal_stats=1 says them on its "stats: refused:" line (looked up, not required). Fills up to
+ * n, answers how many there are. */
+enum {
+   RWA_RC_ROG,                /* render pipelines whose fragment function uses [[raster_order_group]], translated
+                               * without the ordering (no blend_coherent: the device answers NO for the feature) */
+   RWA_RC_ROG_REFUSED,        /* ... refused instead, under metal_strict=1 */
+   RWA_RC_SATALPHA_REFUSED,   /* render pipelines refused for an alpha factor of MTLBlendFactorSourceAlphaSaturated */
+   RWA_RC_SATALPHA_PROBE,     /* ... built with SRC_ALPHA_SATURATE as it is (metal_blend_probe=1) */
+   RWA_RC_SATALPHA_ONE,       /* ... built with One, Metal's F(a) = 1 (metal_blend_satalpha=1) */
+   RWA_RC_N
+};
+unsigned rwa_refusal_counts(uint64_t *out, unsigned n);
+
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
 
@@ -1552,6 +1613,12 @@ void rwa_set_trace(void (*fn)(const char *line));
  * hardware's fetch size keeps their vertex reads inside the buffers. */
 void rwa_device_set_index_walk(struct rwa_device *device, unsigned walk);
 int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
+
+/* (2026-12-10, W11 A1) A fence of rwa_flush asked about without a wait, the reference kept: every
+ * submit up to it handed to the kernel first (freedreno merges small submits and sends them only
+ * at the next large one or at a wait -- this is that send, now), then 1 when the GPU has passed
+ * it (or fence is NULL), 0 when not yet. No context is touched; any thread may call it. */
+int rwa_fence_peek(struct rwa_device *device, void *fence);
 
 /* (the K40's) A texture view over the whole of `texture`: a second texture sharing its
  * memory, in shape->pixel_format (one of the same texel size and kind) and shape->type (one

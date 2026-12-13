@@ -123,6 +123,182 @@ simd_reduction(const char *op, bool is_float, bool is_signed, nir_op *rop, unsig
    return *scan == 0 || *rop == nir_op_fadd || *rop == nir_op_iadd || *rop == nir_op_fmul || *rop == nir_op_imul;
 }
 
+/*
+ * -- (W10 P3.5) metal_simd32=1: METAL'S 32-LANE SIMD-GROUP, EXACTLY ---------------------------------------------
+ *
+ * Apple's GPUs all have 32-lane SIMD-groups, and Apple's own code has the 32 written in (tools/air/ci/simd-audit.py
+ * lists 58 kernels of the corpus: Core Image's _ci_writeSIMD_420, ACT's icp_pass_* -- an xor tree from 16, then
+ * simd_is_first, which on a 64-lane wave sums each half and keeps the first). The Adreno 650 has no 32-lane mode: ir3
+ * runs a kernel's waves at 64 or 128 lanes (a6xx THREAD64 / THREAD128). With boot-arg metal_simd32=1
+ * (air_simd32_width) a kernel's SIMD-group is a 32-ALIGNED CLUSTER OF THE WAVE instead -- consecutive threads, as ir3
+ * dispatches a kernel's threads linearly and llvmpipe does too -- K = air_ctx.simd_lanes lanes (32; a narrower K
+ * only in the software screen's tests), and every SIMD-group function is taken over the lane's own cluster:
+ *   - [[thread_index_in_simdgroup]] the thread's index & (K - 1), [[simdgroup_index_in_threadgroup]] its index / K,
+ *     [[threads_per_simdgroup]] and air.get_simd_width K, [[simdgroups_per_threadgroup]] the threadgroup's clusters
+ *     (air_to_nir.c load_sysval -- the matrix functions' 32-lane ids, the same formulas);
+ *   - shuffles inside the cluster: simd_shuffle(x, i) from the cluster's lane i & (K - 1); shuffle_xor by the mask's
+ *     low bits (a mask below K never leaves the cluster: the same instruction as off); shuffle_down / _up from the
+ *     lane delta away in the cluster, a lane with none keeping its value (Metal's rule, at the cluster's end);
+ *     rotate and fill (and_fill) by two shuffles of uniform distance and a select -- ir3's shfl takes a uniform
+ *     distance in one instruction, where a shuffle by lane number is a loop over the distinct distances;
+ *   - simd_broadcast / simd_broadcast_first: one read_invocation a cluster at a uniform lane (S32_CLUSTERS of them,
+ *     the lane's own picked), not a shuffle by lane number;
+ *   - reductions and prefix scans: the wave's own, one a cluster, each in a branch only that cluster's lanes take
+ *     (a reduction or a scan is over the lanes that are active; NIR has no clustered scan, and its clustered reduce
+ *     costs ten times as much on the A650: s32_scan);
+ *   - votes from a ballot of the wave (as 4 x 32 bits: ir3's widest wave): the cluster's K bits, shifted down --
+ *     simd_ballot and simd_active_threads_mask a 32-bit mask in the low bits of the vote, as Metal's simd_vote on 32
+ *     lanes; simd_all / simd_any / simd_vote's all() and any() over those bits; simd_is_first the lane whose bit is the
+ *     lowest. No kernel is held to one 64-lane wave for its votes then.
+ *   - the quad functions as without it (a quad is four lanes of a cluster either way).
+ * A wave holds at most S32_CLUSTERS clusters: 128 lanes at K = 32 (ir3's widest), 16 at a test K of 4 (llvmpipe's
+ * widest). Kernels only: a vertex or fragment shader keeps the implementation's SIMD-group (air_simd32_stage_note).
+ */
+#define S32_CLUSTERS 4
+
+static nir_block *new_block(struct air_ctx *c);
+
+void
+air_simd32_stage_note(struct air_ctx *c)
+{
+   if (air_simd32_width() && !c->simd_clustered && c->nir->info.stage != MESA_SHADER_COMPUTE)
+      air_note(c, "metal_simd32=1 applies to kernels only: this %s shader's SIMD-group functions and values are "
+                  "taken over the implementation's SIMD-group, as with the switch off (an Adreno 650 vertex or fragment "
+                  "shader has no lane number: no getfiberid on an a6xx gen3, and ir3 makes its group one lane)",
+               gl_shader_stage_name(c->nir->info.stage));
+}
+
+/* the lane's place in its cluster, and the cluster's first lane in the wave */
+static nir_def *
+s32_pos(struct air_ctx *c)
+{
+   return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), c->simd_lanes - 1);
+}
+
+static nir_def *
+s32_first(struct air_ctx *c)
+{
+   return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), ~(uint64_t)(c->simd_lanes - 1));
+}
+
+/* the bits of BALLOT (a uvec4 of the wave's 128 lanes at most) of the cluster that begins at wave lane FIRST (the
+ * lane's own: s32_first, or a constant), in the low K bits */
+static nir_def *
+s32_bits(struct air_ctx *c, nir_def *ballot, nir_def *first)
+{
+   nir_builder *b = &c->b;
+   unsigned mask = c->simd_lanes < 32 ? (1u << c->simd_lanes) - 1 : ~0u;
+   if (nir_src_is_const(nir_src_for_ssa(first))) {
+      unsigned f = nir_src_as_uint(nir_src_for_ssa(first));
+      return nir_iand_imm(b, nir_ushr_imm(b, nir_channel(b, ballot, f >> 5), f & 31), mask);
+   }
+   nir_def *word = nir_vector_extract(b, ballot, nir_ushr_imm(b, first, 5));
+   if (c->simd_lanes < 32)
+      word = nir_iand_imm(b, nir_ushr(b, word, nir_iand_imm(b, first, 31)), mask);
+   return word;
+}
+
+/* the lane's cluster's vote of COND, 32 bits */
+static nir_def *
+s32_vote(struct air_ctx *c, nir_def *cond)
+{
+   return s32_bits(c, nir_ballot(&c->b, 4, 32, cond), s32_first(c));
+}
+
+/* X of lane IDX[k] (uniform, below K) of each cluster k, for each lane its own cluster's: a read_invocation a cluster
+ * at a uniform lane -- cheap on ir3, where a shuffle by a lane number is a loop over the distances -- the index kept
+ * inside the wave (a wave of fewer than S32_CLUSTERS clusters reads one of its lanes for the rest, unused) */
+static nir_def *
+s32_read(struct air_ctx *c, nir_def *x, nir_def *const idx[S32_CLUSTERS])
+{
+   nir_builder *b = &c->b;
+   nir_def *last = nir_iadd_imm(b, nir_load_subgroup_size(b), -1);
+   nir_def *ci = nir_ushr_imm(b, nir_load_subgroup_invocation(b), util_logbase2(c->simd_lanes));
+   nir_def *r = NULL;
+   for (int k = S32_CLUSTERS - 1; k >= 0; k--) {
+      nir_def *v = nir_read_invocation(b, x, nir_umin(b, nir_iadd_imm(b, idx[k], k * c->simd_lanes), last));
+      r = r ? nir_bcsel(b, nir_ieq_imm(b, ci, k), v, r) : v;
+   }
+   return r;
+}
+
+/* simd_broadcast_first: the value of the first active lane of the lane's cluster */
+static nir_def *
+s32_broadcast_first(struct air_ctx *c, nir_def *x)
+{
+   nir_builder *b = &c->b;
+   nir_def *active = nir_ballot(b, 4, 32, nir_imm_true(b)), *idx[S32_CLUSTERS];
+   for (unsigned k = 0; k < S32_CLUSTERS; k++)
+      idx[k] = nir_find_lsb(b, s32_bits(c, active, nir_imm_int(b, k * c->simd_lanes)));
+   return s32_read(c, x, idx);
+}
+
+/* a reduction (SCAN 0) or an inclusive (1) / exclusive (2) scan over the lane's cluster: the wave's own, one a
+ * cluster, each in a branch only that cluster's lanes take -- a reduction or a scan is over the lanes that are active.
+ * NIR has no clustered scan, and its clustered reduce becomes, on the A650 (no getfiberid), a lowering whose path for
+ * a wave not wholly active shuffles by lane number (loops): 677 instructions and 14 loops for a simd_sum in the debug
+ * ir3, against about 70 this way (tools/air/ci/simd32-cost.py). As blocks: the function is unstructured until
+ * nir_lower_goto_ifs. */
+static nir_def *
+s32_scan(struct air_ctx *c, nir_def *x, nir_op op, unsigned scan)
+{
+   nir_builder *b = &c->b;
+   nir_builder top = nir_builder_at(nir_before_impl(b->impl));
+   nir_def *reg = nir_decl_reg(&top, x->num_components, x->bit_size, 0);
+   nir_def *ci = nir_ushr_imm(b, nir_load_subgroup_invocation(b), util_logbase2(c->simd_lanes));
+   for (unsigned k = 0; k < S32_CLUSTERS; k++) {
+      nir_block *then = new_block(c), *next = new_block(c);
+      nir_goto_if(b, then, nir_ieq_imm(b, ci, k), next);
+      b->cursor = nir_after_block(then);
+      nir_store_reg(b, scan == 1 ? nir_inclusive_scan(b, x, .reduction_op = op)
+                       : scan == 2 ? nir_exclusive_scan(b, x, .reduction_op = op)
+                                   : nir_reduce(b, x, .reduction_op = op), reg);
+      nir_goto(b, next);
+      b->cursor = nir_after_block(next);
+   }
+   return nir_load_reg(b, reg);
+}
+
+/* simd_shuffle_down / _up inside the cluster: the lane DELTA above (below) in it, a lane with none keeping X */
+static nir_def *
+s32_shift(struct air_ctx *c, nir_def *x, nir_def *delta, bool down)
+{
+   nir_builder *b = &c->b;
+   nir_def *pos = s32_pos(c);
+   nir_def *moved = down ? nir_shuffle_down(b, x, delta) : nir_shuffle_up(b, x, delta);
+   nir_def *inside = down ? nir_ult_imm(b, nir_iadd(b, pos, delta), c->simd_lanes) : nir_uge(b, pos, delta);
+   return nir_bcsel(b, inside, moved, x);
+}
+
+/* simd_shuffle_rotate_down / _up inside the cluster: (pos +- delta) mod K, as the shuffle DELTA away (uniform) where
+ * that stays in the cluster and the one K - DELTA the other way where it wraps */
+static nir_def *
+s32_rotate(struct air_ctx *c, nir_def *x, nir_def *delta, bool down)
+{
+   nir_builder *b = &c->b;
+   unsigned k = c->simd_lanes;
+   nir_def *d = nir_iand_imm(b, delta, k - 1), *back = nir_isub(b, nir_imm_int(b, k), d), *pos = s32_pos(c);
+   if (down)
+      return nir_bcsel(b, nir_ult_imm(b, nir_iadd(b, pos, d), k), nir_shuffle_down(b, x, d), nir_shuffle_up(b, x, back));
+   return nir_bcsel(b, nir_uge(b, pos, d), nir_shuffle_up(b, x, d), nir_shuffle_down(b, x, back));
+}
+
+/* simd_shuffle_and_fill_down / _up inside the cluster (shuffle_and_fill below has the definition): vectors of MODULO
+ * lanes (at most K), DATA from DELTA away inside the vector, FILL from MODULO - DELTA the other way where it runs
+ * past the vector -- both shuffles of a uniform distance (DELTA below MODULO: Metal's definition) */
+static nir_def *
+s32_fill(struct air_ctx *c, nir_def *data, nir_def *fill, nir_def *delta, nir_def *modulo, bool down)
+{
+   nir_builder *b = &c->b;
+   nir_def *m = nir_umin(b, modulo, nir_imm_int(b, c->simd_lanes));
+   nir_def *pos = nir_iand(b, nir_load_subgroup_invocation(b), nir_iadd_imm(b, m, -1));
+   nir_def *back = nir_isub(b, m, delta);
+   if (down)
+      return nir_bcsel(b, nir_ult(b, nir_iadd(b, pos, delta), m), nir_shuffle_down(b, data, delta),
+                       nir_shuffle_up(b, fill, back));
+   return nir_bcsel(b, nir_uge(b, pos, delta), nir_shuffle_up(b, data, delta), nir_shuffle_down(b, fill, back));
+}
+
 /* Metal's fmod: the remainder of x/y, with the SIGN OF x, correctly rounded.
  *
  * nir_frem is not that function. Its constant expression is, literally,
@@ -723,8 +899,15 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fwidth")) {
       r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
-   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
-      r = nir_load_subgroup_size(&c->b);
+   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
+              !strcmp(op, "get_simdgroup_size")) {
+      /* (W10 P3.2) and get_simdgroup_size -- what the plain simd_shuffle_and_fill_down / _up pass as their modulo
+       * (metal_simdgroup: `__metal_get_simdgroup_size(ushort())`), an i16: the width at the call's own */
+      /* (W10 P3.3) a simd32 module's group is 32 lanes (air_ctx.simd32); (W10 P3.5) a kernel's with metal_simd32=1
+       * the cluster's K (air_ctx.simd_lanes) */
+      r = c->simd_lanes ? nir_imm_int(&c->b, c->simd_lanes) : nir_load_subgroup_size(&c->b);
+      if (air_nir_bit_size(c, in->base.type) != r->bit_size)
+         r = nir_u2uN(&c->b, r, air_nir_bit_size(c, in->base.type));
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
@@ -742,25 +925,42 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * defined order in Metal or in NIR, so nothing here could be checked
        * bit-exactly even on the phone.
        */
-      r = nir_reduce(&c->b, a[0],
-                     .reduction_op = is_float ? nir_op_fadd : nir_op_iadd);
+      /* (W10 P3.5) with metal_simd32=1 over the lane's cluster of K (air_ctx.simd_clustered): one a cluster */
+      if (c->simd_clustered)
+         r = s32_scan(c, a[0], is_float ? nir_op_fadd : nir_op_iadd, 0);
+      else
+         r = nir_reduce(&c->b, a[0],
+                        .reduction_op = is_float ? nir_op_fadd : nir_op_iadd);
    } else if (simd_reduction(op, is_float, is_signed, &rop, &cluster, &scan)) {
       /* (the K40's, 11-16) the rest of Metal's SIMD-group and quad arithmetic, each NIR's own and ir3's (its
        * reduce_op_to_ir3 serves add, mul, min, max -- signed, unsigned, float -- and, or, xor; clustered reduces and
        * the scans are lowered by ir3 itself): simd_product/min/max/and/or/xor over the group, quad_* over the four
        * lanes of a quad (cluster 4, exact on any width), simd_prefix_{inclusive,exclusive}_{sum,product}. The group
-       * is this implementation's (64 or 128 lanes), as for simd_sum. */
-      if (scan == 1)
+       * is this implementation's (64 or 128 lanes), as for simd_sum. (W10 P3.5) With metal_simd32=1 the lane's
+       * cluster: the reductions and the scans one a cluster (s32_scan). */
+      if (!cluster && c->simd_clustered)
+         r = s32_scan(c, a[0], rop, scan);
+      else if (scan == 1)
          r = nir_inclusive_scan(&c->b, a[0], .reduction_op = rop);
       else if (scan == 2)
          r = nir_exclusive_scan(&c->b, a[0], .reduction_op = rop);
       else
          r = nir_reduce(&c->b, a[0], .reduction_op = rop, .cluster_size = cluster);
    } else if (!strcmp(op, "simd_broadcast") && argc >= 2) {
-      /* (the K40's, 11-16) one lane's value, the lane named by the (uniform) second argument */
-      r = nir_read_invocation(&c->b, a[0], nir_u2u32(&c->b, a[1]));
+      /* (the K40's, 11-16) one lane's value, the lane named by the (uniform) second argument; (W10 P3.5) with
+       * metal_simd32=1 that lane of the lane's own cluster (s32_read) */
+      if (c->simd_clustered) {
+         nir_def *l = nir_iand_imm(&c->b, nir_u2u32(&c->b, a[1]), c->simd_lanes - 1);
+         nir_def *const idx[S32_CLUSTERS] = { l, l, l, l };
+         r = s32_read(c, a[0], idx);
+      } else {
+         r = nir_read_invocation(&c->b, a[0], nir_u2u32(&c->b, a[1]));
+      }
    } else if (!strcmp(op, "simd_shuffle_xor") && argc >= 2) {
-      r = nir_shuffle_xor(&c->b, a[0], nir_u2u32(&c->b, a[1]));
+      /* (W10 P3.5) with metal_simd32=1 the mask's low bits: lane ^ mask stays in the cluster (below K, the same) */
+      r = nir_shuffle_xor(&c->b, a[0], c->simd_clustered ? nir_iand_imm(&c->b, nir_u2u32(&c->b, a[1]),
+                                                                        c->simd_lanes - 1)
+                                                         : nir_u2u32(&c->b, a[1]));
    } else if ((!strcmp(op, "quad_broadcast") || !strcmp(op, "quad_shuffle")) && argc >= 2) {
       /* quad_broadcast: one lane of the quad for all four; quad_shuffle: each lane its own source lane in its quad.
        * Both as a shuffle to the quad's first lane plus that one (nir_quad_broadcast gave lane 0's value for every
@@ -768,7 +968,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       nir_def *base = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), ~3u);
       r = nir_shuffle(&c->b, a[0], nir_ior(&c->b, base, nir_iand_imm(&c->b, nir_u2u32(&c->b, a[1]), 3)));
    } else if (!strcmp(op, "simd_is_first")) {
-      r = nir_elect(&c->b, 1);
+      /* (W10 P3.5) with metal_simd32=1 the first active lane of the cluster: its bit the lowest of the cluster's */
+      r = c->simd_clustered ? nir_ieq(&c->b, s32_pos(c), nir_find_lsb(&c->b, s32_vote(c, nir_imm_true(&c->b))))
+                            : nir_elect(&c->b, 1);
+   } else if ((!strcmp(op, "simd_shuffle_down") || !strcmp(op, "simd_shuffle_up")) && argc >= 2 &&
+              c->simd_clustered) {
+      /* (W10 P3.5) with metal_simd32=1 inside the cluster */
+      r = s32_shift(c, a[0], nir_u2u32(&c->b, a[1]), !strcmp(op, "simd_shuffle_down"));
    } else if ((!strcmp(op, "simd_shuffle_down") || !strcmp(op, "simd_shuffle_up")) && argc >= 2) {
       /* (the K40's) Metal's simd_shuffle_down / _up: the value of the lane delta above / below,
        * and -- unlike NIR's, which leaves them undefined -- the lanes with none keep their own
@@ -1221,6 +1427,256 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- SIMD groups and quads ----------------------------------------------- */
 
+/* (W10 P3.2) the rest of Metal's SIMD-group and quad-group functions (metal_simdgroup and metal_quadgroup on the
+ * device, GPUCompiler.framework's clang headers: the __metal_* builtin each one is), with the AIR names their builtins
+ * become. Everything here is either exact on any width -- the quad functions, a quad being four consecutive lanes
+ * on every machine -- or taken over this implementation's SIMD-group the way simd_shuffle is, or (the votes)
+ * exact because the shader is held to one 64-lane wave. */
+
+/* a 64-bit vote of every lane of the SIMD-group (simd_vote::vote_t is a ulong: __HAVE_SIMDGROUP_BALLOT_VOTE_ULONG__);
+ * the shader is held to one wave of 64 so that the mask holds every lane (ir3-wavesize-require.patch) */
+static nir_def *
+ballot64(struct air_ctx *c, nir_def *cond)
+{
+   c->nir->info.subgroup_size = SUBGROUP_SIZE_REQUIRE_64;
+   return nir_ballot(&c->b, 1, 64, cond);
+}
+
+/* the bits of the SIMD-group's lanes in a 64-bit vote: all 64 at 64 lanes (a shift by 0), the low W at W */
+static nir_def *
+lanes_mask64(struct air_ctx *c)
+{
+   return nir_ushr(&c->b, nir_imm_int64(&c->b, ~0ull),
+                   nir_isub(&c->b, nir_imm_int(&c->b, 64), nir_load_subgroup_size(&c->b)));
+}
+
+/* this lane's place in its quad. In a fragment shader from the pixel, (x & 1) | (y & 1) << 1 -- the quad's own
+ * layout, which ir3's quad swaps exchange along: the K40's Adreno 650 is an a6xx gen3 without getfiberid, and ir3
+ * asserts (has_getfiberid) on a fragment shader's subgroup invocation (metal-check's debug ir3, CoreRE's
+ * fsOverdrawDebug). The position is the system-value variable air_to_nir.c's [[position]] makes, for the same
+ * reasons (its comment there). */
+static nir_def *
+quad_lane(struct air_ctx *c)
+{
+   nir_builder *b = &c->b;
+   if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return nir_iand_imm(b, nir_load_subgroup_invocation(b), 3);
+   nir_variable *var = nir_find_variable_with_location(c->nir, nir_var_system_value, SYSTEM_VALUE_FRAG_COORD);
+   if (!var) {
+      var = nir_variable_create(c->nir, nir_var_system_value, glsl_vec4_type(), "position");
+      var->data.location = SYSTEM_VALUE_FRAG_COORD;
+      var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+      c->nir->info.fs.origin_upper_left = true;
+      c->nir->info.fs.pixel_center_integer = false;
+      BITSET_SET(c->nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+      c->nir->info.inputs_read |= VARYING_BIT_POS;
+   }
+   nir_def *pos = nir_load_var(b, var);
+   nir_def *x = nir_f2i32(b, nir_ffloor(b, nir_channel(b, pos, 0)));
+   nir_def *y = nir_f2i32(b, nir_ffloor(b, nir_channel(b, pos, 1)));
+   return nir_ior(b, nir_iand_imm(b, x, 1), nir_ishl_imm(b, nir_iand_imm(b, y, 1), 1));
+}
+
+/* the quad's 4-bit vote of COND (NULL: the lanes that are active). A compute lane's bit by its place, ORed over the
+ * quad by a clustered reduce (an inactive lane adds nothing, which is what "active" means); in a fragment shader by
+ * the quad's three swaps, a helper lane (a pixel the primitive does not cover, or one discarded) voting nothing */
+static nir_def *
+quad_vote(struct air_ctx *c, nir_def *cond)
+{
+   nir_builder *b = &c->b;
+   nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), quad_lane(c));
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
+      cond = cond ? nir_iand(b, cond, nir_inot(b, nir_is_helper_invocation(b, 1)))
+                  : nir_inot(b, nir_is_helper_invocation(b, 1));
+   if (cond)
+      bit = nir_bcsel(b, cond, bit, nir_imm_int(b, 0));
+   if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+      return nir_reduce(b, bit, .reduction_op = nir_op_ior, .cluster_size = 4);
+   return nir_ior(b, nir_ior(b, bit, nir_quad_swap_horizontal(b, bit)),
+                  nir_ior(b, nir_quad_swap_vertical(b, bit), nir_quad_swap_diagonal(b, bit)));
+}
+
+/* simd_shuffle_and_fill_down / _up(data, filling_data, delta, modulo): the SIMD-group cut into vectors of MODULO
+ * lanes (Metal: 2, 4, 8, 16 or 32 -- a power of two; the three-argument form passes the group's width); each lane
+ * reads the lane DELTA above (below) it in its vector, and where that runs past the vector's end (start) it reads
+ * FILLING_DATA of the lane as far into the vector's start (end) -- "the computed index minus (plus) the vector
+ * width". Two shuffles of one source lane and a select by where it fell. */
+static nir_def *
+shuffle_and_fill(struct air_ctx *c, nir_def *data, nir_def *fill, nir_def *delta, nir_def *modulo, bool down)
+{
+   nir_builder *b = &c->b;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *m1 = nir_iadd_imm(b, modulo, -1);
+   nir_def *seg = nir_iand(b, lane, nir_inot(b, m1));
+   nir_def *pos = nir_iand(b, lane, m1);
+   nir_def *inside, *from;
+   if (down) {
+      nir_def *i = nir_iadd(b, pos, delta);
+      inside = nir_ult(b, i, modulo);
+      from = nir_iand(b, i, m1);
+   } else {
+      inside = nir_uge(b, pos, delta);
+      from = nir_iand(b, nir_isub(b, pos, delta), m1);
+   }
+   nir_def *src = nir_ior(b, seg, from);
+   return nir_bcsel(b, inside, nir_shuffle(b, data, src), nir_shuffle(b, fill, src));
+}
+
+/* quad_prefix_inclusive / _exclusive_{sum,product}: a scan over the four lanes of a quad (NIR has no clustered
+ * scan) -- two steps of Hillis and Steele by quad shuffles, and the exclusive one the inclusive one moved up a lane
+ * with the operation's identity in the quad's first */
+static nir_def *
+quad_scan(struct air_ctx *c, nir_def *x, nir_op op, bool inclusive)
+{
+   nir_builder *b = &c->b;
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *q = nir_iand_imm(b, lane, 3), *base = nir_iand_imm(b, lane, ~3u);
+   nir_def *s = x;
+   for (unsigned d = 1; d < 4; d *= 2) {
+      nir_def *from = nir_shuffle(b, s, nir_ior(b, base, nir_iand_imm(b, nir_iadd_imm(b, q, -(int)d), 3)));
+      s = nir_bcsel(b, nir_uge_imm(b, q, d), nir_build_alu2(b, op, s, from), s);
+   }
+   if (inclusive)
+      return s;
+   nir_def *prev = nir_shuffle(b, s, nir_ior(b, base, nir_iand_imm(b, nir_iadd_imm(b, q, -1), 3)));
+   nir_const_value ids[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned k = 0; k < x->num_components; k++)
+      ids[k] = nir_alu_binop_identity(op, x->bit_size);
+   return nir_bcsel(b, nir_uge_imm(b, q, 1), prev, nir_build_imm(b, x->num_components, x->bit_size, ids));
+}
+
+/* the names simd_more_op takes (decided before an argument is read, as simd_op's own rule says) */
+static const char *const simd_more_names[] = {
+   "simd_shuffle_and_fill_down", "simd_shuffle_and_fill_up", "simd_shuffle_rotate_down", "simd_shuffle_rotate_up",
+   "quad_shuffle_rotate_down", "quad_shuffle_rotate_up", "simd_ballot", "simd_active_threads_mask", "simd_vote_all",
+   "simd_vote_any", "quad_active_threads_mask", "quad_ballot", "quad_vote_all", "quad_vote_any", "quad_all",
+   "quad_any", "quad_is_first", "quad_broadcast_first", "quad_prefix_inclusive_sum", "quad_prefix_inclusive_product",
+   "quad_prefix_exclusive_sum", "quad_prefix_exclusive_product",
+};
+
+static bool
+simd_more_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, nir_def *a0,
+             bool *handled)
+{
+   const char *op = n->part[0];
+   unsigned argc = in->num_operands - 1;
+   nir_builder *b = &c->b;
+   bool mine = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(simd_more_names) && !mine; i++)
+      mine = !strcmp(op, simd_more_names[i]);
+   if (!mine) {
+      *handled = false;
+      return true;
+   }
+   /* the ones that read lanes by number cannot be had in a fragment shader on the K40's Adreno 650 (a6xx gen3: no
+    * getfiberid -- ir3 makes a fragment SIMD-group one lane and asserts on its subgroup invocation); the quad votes
+    * are made of the quad swaps there (quad_vote) */
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (strstr(op, "shuffle") || !strncmp(op, "quad_prefix_", 12)))
+      return air_error(c, "intrinsic: air.%s in a fragment shader, which reads lanes by a number the Adreno 650's "
+                          "fragment waves do not give (ir3: no getfiberid on an a6xx gen3)", op);
+   nir_def *a[4] = { a0 };
+   for (unsigned i = 1; i < argc && i < 4; i++)
+      if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
+         return false;
+   unsigned bits = in->base.type && in->base.type->kind != AIR_TYPE_VOID ? air_nir_bit_size(c, in->base.type) : 0;
+   bool is_float = in->base.type && air_type_is_float(air_type_scalar(in->base.type));
+   nir_def *r = NULL;
+
+   /* (W10 P3.5) with metal_simd32=1 over the lane's cluster of K ("metal_simd32" above): the fill and rotate shuffles
+    * inside it (the plain fill's modulo the cluster's K), the votes the cluster's K bits in the low bits -- no kernel
+    * held to one 64-lane wave for them -- and all() / any() of a vote over those bits */
+   if (c->simd_clustered && !strncmp(op, "simd_", 5)) {
+      unsigned k = c->simd_lanes;
+      uint64_t full = k < 32 ? (1ull << k) - 1 : 0xffffffffull;
+      if ((!strcmp(op, "simd_shuffle_and_fill_down") || !strcmp(op, "simd_shuffle_and_fill_up")) && argc >= 3)
+         r = s32_fill(c, a[0], a[1], nir_u2u32(b, a[2]), argc >= 4 ? nir_u2u32(b, a[3]) : nir_imm_int(b, k),
+                      !strcmp(op, "simd_shuffle_and_fill_down"));
+      else if ((!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) && argc >= 2)
+         r = s32_rotate(c, a[0], nir_u2u32(b, a[1]), !strcmp(op, "simd_shuffle_rotate_down"));
+      else if (!strcmp(op, "simd_ballot") && argc >= 1)
+         r = nir_u2u64(b, s32_vote(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0)));
+      else if (!strcmp(op, "simd_active_threads_mask"))
+         r = nir_u2u64(b, s32_vote(c, nir_imm_true(b)));
+      else if ((!strcmp(op, "simd_vote_all") || !strcmp(op, "simd_vote_any")) && argc >= 1) {
+         nir_def *v = nir_iand_imm(b, nir_u2u64(b, a[0]), full);
+         r = !strcmp(op, "simd_vote_all") ? nir_ieq_imm(b, v, full) : nir_ine_imm(b, v, 0);
+      }
+      if (r) {
+         if (bits > 1 && r->bit_size != bits && !is_float)
+            r = nir_u2uN(b, r, bits);
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
+   }
+
+   if ((!strcmp(op, "simd_shuffle_and_fill_down") || !strcmp(op, "simd_shuffle_and_fill_up")) && argc >= 3) {
+      nir_def *modulo = argc >= 4 ? nir_u2u32(b, a[3]) : nir_load_subgroup_size(b);
+      r = shuffle_and_fill(c, a[0], a[1], nir_u2u32(b, a[2]), modulo, !strcmp(op, "simd_shuffle_and_fill_down"));
+   } else if ((!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) && argc >= 2) {
+      /* the lane DELTA above (below), around the group's end: (lane +- delta) mod the width (a power of two) */
+      nir_def *lane = nir_load_subgroup_invocation(b), *d = nir_u2u32(b, a[1]);
+      nir_def *from = !strcmp(op, "simd_shuffle_rotate_down") ? nir_iadd(b, lane, d) : nir_isub(b, lane, d);
+      r = nir_shuffle(b, a[0], nir_iand(b, from, nir_iadd_imm(b, nir_load_subgroup_size(b), -1)));
+   } else if ((!strcmp(op, "quad_shuffle_rotate_down") || !strcmp(op, "quad_shuffle_rotate_up")) && argc >= 2) {
+      nir_def *lane = nir_load_subgroup_invocation(b), *d = nir_u2u32(b, a[1]);
+      nir_def *q = nir_iand_imm(b, lane, 3);
+      nir_def *from = !strcmp(op, "quad_shuffle_rotate_down") ? nir_iadd(b, q, d) : nir_isub(b, q, d);
+      r = nir_shuffle(b, a[0], nir_ior(b, nir_iand_imm(b, lane, ~3u), nir_iand_imm(b, from, 3)));
+   } else if (!strcmp(op, "simd_ballot") && argc >= 1) {
+      r = ballot64(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0));
+   } else if (!strcmp(op, "simd_active_threads_mask")) {
+      r = ballot64(c, nir_imm_true(b));
+   } else if ((!strcmp(op, "simd_vote_all") || !strcmp(op, "simd_vote_any")) && argc >= 1) {
+      /* simd_vote::all() / any(): every (some) bit of the group's lanes set -- "you can use all() with the return
+       * value of simd_ballot(expr) to determine if all threads are active" */
+      c->nir->info.subgroup_size = SUBGROUP_SIZE_REQUIRE_64;
+      nir_def *full = lanes_mask64(c), *v = nir_iand(b, nir_u2u64(b, a[0]), full);
+      r = !strcmp(op, "simd_vote_all") ? nir_ieq(b, v, full) : nir_ine_imm(b, v, 0);
+   } else if (!strcmp(op, "quad_active_threads_mask")) {
+      r = quad_vote(c, NULL);
+   } else if (!strcmp(op, "quad_ballot") && argc >= 1) {
+      r = quad_vote(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0));
+   } else if ((!strcmp(op, "quad_vote_all") || !strcmp(op, "quad_vote_any")) && argc >= 1) {
+      nir_def *v = nir_iand_imm(b, nir_u2u32(b, a[0]), 0xf);
+      r = !strcmp(op, "quad_vote_all") ? nir_ieq_imm(b, v, 0xf) : nir_ine_imm(b, v, 0);
+   } else if ((!strcmp(op, "quad_all") || !strcmp(op, "quad_any")) && argc >= 1) {
+      /* every (some) active lane of the quad: its vote of COND against (not) its active lanes */
+      nir_def *v = quad_vote(c, a[0]->bit_size == 1 ? a[0] : nir_ine_imm(b, a[0], 0));
+      r = !strcmp(op, "quad_all") ? nir_ieq(b, v, quad_vote(c, NULL)) : nir_ine_imm(b, v, 0);
+   } else if (!strcmp(op, "quad_is_first")) {
+      r = nir_ieq(b, quad_lane(c), nir_find_lsb(b, quad_vote(c, NULL)));
+   } else if (!strcmp(op, "quad_broadcast_first") && argc >= 1) {
+      nir_def *first = nir_find_lsb(b, quad_vote(c, NULL));
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         /* the first active lane's value, by the swap that reaches it from here (its place xor this one's) */
+         nir_def *d = nir_ixor(b, first, quad_lane(c));
+         r = nir_bcsel(b, nir_ieq_imm(b, d, 0), a[0],
+                       nir_bcsel(b, nir_ieq_imm(b, d, 1), nir_quad_swap_horizontal(b, a[0]),
+                                 nir_bcsel(b, nir_ieq_imm(b, d, 2), nir_quad_swap_vertical(b, a[0]),
+                                           nir_quad_swap_diagonal(b, a[0]))));
+      } else {
+         r = nir_shuffle(b, a[0], nir_ior(b, nir_iand_imm(b, nir_load_subgroup_invocation(b), ~3u), first));
+      }
+   } else if ((!strncmp(op, "quad_prefix_inclusive_", 22) || !strncmp(op, "quad_prefix_exclusive_", 22)) &&
+              argc >= 1 && (!strcmp(op + 22, "sum") || !strcmp(op + 22, "product"))) {
+      nir_op sop = !strcmp(op + 22, "sum") ? (is_float ? nir_op_fadd : nir_op_iadd)
+                                           : (is_float ? nir_op_fmul : nir_op_imul);
+      bool was_exact = b->exact;
+      b->exact = false;
+      r = quad_scan(c, a[0], sop, !strncmp(op, "quad_prefix_inclusive_", 22));
+      b->exact = was_exact;
+   } else {
+      *handled = false;
+      return true;
+   }
+   /* a vote or a mask is the call's integer width (quad_vote::vote_t is a ushort; simd_vote's a ulong) */
+   if (bits > 1 && r->bit_size != bits && !is_float)
+      r = nir_u2uN(b, r, bits);
+   air_set(c, &in->base, air_val_ssa(c, r));
+   return true;
+}
+
 /* air.simd_* and air.quad_*: Metal's cross-lane operations.
  *
  * THE SIMD-GROUP HERE IS THE IMPLEMENTATION'S, NOT A 32-LANE ONE, and that is
@@ -1251,10 +1707,14 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
  * in the same stages. On an a6xx below gen4 both would read 1, which is still
  * self-consistent and still not Metal's 32.
  *
- * air.simd_ballot is the one that cannot be translated at all, and it is
- * refused by name below rather than noted: its result is a 64-bit mask with
- * one bit per lane, and a lane count this frontend cannot bound at 64. A
- * popcount of a truncated mask is a smaller number and not a worse one.
+ * air.simd_ballot was the one that could not be translated at all: its result
+ * is a 64-bit mask with one bit per lane, and a lane count this frontend could
+ * not bound at 64 (a popcount of a truncated mask is a smaller number and not
+ * a worse one). (W10 P3.2) It is translated now by holding the shader to ONE
+ * 64-lane wave: simd_more_op's ballot64 sets SUBGROUP_SIZE_REQUIRE_64, which
+ * tools/mesa/metal/ir3-wavesize-require.patch turns into ir3's IR3_SINGLE_ONLY
+ * and air_metal.c into a threadExecutionWidth of 64 for that pipeline -- so
+ * the mask holds every lane, exactly.
  *
  * The QUAD operations are a different matter and are exact: a quad is four
  * consecutive lanes on both machines -- it is what a fragment derivative is
@@ -1285,6 +1745,17 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
    *handled = true;
 
+   /* (W10 P3.3) in a simd32 module (air_ctx.simd32: it uses simdgroup_matrix / simdgroup_async_copy) the SIMD-group
+    * is a 32-lane cluster of ir3's wave; the simd_* functions here are taken over the whole wave and are not
+    * clustered to 32 lanes yet -- refused by name rather than answered over the wrong lanes (the quad ones are
+    * four lanes either way). None of the corpus's matrix kernels calls one. (W10 P3.5) With metal_simd32=1 they are
+    * clustered (air_ctx.simd_clustered), there as in every kernel. */
+   if (c->simd32 && !c->simd_clustered && !strncmp(op, "simd_", 5) && strcmp(op, "simd_is_helper_thread"))
+      return air_error(c, "intrinsic: air.%s in a module on Metal's 32-lane SIMD-group (it uses simdgroup_matrix "
+                          "or simdgroup_async_copy), which only boot-arg metal_simd32=1 clusters to 32 lanes", op);
+   if (!strncmp(op, "simd_", 5) && strcmp(op, "simd_is_helper_thread"))
+      air_simd32_stage_note(c);
+
    if (!strcmp(op, "simd_is_helper_thread")) {
       /* Exact, and width-independent: a helper thread is one whose results
        * are discarded, which is a property of the thread and not of a group.
@@ -1299,18 +1770,32 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
-   if (!strcmp(op, "simd_ballot"))
-      return air_error(c, "intrinsic: air.%s -- a 64-bit mask with one bit per lane "
-                          "of the SIMD group, and ir3 runs this hardware's groups at "
-                          "64 or 128 lanes (threadsize_base 64, doubled per variant), "
-                          "so the mask this would produce cannot be known to hold "
-                          "every lane; a truncated one makes popcount answer a "
-                          "smaller number rather than an obviously wrong one",
-                       n->part[0]);
-
    nir_def *a0 = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
    if (in->num_operands > 1 && !a0)
       return false;
+
+   /* (W10 P3.5) with metal_simd32=1 over the lane's cluster ("metal_simd32" above): every active lane of it votes
+    * true (none votes false), some lane does; its first active lane's value; a lane of it by number */
+   if (c->simd_clustered && a0 && (!strcmp(op, "simd_all") || !strcmp(op, "simd_any") ||
+                                   !strcmp(op, "simd_broadcast_first") ||
+                                   (!strcmp(op, "simd_shuffle") && in->num_operands > 2))) {
+      nir_def *r, *cond = a0 && a0->bit_size != 1 ? nir_ine_imm(&c->b, a0, 0) : a0;
+      if (!strcmp(op, "simd_all")) {
+         r = nir_ieq_imm(&c->b, s32_vote(c, nir_inot(&c->b, cond)), 0);
+      } else if (!strcmp(op, "simd_any")) {
+         r = nir_ine_imm(&c->b, s32_vote(c, cond), 0);
+      } else if (!strcmp(op, "simd_broadcast_first")) {
+         r = s32_broadcast_first(c, a0);
+      } else {
+         nir_def *lane = air_get_ssa(c, in->operands[2]);
+         if (!lane)
+            return false;
+         r = nir_shuffle(&c->b, a0, nir_ior(&c->b, s32_first(c),
+                                            nir_iand_imm(&c->b, nir_u2u32(&c->b, lane), c->simd_lanes - 1)));
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
 
    if (!strcmp(op, "simd_all") || !strcmp(op, "simd_any")) {
       bool all = !strcmp(op, "simd_all");
@@ -1400,14 +1885,26 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     * it is a measurement on the phone (draw one multisampled pixel, read the
     * positions back) rather than a choice made here.
     */
-   if (!strcmp(op, "get_sample_position"))
-      return air_error(c, "intrinsic: air.%s -- NIR's sample position is an offset "
-                          "from the pixel centre and Metal's convention is not "
-                          "attested anywhere on this machine; the two differ by half "
-                          "a pixel, so this is left to a measurement", n->part[0]);
+   if (!strcmp(op, "get_sample_position")) {
+      /* (W10 P3.2) TRANSLATED NOW, in MTLSamplePosition's convention: the SDK's MTLTypes.h says of it "Identify a
+       * sample within a pixel. Origin is top-left with a range [0,1) for both x and y" -- the API's own positions
+       * (-getDefaultSamplePositions:count:, programmable sample positions) are given that way, and the shader's
+       * function returns the same thing. NIR's load_sample_pos_from_id is ir3's RGETPOS, an offset from the centre
+       * in [-0.5, 0.5] (ir3_nir_lower_load_barycentric_at_sample.c adds (0.5, 0.5) for gl_SamplePosition, which is
+       * the same [0, 1) convention), so the half pixel is added here. The phone measures it: System Check's
+       * metal.samplepos covers half a 4x pixel and compares the covered samples with the positions this returns. */
+      if (c->nir->info.stage != MESA_SHADER_FRAGMENT)
+         return air_error(c, "intrinsic: air.%s in a %s shader", n->part[0],
+                          gl_shader_stage_name(c->nir->info.stage));
+      nir_def *pos = nir_load_sample_pos_from_id(&c->b, 32, nir_u2u32(&c->b, a0));
+      nir_def *r = nir_fadd_imm(&c->b, pos, 0.5);
+      if (air_nir_bit_size(c, in->base.type) != 32)
+         r = nir_f2fN(&c->b, r, air_nir_bit_size(c, in->base.type));
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
 
-   *handled = false;
-   return true;
+   return simd_more_op(c, in, n, a0, handled);
 }
 
 /* -- llvm.* ------------------------------------------------------------- */
@@ -2386,6 +2883,301 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    return true;
 }
 
+/* -- simdgroup_matrix and simdgroup_async_copy (W10 P3.3) ---------------- */
+
+/*
+ * APPLE'S 8x8 SIMD-GROUP MATRIX IS SPREAD OVER 32 LANES, TWO ELEMENTS EACH. The AIR type of one is a <64 x T> per
+ * thread (metal_simdgroup_matrix: storage_type is vec<T, 64>), but a lane's own elements are the first two of it:
+ * MPSMatrix's MatrixMultiplyA14X fills a matrix by `insertelement ... i32 0` / `i32 1` from addresses it computes from
+ * [[thread_index_in_simdgroup]], and reads its results back the same way. The layout is the one those addresses
+ * encode (and metal-flash-attention's morton_order describes): lane l of the group holds row
+ *     ((l >> 1) & 3) | ((l >> 2) & 4)
+ * and the columns c, c + 1 for
+ *     c = (((l >> 2) & 2) | (l & 1)) << 1,
+ * so lane bits 1, 2, 4 are the row and bits 0, 3 the column pair. That layout is 32 lanes wide by definition, and
+ * is why a module that uses one is translated on a 32-lane SIMD-group (air_ctx.simd32): the group is a 32-aligned
+ * cluster of ir3's wave, and the matrix functions read the other lanes of their cluster by shuffles.
+ *
+ *  - init_diag(v) / init_filled(v): a lane's two elements of v I / of v everywhere.
+ *  - load / store(ptr, elements_per_row, origin, transpose): each lane its own two elements, element (r, c) at
+ *    (origin.y + r) * elements_per_row + origin.x + c, transposed (origin.y + c) * elements_per_row + origin.x + r
+ *    (the 8x8 block at the origin, transposed). Every element has one owner, so a store needs no election and no
+ *    barrier: what another lane reads afterwards is ordered by the program's own barrier, as on Apple's GPU.
+ *  - multiply_accumulate(a, b, c) = a b + c: a lane needs row r of a (four lanes, both elements) and columns c, c + 1
+ *    of b (eight lanes): 24 shuffles inside the cluster, and an fma chain over k in order, at the widest of the
+ *    operands' precisions, rounded to the result's.
+ *
+ * The other 62 elements of the container are undefined (only elements 0 and 1 are kept: air_simd32_lanes).
+ */
+/* a lane's place in its 32-lane group: in a kernel the threadgroup's own index (ir3's waves are consecutive threads,
+ * so on the GPU this is the wave's lane & 31; on a software screen whose SIMD-group is narrower the layout at least
+ * covers the matrix), elsewhere the wave's lane */
+static nir_def *
+mx_lane32(nir_builder *b)
+{
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE || b->shader->info.stage == MESA_SHADER_KERNEL)
+      return nir_iand_imm(b, nir_load_local_invocation_index(b), 31);
+   return nir_iand_imm(b, nir_load_subgroup_invocation(b), 31);
+}
+
+static nir_def *
+mx_row(nir_builder *b, nir_def *l)
+{
+   return nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, l, 1), 3), nir_iand_imm(b, nir_ushr_imm(b, l, 2), 4));
+}
+
+static nir_def *
+mx_col(nir_builder *b, nir_def *l)
+{
+   return nir_ishl_imm(b, nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, l, 2), 2), nir_iand_imm(b, l, 1)), 1);
+}
+
+/* a lane's element K (0 or 1) of a matrix value */
+static nir_def *
+mx_elem(struct air_ctx *c, const struct air_value *v, unsigned k, unsigned *bits)
+{
+   struct air_val *m = air_get(c, v);
+   if (!m)
+      return NULL;
+   if (v->type->kind != AIR_TYPE_VECTOR || v->type->count != 64 || m->kind != AIR_VAL_AGG) {
+      air_error(c, "intrinsic: a simdgroup_matrix operand that is not a <64 x T>");
+      return NULL;
+   }
+   *bits = air_nir_bit_size(c, v->type->elem);
+   if (!m->elems[k] || m->elems[k]->kind != AIR_VAL_SSA)
+      return nir_undef(&c->b, 1, *bits);
+   return m->elems[k]->def;
+}
+
+static void
+mx_result(struct air_ctx *c, const struct air_inst *in, nir_def *e0, nir_def *e1)
+{
+   struct air_val *r = air_val_agg(c, 64);
+   r->elems[0] = air_val_ssa(c, e0);
+   r->elems[1] = air_val_ssa(c, e1);
+   air_set(c, &in->base, r);
+}
+
+/* the element offset of a lane's element K for a load or store at ELEMENTS_PER_ROW, ORIGIN, TRANSPOSE (32-bit) */
+static nir_def *
+mx_index(nir_builder *b, nir_def *epr, nir_def *origin, nir_def *tr, unsigned k)
+{
+   nir_def *l = mx_lane32(b), *r = mx_row(b, l), *col = nir_iadd_imm(b, mx_col(b, l), k);
+   nir_def *ox = nir_u2u32(b, nir_channel(b, origin, 0)), *oy = nir_u2u32(b, nir_channel(b, origin, 1));
+   nir_def *plain = nir_iadd(b, nir_imul(b, nir_iadd(b, oy, r), epr), nir_iadd(b, ox, col));
+   nir_def *trans = nir_iadd(b, nir_imul(b, nir_iadd(b, oy, col), epr), nir_iadd(b, ox, r));
+   return nir_bcsel(b, tr, trans, plain);
+}
+
+/* a new block of the function being built (the translation is unstructured until nir_lower_goto_ifs) */
+static nir_block *
+new_block(struct air_ctx *c)
+{
+   nir_block *n = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
+   n->cf_node.parent = &c->b.impl->cf_node;
+   return n;
+}
+
+static const struct air_type mx_int_types[4] = {
+   { .kind = AIR_TYPE_INT, .bits = 8 }, { .kind = AIR_TYPE_INT, .bits = 16 },
+   { .kind = AIR_TYPE_INT, .bits = 32 }, { .kind = AIR_TYPE_INT, .bits = 64 },
+};
+
+/*
+ * air.simdgroup_async_copy_2d.p3i8.p1i8(elem_size, elem_align, dst, dst_elements_per_row, dst_element_stride,
+ * dst_tile, src, src_elements_per_row, src_element_stride, src_tile, src_origin, clamp_mode) -- a 2D tile from device
+ * memory into threadgroup memory, by the SIMD-group (the iOS 16.5 header has no declaration of it; MPS's kernels
+ * are its users, and metal-flash-attention's metal_simdgroup_event wraps it the same way). What the arguments mean
+ * is read off MPSMatrix's own calls: src is the matrix's base, src_tile its extent (columns, rows), src_origin the
+ * tile's place in it (signed: the edge kernels start before the matrix), and the dst tile is filled whole --
+ * an element whose source falls outside the extent gets zero (clamp_mode 0) or the nearest edge element (1).
+ *
+ * Done at once, not asynchronously: each of the 32 lanes copies every 32nd element of the tile, then a SIMD-group
+ * barrier over threadgroup memory makes the copy whole for the group, and the event handed back (a 64-bit 1; a null
+ * event is 0) has nothing left to wait for -- air.wait_simdgroup_events is that barrier again.
+ */
+static bool
+async_copy_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   nir_builder *b = &c->b;
+   if (strcmp(n->part[0], "simdgroup_async_copy_2d") || n->num < 3 || strcmp(n->part[1], "p3i8") ||
+       strcmp(n->part[2], "p1i8") || in->num_operands != 13)
+      return air_error(c, "intrinsic: air.%s.%s%s%s -- only the 2D copy from device into threadgroup memory "
+                          "(MPS's) is translated", n->part[0], n->num > 1 ? n->part[1] : "", n->num > 2 ? "." : "",
+                       n->num > 2 ? n->part[2] : "");
+   uint64_t esz = 0;
+   if (!air_const_uint(in->operands[1], &esz) || (esz != 1 && esz != 2 && esz != 4 && esz != 8))
+      return air_error(c, "intrinsic: air.simdgroup_async_copy_2d of elements of a size that is not 1, 2, 4 or 8");
+   struct air_val *dv = air_get(c, in->operands[3]), *sv = air_get(c, in->operands[7]);
+   if (!dv || !sv)
+      return false;
+   if (dv->kind != AIR_VAL_PTR || dv->ptr.class != AIR_PTR_SHARED || sv->kind != AIR_VAL_PTR ||
+       (sv->ptr.class != AIR_PTR_SSBO && sv->ptr.class != AIR_PTR_UBO))
+      return air_error(c, "intrinsic: air.simdgroup_async_copy_2d whose destination is not threadgroup memory or "
+                          "whose source is not a buffer");
+   nir_def *a[13] = { 0 };
+   for (unsigned i = 4; i <= 12; i++)
+      if (i != 7 && !(a[i] = air_get_ssa(c, in->operands[i])))
+         return false;
+   const struct air_type *et = &mx_int_types[util_logbase2(esz)];
+   nir_def *depr = nir_u2u32(b, a[4]), *dstr = nir_u2u32(b, a[5]);
+   nir_def *dtx = nir_u2u32(b, nir_channel(b, a[6], 0)), *dty = nir_u2u32(b, nir_channel(b, a[6], 1));
+   nir_def *sepr = nir_u2u32(b, a[8]), *sstr = nir_u2u32(b, a[9]);
+   nir_def *stx = nir_u2u32(b, nir_channel(b, a[10], 0)), *sty = nir_u2u32(b, nir_channel(b, a[10], 1));
+   nir_def *ox = nir_u2u32(b, nir_channel(b, a[11], 0)), *oy = nir_u2u32(b, nir_channel(b, a[11], 1));
+   nir_def *edge = nir_ine_imm(b, a[12], 0);
+   nir_def *total = nir_imul(b, dtx, dty);
+
+   /* for (i = lane; i < total; i += 32), as blocks: the function is unstructured until nir_lower_goto_ifs */
+   nir_builder top = nir_builder_at(nir_before_impl(b->impl));
+   nir_def *reg = nir_decl_reg(&top, 1, 32, 0);
+   nir_store_reg(b, mx_lane32(b), reg);
+   nir_block *head = new_block(c), *body = new_block(c), *exit = new_block(c);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(head);
+   nir_def *i = nir_load_reg(b, reg);
+   nir_goto_if(b, body, nir_ult(b, i, total), exit);
+   b->cursor = nir_after_block(body);
+   nir_def *x = nir_umod(b, i, dtx), *y = nir_udiv(b, i, dtx);
+   nir_def *sx = nir_iadd(b, ox, x), *sy = nir_iadd(b, oy, y);
+   /* signed: an origin before the matrix is a negative coordinate */
+   nir_def *inside = nir_iand(b, nir_iand(b, nir_ige_imm(b, sx, 0), nir_ilt(b, sx, stx)),
+                              nir_iand(b, nir_ige_imm(b, sy, 0), nir_ilt(b, sy, sty)));
+   nir_def *cx = nir_imax(b, nir_imin(b, sx, nir_iadd_imm(b, stx, -1)), nir_imm_int(b, 0));
+   nir_def *cy = nir_imax(b, nir_imin(b, sy, nir_iadd_imm(b, sty, -1)), nir_imm_int(b, 0));
+   nir_def *src_el = nir_iadd(b, nir_imul(b, cy, sepr), nir_imul(b, cx, sstr));
+   nir_def *val = air_load_ptr(c, air_ptr_add(c, sv->ptr, nir_imul_imm(b, src_el, esz)), et, esz);
+   if (!val)
+      return false;
+   val = nir_bcsel(b, nir_ior(b, inside, edge), val, nir_imm_intN_t(b, 0, val->bit_size));
+   nir_def *dst_el = nir_iadd(b, nir_imul(b, y, depr), nir_imul(b, x, dstr));
+   if (!air_store_ptr(c, air_ptr_add(c, dv->ptr, nir_imul_imm(b, dst_el, esz)), val, esz))
+      return false;
+   nir_store_reg(b, nir_iadd_imm(b, i, 32), reg);
+   nir_goto(b, head);
+   b->cursor = nir_after_block(exit);
+   nir_barrier(b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   air_set(c, &in->base, air_val_ssa(c, nir_imm_int64(b, 1)));
+   return true;
+}
+
+static bool
+simdgroup_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
+{
+   nir_builder *b = &c->b;
+   const char *op = n->part[0];
+
+   if (!strncmp(op, "simdgroup_async_copy", 20))
+      return async_copy_op(c, in, n);
+   if (!strcmp(op, "get_null_simdgroup_event")) {
+      air_set(c, &in->base, air_val_ssa(c, nir_imm_int64(b, 0)));
+      return true;
+   }
+   if (!strcmp(op, "is_null_simdgroup_event")) {
+      struct air_val *e = air_get(c, in->operands[1]);
+      if (!e)
+         return false;
+      /* a copy's event is a 64-bit 1 and a null one 0 (async_copy_op); a pointer constant -- null -- is null */
+      air_set(c, &in->base, air_val_ssa(c, e->kind == AIR_VAL_SSA ? nir_ieq_imm(b, nir_u2u64(b, e->def), 0)
+                                                                 : nir_imm_true(b)));
+      return true;
+   }
+   if (!strcmp(op, "wait_simdgroup_events")) {
+      nir_barrier(b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      return true;
+   }
+
+   if (!c->simd32)
+      return air_error(c, "intrinsic: air.%s outside a simd32 module", op);
+   const char *what = op + strlen("simdgroup_matrix_8x8_");
+   unsigned bits = 0;
+   if (!strcmp(what, "init_diag") || !strcmp(what, "init_filled")) {
+      nir_def *v = air_get_ssa(c, in->operands[1]);
+      if (!v)
+         return false;
+      if (!strcmp(what, "init_filled")) {
+         mx_result(c, in, v, v);
+         return true;
+      }
+      nir_def *l = mx_lane32(b), *r = mx_row(b, l), *col = mx_col(b, l);
+      nir_def *zero = nir_imm_intN_t(b, 0, v->bit_size);
+      mx_result(c, in, nir_bcsel(b, nir_ieq(b, r, col), v, zero),
+                nir_bcsel(b, nir_ieq(b, r, nir_iadd_imm(b, col, 1)), v, zero));
+      return true;
+   }
+   if (!strcmp(what, "load") || !strcmp(what, "store")) {
+      bool store = !strcmp(what, "store");
+      unsigned at = store ? 2 : 1;
+      if (in->num_operands < at + 4)
+         return air_error(c, "intrinsic: air.%s with %u operands", op, in->num_operands - 1);
+      struct air_val *p = air_get(c, in->operands[at]);
+      nir_def *epr = air_get_ssa(c, in->operands[at + 1]), *origin = air_get_ssa(c, in->operands[at + 2]);
+      nir_def *tr = air_get_ssa(c, in->operands[at + 3]);
+      if (!p || !epr || !origin || !tr)
+         return false;
+      if (p->kind != AIR_VAL_PTR || origin->num_components != 2)
+         return air_error(c, "intrinsic: air.%s through something that is not a pointer", op);
+      if (tr->bit_size != 1)
+         tr = nir_ine_imm(b, tr, 0);
+      epr = nir_u2u32(b, epr);
+      const struct air_type *mt = store ? in->operands[1]->type : in->base.type;
+      if (mt->kind != AIR_TYPE_VECTOR || mt->count != 64)
+         return air_error(c, "intrinsic: air.%s of a matrix that is not a <64 x T>", op);
+      unsigned esz = DIV_ROUND_UP(air_type_bit_size(mt->elem), 8);
+      nir_def *e[2];
+      for (unsigned k = 0; k < 2; k++) {
+         struct air_ptr at_k = air_ptr_add(c, p->ptr, nir_imul_imm(b, mx_index(b, epr, origin, tr, k), esz));
+         if (store) {
+            if (!(e[k] = mx_elem(c, in->operands[1], k, &bits)))
+               return false;
+            if (!air_store_ptr(c, at_k, e[k], esz))
+               return false;
+         } else if (!(e[k] = air_load_ptr(c, at_k, mt->elem, esz))) {
+            return false;
+         }
+      }
+      if (!store)
+         mx_result(c, in, e[0], e[1]);
+      return true;
+   }
+   if (!strcmp(what, "multiply_accumulate") && in->num_operands >= 4) {
+      nir_def *av[2], *bv[2], *cv[2];
+      unsigned ab = 0, bb = 0, cb = 0;
+      for (unsigned k = 0; k < 2; k++)
+         if (!(av[k] = mx_elem(c, in->operands[1], k, &ab)) || !(bv[k] = mx_elem(c, in->operands[2], k, &bb)) ||
+             !(cv[k] = mx_elem(c, in->operands[3], k, &cb)))
+            return false;
+      unsigned rb = air_nir_bit_size(c, in->base.type->elem);
+      unsigned wb = MAX2(MAX2(ab, bb), MAX2(cb, rb));
+      nir_def *l = mx_lane32(b), *base = nir_iand_imm(b, nir_load_subgroup_invocation(b), ~31u);
+      nir_def *arow = nir_ior(b, base, nir_iand_imm(b, l, 0x16)), *bcol = nir_ior(b, base, nir_iand_imm(b, l, 0x09));
+      nir_def *ak[8], *bk[8][2];
+      for (unsigned p = 0; p < 4; p++) {
+         nir_def *src = nir_ior_imm(b, arow, (p & 1) | ((p & 2) << 2));
+         for (unsigned s = 0; s < 2; s++)
+            ak[2 * p + s] = nir_f2fN(b, nir_shuffle(b, av[s], src), wb);
+      }
+      for (unsigned k = 0; k < 8; k++) {
+         nir_def *src = nir_ior_imm(b, bcol, ((k & 1) << 1) | ((k & 2) << 1) | ((k & 4) << 2));
+         for (unsigned s = 0; s < 2; s++)
+            bk[k][s] = nir_f2fN(b, nir_shuffle(b, bv[s], src), wb);
+      }
+      nir_def *d[2];
+      for (unsigned s = 0; s < 2; s++) {
+         d[s] = nir_f2fN(b, cv[s], wb);
+         for (unsigned k = 0; k < 8; k++)
+            d[s] = nir_ffma(b, ak[k], bk[k][s], d[s]);
+         d[s] = nir_f2fN(b, d[s], rb);
+      }
+      mx_result(c, in, d[0], d[1]);
+      return true;
+   }
+   return air_error(c, "intrinsic: air.%s", op);
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2411,6 +3203,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   /* (W10 P3.3) simdgroup_matrix, simdgroup_async_copy and its events */
+   if (!strncmp(n.part[0], "simdgroup_matrix_8x8_", 21) || !strncmp(n.part[0], "simdgroup_async_copy", 20) ||
+       !strcmp(n.part[0], "wait_simdgroup_events") || !strcmp(n.part[0], "get_null_simdgroup_event") ||
+       !strcmp(n.part[0], "is_null_simdgroup_event"))
+      return simdgroup_op(c, in, &n);
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a
