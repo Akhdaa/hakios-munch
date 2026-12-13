@@ -364,6 +364,10 @@ PYTHON
 	SYSTEM=1
 	INJECT="$INJECT
 /redwood/lib/libhakios.munch-commcenter.dylib CommCenter"
+	if [ "${GNSS:-0}" = 1 ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.munch-locationd.dylib locationd"
+	fi
 fi
 
 # The Settings and Control Center clients use the UMI data-control design (MIT).
@@ -456,6 +460,11 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	    src/munch_commcenter_trace.m \
 	    -lMobileGestalt \
 	    -o root/lib/libhakios.munch-commcenter.dylib
+	if [ "${GNSS:-0}" = 1 ]; then
+		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc \
+		    -install_name /redwood/lib/libhakios.munch-locationd.dylib \
+		    -o root/lib/libhakios.munch-locationd.dylib src/munch_locationd.m
+	fi
 	$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror \
 	    -o root/bin/munch_abm_log src/munch_abm_log.c
 	"${LDID:-ldid}" -S root/bin/munch_abm_log
@@ -799,7 +808,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			[ -s "$M/libOSMesa.8.dylib" ] && [ -s "$M/gl.xml" ] && [ -s "$M/exported-gl.txt" ] &&
 				[ -s "$M/built-from" ] && [ "$(cat "$M/built-from")" = "$(bash ../tools/mk-mesa.sh --stamp)" ] ||
 				../tools/mk-mesa.sh
-			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
+			python3 ./mkeagl_full.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.gl.dylib -Iobj -framework CoreFoundation \
 				-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libhakios.gl.dylib \
 				src/eagl.c src/gl_osmesa.c src/ca_probe.c
@@ -1373,17 +1382,17 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	# Based on xiongnemo/hakios-alioth 39af317. Scope the boot logs to the native
 	# job set. Munch stages Mav17 independently of the MODEM build option.
 	# MUNCH_ABM_LOG=1 only. The daemons keep their stock jobs; their os_log goes to
-	# /private/var/log/abm (RAM), and com.hakios.abm-log forwards it masked and rate
+	# /private/var/log/abm (a capped RAM volume), and com.hakios.abm-log forwards it masked and rate
 	# limited, baseband lines only; CommCenter and abm-helper at debug level, into the
 	# file and never straight to the console. (run146 wrapped the daemons in the relay
 	# with debug on and the console as output; every boot ended at launchd's start.)
 	# Off, the jobs are staged as run141 had them.
 	if [ "${MUNCH_ABM_LOG:-0}" = 1 ]; then
 		cc_oslog="com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
-		printf 'd\t1777\t0\t0\t/private/var/log/abm\n' >> root/etc/var.skel
 		# CommCenter's and abm-helper's baseband boot is logged at info/debug only.
 		OSLOG=${OSLOG-"$cc_oslog"} OSLOG_DEBUG=${OSLOG_DEBUG-"com.apple.CommCenter com.apple.abm-helper"} \
-		    ./mkjobs.py --munch-commcenter "$DARWIN/rootfs" root/LaunchDaemons.munch-commcenter
+		    ./mkjobs.py --munch-commcenter --abm-log-skeleton root/etc/var.skel \
+		        "$DARWIN/rootfs" root/LaunchDaemons.munch-commcenter
 	else
 		install -m 0644 "$DARWIN/rootfs/$commcenter_job" root/LaunchDaemons.munch-commcenter/
 		for helper in "${commcenter_helpers[@]}"; do
@@ -1399,12 +1408,38 @@ from pathlib import Path
 path = Path(sys.argv[1]) / "com.apple.CommCenter.plist"
 job = plistlib.loads(path.read_bytes())
 for name, options in job["MachServices"].items():
+    # ABM's QMI clients can connect before its own ATCS listener checks in.
+    if name == "com.apple.commcenter.atcs.xpc":
+        continue
     if options is True:
         options = {}
         job["MachServices"][name] = options
     if isinstance(options, dict):
         options["HideUntilCheckIn"] = True
 path.write_bytes(plistlib.dumps(job))
+PYTHON
+	fi
+	if [ "${GNSS:-0}" = 1 ]; then
+		python3 - root/LaunchDaemons.munch-commcenter <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+jobs = Path(sys.argv[1])
+locationd = jobs / "com.apple.locationd.plist"
+loc_enable = jobs / "com.hakios.location.plist"
+daemon = plistlib.loads(locationd.read_bytes())
+helper = plistlib.loads(loc_enable.read_bytes())
+# Use Alioth's on-demand locationd policy, preserving its stock Mach listeners.
+for key in ("RunAtLoad", "KeepAlive", "StartInterval", "LaunchEvents"):
+    daemon.pop(key, None)
+# loc_enable bounds its native boot request. Retry transient failures until it succeeds.
+helper.update(KeepAlive={"SuccessfulExit": False}, ThrottleInterval=30)
+for path, job in ((locationd, daemon), (loc_enable, helper)):
+    staged = path.with_suffix(".tmp")
+    staged.write_bytes(plistlib.dumps(job, fmt=plistlib.FMT_BINARY))
+    staged.chmod(0o644)
+    staged.replace(path)  # The original may be a hard link into the baseline job set.
 PYTHON
 	fi
 	# The reference disables the stock Visual Voicemail job for SDX55 calls and SMS.

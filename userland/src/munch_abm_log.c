@@ -3,7 +3,8 @@
  * Based on xiongnemo/hakios-alioth 39af317 (ABM console diagnostics).
  *
  * The baseband daemons keep their stock launchd jobs (program, PID, user);
- * only their stderr goes to a RAM file, /private/var/log/abm/<label>.log.
+ * only their stderr goes to a file in the capped ABM ramfs. Truncate each file
+ * in place at 512 KiB after polling it so launchd's open descriptor stays valid.
  * This job (munch_abm_log --follow DIR) tails those files, emits fixed boot
  * milestones, and forwards each line to the console with identifiers masked: every run of 6 or more digits
  * (spaces, dashes, dots and a leading + between digits count as part of the
@@ -53,6 +54,13 @@ static const struct {
     { "Fetched baseband boot state", "CommCenter: boot state received" },
     { "Acquired baseband booted assertion", "ABM: booted assertion acquired" },
     { "Could not acquire baseband booted assertion", "ABM: booted assertion unavailable" },
+    { "EventTransportIsReady", "ABM: transport-ready event" },
+    { "Skip processing event BasebandBootStateIsReady", "CommCenter: ignored IsReady event" },
+    { "Changing state from Uninitialized to Initialized", "CommCenter: radio initialized" },
+    { "Changing state from Resetting to Initialized", "CommCenter: radio initialized after reset" },
+    { "No radio driver", "ABM: no radio driver" },
+    { "DMS:Started", "QMI: DMS client started" },
+    { "Baseband not initialized for request", "CommCenter: radio model is not initialized" },
     { "bootupInternal", "BBUpdater: boot phase entered" },
     { "BootModule", "ABM: boot module active" },
     { "BBUpdater", "BBUpdater: activity" },
@@ -92,7 +100,10 @@ static void report(const char *label, const char *message)
     dprintf(STDOUT_FILENO, "Munch ABM os_log [%s]: %s\n", label, message);
 }
 
-enum { LINE_MAX_OUT = 400, LINES_MAX = 6000, LINES_PER_POLL = 20, POLL_US = 250000 };
+enum {
+    LINE_MAX_OUT = 400, LINES_MAX = 30000, LINES_PER_POLL = 200, POLL_US = 250000,
+    LOG_TRUNCATE_BYTES = 512 * 1024,
+};
 
 static bool digit_sep(char c)
 {
@@ -179,6 +190,7 @@ struct source {
     size_t length;
     bool seen[sizeof(events) / sizeof(events[0])];
     bool opened;
+    bool truncate_error;
     unsigned lines;
     unsigned dropped;
 };
@@ -212,13 +224,17 @@ static void poll_source(const char *dir, const char *label, struct source *src)
     struct stat st;
 
     if (snprintf(path, sizeof(path), "%s/%s.log", dir, label) >= (int)sizeof(path)) return;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
     if (!src->opened) {
         src->opened = true;
         report(label, "log file found");
     }
-    if (fstat(fd, &st) == 0 && st.st_size < src->offset) {
+    if (st.st_size < src->offset) {
         src->offset = 0;            /* the file was cut back: start again */
         src->length = 0;
     }
@@ -233,6 +249,16 @@ static void poll_source(const char *dir, const char *label, struct source *src)
             } else if (src->length < sizeof(src->line) - 1) {
                 src->line[src->length++] = buffer[i];
             }
+        }
+    }
+    if (fstat(fd, &st) == 0 && st.st_size >= LOG_TRUNCATE_BYTES) {
+        if (ftruncate(fd, 0) == 0) {
+            src->offset = 0;
+            src->length = 0;
+            src->truncate_error = false;
+        } else if (!src->truncate_error) {
+            report(label, "could not truncate the log file");
+            src->truncate_error = true;
         }
     }
     close(fd);

@@ -351,6 +351,7 @@ start_cellular_controls(void)
 
     if ((!springboard && strcmp(getprogname(), "Preferences") != 0) ||
         sysctlbyname("kern.bootargs", args, &length, NULL, 0) != 0 ||
+        boot_arg_number(args, "munch_commcenter=") == 1 ||
         boot_arg_number(args, "munch_modem=") < 7 ||
         boot_arg_number(args, "munch_modem_sim=") != 1 || !gnss_ram_var(args)) {
         return;
@@ -358,9 +359,7 @@ start_cellular_controls(void)
     bool native = munch_cell_read_int(MUNCH_COMMCENTER_ONLINE) == 1;
     if (!springboard) install_about_privacy(native);
     data_profile = boot_arg_number(args, "munch_modem_data=") == 1;
-    /* The reference native profile keeps the SDX55 Settings and Control Center
-     * actions. The stock CommCenter reads the resulting PDP state. */
-    /* munch_cell_page=1  Use the X55 Cellular Data page (default with native CommCenter). */
+    /* munch_cell_page=1  Use the X55 Cellular Data page with kernel telephony. */
     if (!springboard && (!data_profile || boot_arg_number_default(args, "munch_cell_page=", native) != 1)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (springboard) {
