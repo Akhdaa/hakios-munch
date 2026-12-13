@@ -13,35 +13,64 @@ static struct {
 	uint32_t next, generation;
 	uint8_t id, line;
 	int requested, applied;
-	bool muted;
+	bool muted, native;
 } mca_call;
+extern void hakios_tl(const char *, ...) __printflike(1, 2);
 static bool mca_running, mca_stop;
+static struct { uint32_t gate, link_calls, starts, mb_attempts, sessions; int mb_rc, session_rc; bool mb_ready; } mca_diag;
 static uintptr_t mca_pinned_memory;
 static uint64_t mca_pinned_dsp;
 
-void
-munch_call_status(const uint8_t *calls, unsigned count, unsigned line)
+static void
+mca_note_status(const uint8_t *calls, unsigned count, unsigned line, bool native)
 {
 	if (munch_call_stage() < 2) return;
-	line = line == 2 ? 2 : 1;
+	bool claimed = false;
 	lck_mtx_lock(&mca_lock);
-	if (mca_call.generation && mca_call.line != line) goto done;
+	if (mca_call.generation) {
+		/* The local poll can fill in until a native snapshot claims the call. */
+		if (mca_call.native && !native) goto done;
+		if (line && mca_call.line != line && (mca_call.native || !native)) goto done;
+	}
 	for (unsigned i = 0; i < count; i++) {
 		const uint8_t *c = calls + i * 7u;
-		if (c[1] != 3 || c[5] != 0) continue; /* QMI CONVERSATION, normal voice service */
-		if (mca_call.generation && mca_call.id == c[0]) goto done;
+		if (c[1] != 3 || c[5] != 0) continue; /* QMI CONVERSATION, single-party call */
+		if (native && c[2] != 0 && c[2] != 2) continue; /* VOICE or VOICE_IP */
+		if (mca_call.generation && mca_call.line == line && mca_call.id == c[0]) {
+			claimed = native && !mca_call.native;
+			mca_call.native = native;
+			goto done;
+		}
 		if (++mca_call.next == 0) ++mca_call.next;
 		mca_call.generation = mca_call.next;
 		mca_call.id = c[0];
 		mca_call.line = (uint8_t)line;
 		mca_call.requested = mca_call.applied = -1;
 		mca_call.muted = false;
+		mca_call.native = native;
+		claimed = native;
 		goto done;
 	}
-	mca_call.generation = 0;
-	mca_call.applied = -1;
+	if (mca_call.native == native) {
+		mca_call.generation = 0;
+		mca_call.applied = -1;
+		mca_call.native = false;
+	}
 done:
 	lck_mtx_unlock(&mca_lock);
+	if (claimed) MCA_LOG("CommCenter call state accepted on line %u\n", line);
+}
+
+void
+munch_call_status(const uint8_t *calls, unsigned count, unsigned line)
+{
+	mca_note_status(calls, count, line == 2 ? 2 : 1, false);
+}
+
+void
+munch_call_native_status(const uint8_t *calls, unsigned count, unsigned line)
+{
+	mca_note_status(calls, count, line, true);
 }
 
 void
@@ -140,6 +169,7 @@ mca_worker(__unused void *arg, __unused wait_result_t result)
 			    sizeof(voice_mailbox_config), &mailbox);
 			mailbox_attempts++;
 			mailbox_ready = error == 0;
+			mca_diag.mb_attempts = mailbox_attempts; mca_diag.mb_rc = error; mca_diag.mb_ready = mailbox_ready;
 			if (mailbox_ready || mailbox_attempts <= 3 || mailbox_attempts % 10 == 0 || mailbox_attempts == 60) {
 				MCA_LOG("mailbox attempt %u rc=%d stage=%u\n", mailbox_attempts, error, stage);
 			}
@@ -174,6 +204,7 @@ mca_worker(__unused void *arg, __unused wait_result_t result)
 					fault = mca_session_stop() != 0;
 				}
 			}
+			mca_diag.sessions++; mca_diag.session_rc = error;
 			MCA_LOG("session %u rc=%d\n", attempted, error);
 		} else if (mca_session.started && !fault) {
 			if (call.requested >= 0 && call.requested != (int)mca_session.output) {
@@ -218,13 +249,21 @@ void
 munch_call_link(bool satellite, uint64_t (*map_mailbox)(uintptr_t))
 {
 	thread_t thread;
-	if (!munch_call_stage() || (munch_call_sat_enabled() && !satellite) ||
-	    __atomic_load_n(&mca_running, __ATOMIC_ACQUIRE) || mca_session.route || mca_session.unknown ||
-	    hakios_adsp_apr_ports == NULL || hakios_audio_voice_mailbox == NULL) {
-		return;
-	}
+	const bool native = __atomic_load_n(&x55_commcenter_online, __ATOMIC_ACQUIRE);
+	/* Configure APR as soon as the native MHI transport is up. The ADSP
+	 * satellite handshake progresses separately on the modem thread. */
+	/* (diagnostic) say once which gate keeps call audio's worker from starting */
+	static uint32_t mca_link_said;
+#define MCA_LINK_GATE(bit, text) do { mca_diag.gate = (bit); if (!(mca_link_said & (bit))) { mca_link_said |= (bit); \
+		hakios_tl("voice-audio: link waits: %s (native %d, satellite %d)\n", text, native, satellite); } } while (0)
+	mca_diag.link_calls++;
+	if (__atomic_load_n(&mca_running, __ATOMIC_ACQUIRE)) return;
+	if (!munch_call_stage()) { MCA_LINK_GATE(1u, "call stage 0"); return; }
+	if (!native && munch_call_sat_enabled() && !satellite) { MCA_LINK_GATE(2u, "ADSP satellite"); return; }
+	if (mca_session.route || mca_session.unknown) { MCA_LINK_GATE(4u, "an old session"); return; }
+	if (hakios_adsp_apr_ports == NULL || hakios_audio_voice_mailbox == NULL) { MCA_LINK_GATE(8u, "no ADSP APR / mailbox driver"); return; }
 	if (!mca_pinned_memory) {
-		if (!hakios_audio_voice_mailbox(&mca_pinned_memory, &mca_pinned_dsp)) return;
+		if (!hakios_audio_voice_mailbox(&mca_pinned_memory, &mca_pinned_dsp)) { MCA_LINK_GATE(16u, "ADSP mailbox memory"); return; }
 		/* Firmware can retain this mapping after an APR timeout. Pin it until reboot. */
 		for (uintptr_t addr = mca_pinned_memory; addr < mca_pinned_memory + HAKIOS_VOICE_MAILBOX_BYTES; addr += 64) {
 			__asm__ volatile ("dc civac, %0" : : "r" (addr) : "memory");
@@ -232,7 +271,9 @@ munch_call_link(bool satellite, uint64_t (*map_mailbox)(uintptr_t))
 		__asm__ volatile ("dsb sy" ::: "memory");
 	}
 	uint64_t modem = map_mailbox(mca_pinned_memory);
-	if (!modem) return;
+	if (!modem) { MCA_LINK_GATE(32u, "modem mailbox mapping"); return; }
+	mca_diag.gate = 0; mca_diag.starts++;
+	hakios_tl("voice-audio: link: starting the call audio worker (native %d, satellite %d)\n", native, satellite);
 	voice_mailbox_config.adsp = mca_pinned_dsp;
 	voice_mailbox_config.modem = modem;
 	voice_mailbox_config.bytes = HAKIOS_VOICE_MAILBOX_BYTES;
@@ -246,12 +287,26 @@ munch_call_link(bool satellite, uint64_t (*map_mailbox)(uintptr_t))
 }
 
 void
+munch_call_diag(unsigned second)
+{
+	lck_mtx_lock(&mca_lock);
+	const uint32_t gen = mca_call.generation;
+	const int applied = mca_call.applied;
+	lck_mtx_unlock(&mca_lock);
+	hakios_tl("voice-audio: %u s: stage %u running %d gate %u link calls %u starts %u; mailbox attempts %u rc %d ready %d; sessions %u rc %d started %d; call gen %u applied %d\n",
+	    second, munch_call_stage(), __atomic_load_n(&mca_running, __ATOMIC_ACQUIRE), mca_diag.gate, mca_diag.link_calls,
+	    mca_diag.starts, mca_diag.mb_attempts, mca_diag.mb_rc, mca_diag.mb_ready, mca_diag.sessions, mca_diag.session_rc,
+	    mca_session.started, gen, applied);
+}
+
+void
 munch_call_link_down(void)
 {
 	if (!munch_call_stage()) return;
 	lck_mtx_lock(&mca_lock);
 	mca_call.generation = 0;
 	mca_call.applied = -1;
+	mca_call.native = false;
 	lck_mtx_unlock(&mca_lock);
 	__atomic_store_n(&mca_stop, true, __ATOMIC_RELEASE);
 	while (__atomic_load_n(&mca_running, __ATOMIC_ACQUIRE)) {

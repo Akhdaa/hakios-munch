@@ -9,6 +9,7 @@
 #include <sys/vnode_if.h>
 
 #define VOICE_PORT 0x4202u /* outside ABM, GNSS (0x4200) and cell-info (0x4201) */
+#define VOICE_QMI_SERVICE 9u
 #define VOICE_LOG(...) hakios_tl("voice: " __VA_ARGS__)
 static const uint16_t voice_queries[] = { 0x34, 0x24, 0x4d }; /* Get prefs, serving system, system info */
 static struct {
@@ -143,14 +144,21 @@ static void voice_nas(const uint8_t *p, uint32_t n)
  * delivered to ABM. A malformed diagnostic never changes the delivered SDU. */
 static void voice_note(const char *direction, const struct cbq_result &r, const uint8_t *p, uint32_t n)
 {
-    if ((r.service != 3 && r.service != 9) || !cbd_sdu_ok(p, n)) return;
+    if ((r.service != 3 && r.service != VOICE_QMI_SERVICE) || !cbd_sdu_ok(p, n)) return;
     if (r.service == 3) { voice_nas(p, n); return; }
     uint32_t message = cbd_rd16(p + 3);
-    if (munch_call_stage() >= 2 && p[0] == 4 && message == 0x2e) {
+    if (r.kind == CBQ_TO_HOST && munch_call_stage() >= 2) {
+        const bool indication = p[0] == CBQ_QMI_INDICATION && message == 0x2e; /* All Call Status */
+        const bool response = p[0] == CBQ_QMI_RESPONSE && message == 0x2f; /* Get All Call Info */
+        uint32_t result_size = 0;
+        const uint8_t *result = response ? cbd_find(p, n, 0x02, &result_size) : nullptr;
+        const bool snapshot = result && result_size == 4 && cbd_rd32(result) == 0;
         uint32_t size = 0;
-        const uint8_t *list = cbd_find(p, n, 0x01, &size);
+        const uint8_t *list = indication || snapshot ? cbd_find(p, n, indication ? 0x01 : 0x10, &size) : nullptr;
         if (list && size && size == 1u + 7u * list[0]) {
-            munch_call_status(list + 1, list[0], r.channel + 1u);
+            munch_call_native_status(list + 1, list[0], r.channel + 1u);
+        } else if (snapshot && !list) {
+            munch_call_native_status(nullptr, 0, r.channel + 1u);
         }
     }
     if (!voice.enabled) return;

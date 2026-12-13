@@ -62,6 +62,7 @@
 #include "../../bsd/dev/hakios_imsrtp_abi.h"
 #include "../../bsd/dev/munch_alt_baseband.h"
 #include "../../bsd/dev/munch_alt_bb_pending.h"
+#include "../../bsd/dev/munch_alt_dsd.h"
 
 extern "C" void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define BB_LOG(...) hakios_tl("Munch BB: " __VA_ARGS__)
@@ -131,6 +132,12 @@ static uint8_t bb_nas_ind_on[2][0x40];
 static bool bb_nas_mux_bound[2];
 static uint16_t bb_nas_mux_txn;
 static bb_nas_pending bb_nas_pend[BB_NAS_PENDING_MAX];
+struct bb_dsd_client {
+  uint16_t register_txn;
+  bool register_pending, register_enable, reports, explicit_bind, empty, claimed_lte;
+};
+static bb_dsd_client bb_dsd_clients[CBQ_MAX_CLIENTS];
+static bool bb_dsd_primary_lte, bb_dsd_dirty;
 static bb_pdp_if bb_pdp_ifaces[CBP_INTERFACES];
 static uint32_t bb_pdp_next;
 // IP_HW0 is raw IP over QMAP (5): set by the kernel (munch_alt_bb_link) and kept unless ABM's own WDA request changes it.
@@ -139,10 +146,8 @@ static bool bb_link_ok;
 // also waits for the X55's QRTR services: a booted baseband is one whose QMI answers.
 static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
 static bool bb_state_on;
-// bb_lock held; the modem thread publishes IOKit notifications.
-static enum { BB_REPLAY_NONE, BB_REPLAY_OPEN, BB_REPLAY_QMUX } bb_state_replay;
-static bool bb_state_qmux_pending;
-static bool bb_state_qmux_replayed;  // Protected by bb_lock and kept across modem resets.
+// Protected by bb_lock. Send one readiness announcement per physical link.
+static enum { BB_STATE_WAIT_SAHARA, BB_STATE_WAIT_SYNC, BB_STATE_QUEUED, BB_STATE_ANNOUNCED } bb_state_phase;
 // The X55's transport died (munch_alt_bb_modem_lost) and has not come back (munch_alt_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -165,7 +170,7 @@ static uint32_t bb_now_ms(void)
 
 #include "../../bsd/dev/munch_alt_gnss.inc"
 #include "../../bsd/dev/munch_alt_voice.inc"
-static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len); /* used by munch_alt_ims.inc */
+static bool bb_push(uint32_t channel, const uint8_t *data, uint32_t len); /* used by munch_alt_ims.inc */
 
 // ------------------------------------------------------------------ /dev/hakios-imsrtp (+ -data) for userland VoLTE RTP media
 #define IMSRTP_RING_LEN    32u
@@ -587,7 +592,7 @@ static bool bb_ctl_tlv(const uint8_t *f, uint32_t len, uint32_t type, const uint
   }
   return false;
 }
-static void bb_ctl_note(uint32_t qmux, const uint8_t *req, uint32_t req_len, const uint8_t *ans, uint32_t ans_len)
+static void bb_ctl_note(uint32_t qmux, const uint8_t *req, uint32_t req_len, const uint8_t *ans, uint32_t ans_len, bool queued)
 {
   if (req_len < CBQ_HDR + CBQ_CTL_HDR || req[4] != 0u) return;
   const uint32_t msg = (uint32_t)(req[CBQ_HDR + 2] | req[CBQ_HDR + 3] << 8);
@@ -602,12 +607,9 @@ static void bb_ctl_note(uint32_t qmux, const uint8_t *req, uint32_t req_len, con
     bb_ctl_count.gets[service]++;
   }
   if (bb_ctl_tlv(ans, ans_len, 0x02u, &v, &vlen) && vlen >= 4u) error = (uint32_t)(v[2] | v[3] << 8);
-  // The first QMUX1 Sync after Sahara confirms Apple's transport has started.
-  // Queue the per-boot Booted/IsReady replay when ABM may have installed new listeners.
-  if (bb_state_qmux_pending && bb_modem_ready && qmux == 0 && msg == CBQ_CTL_SYNC && !error) {
-    bb_state_qmux_pending = false;
-    bb_state_replay = BB_REPLAY_QMUX;
-  }
+  // The first successful QMUX1 Sync after Sahara confirms Apple's transport has started.
+  if (queued && bb_state_phase == BB_STATE_WAIT_SYNC && bb_modem_ready && qmux == 0 && msg == CBQ_CTL_SYNC && !error)
+    bb_state_phase = BB_STATE_QUEUED;
   if (bb_ctl_lines >= BB_CTL_LINES) return;
   if (msg == CBQ_CTL_GET_CLIENT_ID) {
     const uint32_t cid = bb_ctl_tlv(ans, ans_len, 0x01u, &v, &vlen) && vlen >= 2u ? v[1] : 0xffffu;
@@ -642,7 +644,7 @@ static void bb_trace_frame(const char *dir, uint32_t channel, const uint8_t *fra
   if (len >= CBQ_HDR + 7u && frame[0] == 1u) bb_trace(dir, channel, frame[4], frame[5], frame + CBQ_HDR, len - CBQ_HDR);
 }
 
-static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
+static bool bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
 {
   if (channel == CBH_QMUX1 || channel == CBH_QMUX2) bb_trace_frame("to-host", channel == CBH_QMUX1 ? 1u : 2u, data, len);
   bb_channel *c = &bb_ch[channel];
@@ -654,7 +656,7 @@ static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
              copy ? "queue full" : "no memory", c->count, len, len > 4 ? data[4] : 0u, len > CBQ_HDR ? data[CBQ_HDR] : 0u,
              len > CBQ_HDR + 4 ? (uint32_t)(data[CBQ_HDR + 3] | data[CBQ_HDR + 4] << 8) : 0u);
     c->frames_dropped++;
-    return;
+    return false;
   }
   memcpy(copy, data, len);
   c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy };
@@ -662,6 +664,7 @@ static void bb_push(uint32_t channel, const uint8_t *data, uint32_t len)
   c->bytes_out += len;
   IOLockWakeup(bb_lock, c, false);
   if (c->reads_waiting && bb_complete_call) thread_call_enter(bb_complete_call);
+  return true;
 }
 
 static bb_frame bb_pop(uint32_t channel)
@@ -729,6 +732,110 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
   return true;
 }
 
+/* Stock CommCenter can use DSD Available Systems to decide if an Internet
+ * context may dial. In the default unbound path WDS uses the X55 primary
+ * subscription. Only borrow that subscription's PS LTE state for DSD. */
+static void bb_dsd_request(const cbq_result &r, const uint8_t *sdu, uint32_t n)
+{
+  auto &client = bb_dsd_clients[r.local_port - CBQ_PORT_BASE];
+  switch (cbd_rd16(sdu + 3)) {
+  case MUNCH_DSD_BIND_SUBSCRIPTION:
+    // An explicit bind can follow a different subscription from default WDS.
+    client.explicit_bind = true;
+    bb_dsd_dirty = true;
+    break;
+  case MUNCH_DSD_REGISTER_STATUS: {
+    uint32_t len = 0;
+    const uint8_t *on = cbd_find(sdu, n, MUNCH_DSD_REGISTER_IND, &len);
+    if (on && len == 1 && on[0] <= 1) {
+      client.register_txn = cbd_rd16(sdu + 1);
+      client.register_pending = true;
+      client.register_enable = on[0] != 0;
+    }
+    break;
+  }
+  }
+}
+
+static void bb_dsd_set_nas_lte(bool lte)
+{
+  if (bb_dsd_primary_lte == lte) return;
+  bb_dsd_primary_lte = lte;
+  bb_dsd_dirty = true;
+  static uint32_t logs;
+  if (logs++ < 12) BB_LOG("DSD fallback: primary NAS LTE PS %s\n", lte ? "available" : "unavailable");
+}
+
+static void bb_dsd_deliver(const cbq_result &r, const uint8_t *sdu, uint32_t n)
+{
+  auto &client = bb_dsd_clients[r.local_port - CBQ_PORT_BASE];
+  const uint32_t channel = bb_qmux_channel(r.channel);
+  if (sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == MUNCH_DSD_REGISTER_STATUS &&
+      client.register_pending && cbd_rd16(sdu + 1) == client.register_txn) {
+    client.register_pending = false;
+    if (cbd_error(sdu, n) == 0) {
+      client.reports = client.register_enable;
+      bb_dsd_dirty = true;
+    }
+  }
+
+  const auto status = munch_dsd_status(sdu, n);
+  if (status == MUNCH_DSD_INVALID) {
+    bb_push(channel, bb_out, r.len);
+    return;
+  }
+  const bool empty = status != MUNCH_DSD_REPORTED;
+  const bool lte = empty && !client.explicit_bind && bb_dsd_primary_lte;
+  const uint32_t size = empty && (lte || client.claimed_lte) ?
+                        munch_dsd_set_system(bb_out, r.len, sizeof bb_out, lte) : 0;
+  if (bb_push(channel, bb_out, size ? size : r.len)) {
+    client.empty = empty;
+    if (size || !empty) client.claimed_lte = size && lte;
+  } else if (empty) {
+    client.empty = true;
+  }
+  if (empty && client.claimed_lte != lte) bb_dsd_dirty = true;
+
+  static uint32_t logs;
+  if (logs++ < 24) {
+    const char *reported = status == MUNCH_DSD_ABSENT ? "absent" : empty ? "null" : "reported";
+    BB_LOG("DSD status msg 0x%x cid %u: systems %s, primary NAS LTE PS %u, rewrite %u\n",
+           cbd_rd16(sdu + 3), r.cid, reported, bb_dsd_primary_lte, size != 0);
+  }
+}
+
+/* Get System Status may finish before NAS registers. Publish the transition
+ * to registered DSD clients and withdraw a locally reported bearer on loss. */
+static void bb_dsd_poll(void)
+{
+  if (!bb_dsd_dirty) return;
+  bb_dsd_dirty = false;
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
+    const auto &owner = bb_qmux.client[i];
+    auto &client = bb_dsd_clients[i];
+    const bool lte = client.empty && !client.explicit_bind && bb_dsd_primary_lte;
+    if (!owner.used || owner.channel >= CBQ_CHANNELS || owner.service != MUNCH_DSD_SERVICE ||
+        !client.reports || client.claimed_lte == lte) continue;
+    uint8_t tlv[20];
+    const uint32_t tlv_len = munch_dsd_system_tlv(tlv, sizeof tlv, lte);
+    const uint32_t n = cbq_private_indication(MUNCH_DSD_STATUS_IND, MUNCH_DSD_SERVICE, owner.cid,
+                                             tlv, tlv_len, bb_out, sizeof bb_out);
+    if (n && bb_push(bb_qmux_channel(owner.channel), bb_out, n)) {
+      client.claimed_lte = lte;
+      static uint32_t logs;
+      if (logs++ < 12) BB_LOG("DSD fallback: cid %u LTE %s\n", owner.cid, lte ? "reported" : "withdrawn");
+    } else {
+      bb_dsd_dirty = true;
+    }
+  }
+}
+
+static void bb_dsd_reset(void)
+{
+  bzero(bb_dsd_clients, sizeof bb_dsd_clients);
+  bb_dsd_primary_lte = bb_dsd_dirty = false;
+}
+
 // A request cbq_from_host could not route (a client ABM no longer has, a service the X55 does not announce): answered.
 static void bb_answer_unrouted(uint32_t qmux, const uint8_t *f, uint32_t len)
 {
@@ -743,7 +850,7 @@ static void bb_sahara_restart(void)
 {
   struct cbs_out o;
   bb_flush(CBH_SAHARA);
-  bb_state_qmux_pending = false;
+  if (bb_state_phase != BB_STATE_ANNOUNCED) bb_state_phase = BB_STATE_WAIT_SAHARA;
   cbs_init(&bb_sahara, bb_sahara_images, sizeof bb_sahara_images / sizeof bb_sahara_images[0], 0x10000);
   cbs_start(&bb_sahara, &o);
   for (uint32_t i = 0; i < o.count; i++) bb_push(CBH_SAHARA, o.data[i], o.len[i]);
@@ -760,7 +867,7 @@ static void bb_private_note(uint32_t service, uint32_t message)
 }
 
 // ------------------------------------------------------------------ data: which mux carries what (bb_lock held)
-// WDS is entirely CommCenter's. Observe only lifecycle facts, never credentials or addresses.
+// CommCenter owns WDS. Track only lifecycle facts here.
 static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, const uint8_t *sdu, uint32_t n)
 {
   const uint32_t slot = local_port - CBQ_PORT_BASE;
@@ -953,6 +1060,11 @@ static bool bb_cbn_apn_fix(uint32_t service, uint8_t sim_slot, uint8_t *sdu, uin
   return changed;
 }
 
+struct bb_wds_counts {
+  uint32_t queued, ok, error;
+};
+static bb_wds_counts bb_wds_bind_mux, bb_wds_start_network;
+
 static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
@@ -985,6 +1097,259 @@ static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
 }
 
 static bool bb_nv_guard;
+static uint32_t bb_wds_attach_local, bb_wds_create_blocked, bb_wds_modify_blocked, bb_wds_other_blocked;
+
+// Guarded CommCenter creates temporary profiles on one client and dials them on
+// another. Share the profiles within a subscription under bb_lock. Reserve
+// 222..253 in the host namespace; Apple uses 254/255 as special indices.
+static constexpr uint8_t BB_WDS_PROFILE_BASE = 222;
+static constexpr unsigned BB_WDS_PROFILES_PER_SUB = 16;
+static constexpr uint8_t BB_WDS_PROFILE_END = BB_WDS_PROFILE_BASE + 2 * BB_WDS_PROFILES_PER_SUB;
+static constexpr uint32_t BB_WDS_INVALID_PROFILE = 10u;
+static constexpr uint32_t BB_WDS_INVALID_ARG = 48u;
+static constexpr uint32_t BB_WDS_NO_FREE_PROFILE = 27u;
+struct bb_wds_profile {
+  bool used;
+  uint8_t type;
+  uint16_t len;
+  uint8_t tlvs[1024];
+};
+static bb_wds_profile bb_wds_profiles[2][BB_WDS_PROFILES_PER_SUB];
+// One byte for the count; each entry has type, index, name length, and name.
+static uint8_t bb_wds_profile_list[3 + 1 + BB_WDS_PROFILES_PER_SUB * (3 + 255)];
+
+static bool bb_wds_profile_reserved(uint8_t index)
+{
+  return index >= BB_WDS_PROFILE_BASE && index < BB_WDS_PROFILE_END;
+}
+
+static bb_wds_profile *bb_wds_profile_find(uint8_t sub, uint8_t type, uint8_t index)
+{
+  const unsigned first = BB_WDS_PROFILE_BASE + sub * BB_WDS_PROFILES_PER_SUB;
+  if (index < first || index >= first + BB_WDS_PROFILES_PER_SUB) return nullptr;
+  bb_wds_profile &profile = bb_wds_profiles[sub][index - first];
+  return profile.used && profile.type == type ? &profile : nullptr;
+}
+
+static bool bb_wds_profile_answer(const cbq_result &r, const uint8_t *sdu, uint32_t error,
+                                  const uint8_t *tlvs = nullptr, uint32_t len = 0)
+{
+  const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, error, tlvs, len, bb_out, sizeof bb_out);
+  const bool queued = n && bb_push(bb_qmux_channel(r.channel), bb_out, n);
+  if (queued)
+    BB_LOG("WDS message 0x%x answered locally (RAM profiles), error 0x%x\n", cbd_rd16(sdu + 3), error);
+  return queued;
+}
+
+// Store settings as TLVs so Get Profile Settings can round-trip Apple extensions.
+// Strip the request identifier and persistence flag. Modify keeps fields omitted
+// by the update, while Reset and Modify starts from an empty profile.
+static bool bb_wds_profile_settings(bb_wds_profile &next, const bb_wds_profile *previous,
+                                    const uint8_t *sdu, uint32_t n, uint8_t type)
+{
+  next.used = true;
+  next.type = type;
+  const uint8_t *tlvs = sdu + CBQ_SDU_HDR;
+  const uint32_t len = n - CBQ_SDU_HDR;
+  for (uint32_t at = 0; at < len; at += 3u + cbd_rd16(tlvs + at + 1)) {
+    const uint8_t id = tlvs[at];
+    const uint32_t size = cbd_rd16(tlvs + at + 1);
+    if (id < 0x10u || id == 0x8fu) continue;
+    uint32_t ignored = 0;
+    if (cbq_tlv(next.tlvs, next.len, id, &ignored)) return false;
+    const uint32_t added = cbd_tlv(next.tlvs + next.len, sizeof next.tlvs - next.len, id, tlvs + at + 3, size);
+    if (!added) return false;
+    next.len += added;
+  }
+  if (!previous) return true;
+  for (uint32_t at = 0; at < previous->len; at += 3u + cbd_rd16(previous->tlvs + at + 1)) {
+    const uint8_t id = previous->tlvs[at];
+    uint32_t ignored = 0;
+    if (cbq_tlv(next.tlvs, next.len, id, &ignored)) continue;
+    const uint32_t added = cbd_tlv(next.tlvs + next.len, sizeof next.tlvs - next.len, id,
+                                   previous->tlvs + at + 3, cbd_rd16(previous->tlvs + at + 1));
+    if (!added) return false;
+    next.len += added;
+  }
+  return true;
+}
+
+static bool bb_wds_profile_request(const cbq_result &r, const uint8_t *sdu, uint32_t n, uint8_t sub)
+{
+  const uint32_t message = cbd_rd16(sdu + 3);
+  if (message < 0x27u || (message > 0x2bu && message != 0x49u && message != 0xc7u && message != 0xcdu))
+    return false;
+  if (!cbd_sdu_ok(sdu, n) || n != CBQ_SDU_HDR + cbd_rd16(sdu + 5)) {
+    bb_wds_profile_answer(r, sdu, CBQ_ERR_MALFORMED_MESSAGE);
+    return true;
+  }
+  uint32_t len = 0;
+  const uint8_t *id = cbd_find(sdu, n, message == 0x2au ? 0x10u : 0x01u, &len);
+  auto &profiles = bb_wds_profiles[sub];
+  const uint8_t first = BB_WDS_PROFILE_BASE + sub * BB_WDS_PROFILES_PER_SUB;
+  if (message == 0xcdu) {
+    // Stock startup cleanup selects both types, non-persistent, Apple-owned.
+    static constexpr uint8_t masks[][2] = {{ 0x01, 3 }, { 0x10, 1 }, { 0x11, 1 }};
+    for (const auto &mask : masks) {
+      const uint8_t *value = cbd_find(sdu, n, mask[0], &len);
+      if (!value || len != 8u || cbd_rd32(value) != mask[1] || cbd_rd32(value + 4))
+        return false;  // Other bulk deletes reach the NV guard.
+    }
+    if (bb_wds_profile_answer(r, sdu, 0)) bzero(profiles, sizeof profiles);
+    return true;
+  }
+  if (message == 0x2au) {  // Get Profile List (optional type filter)
+    if (id && len != 1u) {
+      bb_wds_profile_answer(r, sdu, BB_WDS_INVALID_ARG);
+      return true;
+    }
+    uint8_t *list = bb_wds_profile_list + 3;
+    list[0] = 0;
+    uint32_t used = 1;
+    for (unsigned i = 0; i < BB_WDS_PROFILES_PER_SUB; i++) {
+      const auto &profile = profiles[i];
+      if (!profile.used || (id && *id != 0xffu && *id != profile.type)) continue;
+      uint32_t name_len = 0;
+      const uint8_t *name = cbq_tlv(profile.tlvs, profile.len, 0x10, &name_len);
+      if (name_len > 255u) name_len = 255u;
+      list[0]++;
+      list[used++] = profile.type;
+      list[used++] = first + i;
+      list[used++] = name_len;
+      if (name_len) memcpy(list + used, name, name_len);
+      used += name_len;
+    }
+    bb_wds_profile_list[0] = 1;
+    cbd_wr16(bb_wds_profile_list + 1, used);
+    bb_wds_profile_answer(r, sdu, 0, bb_wds_profile_list, 3 + used);
+    return true;
+  }
+  if (!id || len != (message == 0x27u ? 1u : 2u)) {
+    bb_wds_profile_answer(r, sdu, id ? BB_WDS_INVALID_ARG : CBQ_ERR_MISSING_ARGUMENT);
+    return true;
+  }
+  if (message == 0x49u) {  // Get Default Profile Number (type and family)
+    for (unsigned i = 0; i < BB_WDS_PROFILES_PER_SUB; i++) {
+      if (!profiles[i].used || profiles[i].type != id[0]) continue;
+      const uint8_t reply[] = { 0x01, 1, 0, static_cast<uint8_t>(first + i) };
+      bb_wds_profile_answer(r, sdu, 0, reply, sizeof reply);
+      return true;
+    }
+    return false;  // Read the modem's default when there is no local profile of this type.
+  }
+  if (message == 0x27u) {  // Create Profile
+    bb_wds_profile next = {};
+    if (id[0] > 1u || !bb_wds_profile_settings(next, nullptr, sdu, n, id[0])) {
+      bb_wds_profile_answer(r, sdu, BB_WDS_INVALID_ARG);
+      return true;
+    }
+    unsigned slot = 0;
+    while (slot < BB_WDS_PROFILES_PER_SUB && profiles[slot].used) slot++;
+    if (slot == BB_WDS_PROFILES_PER_SUB) {
+      bb_wds_profile_answer(r, sdu, BB_WDS_NO_FREE_PROFILE);
+      return true;
+    }
+    const uint8_t reply[] = { 0x01, 2, 0, next.type, static_cast<uint8_t>(first + slot) };
+    if (bb_wds_profile_answer(r, sdu, 0, reply, sizeof reply)) profiles[slot] = next;
+    return true;
+  }
+  if (!bb_wds_profile_reserved(id[1])) return false;  // Real writes reach the NV guard.
+  bb_wds_profile *profile = bb_wds_profile_find(sub, id[0], id[1]);
+  if (!profile) {
+    bb_wds_profile_answer(r, sdu, BB_WDS_INVALID_PROFILE);
+  } else if (message == 0x2bu) {
+    bb_wds_profile_answer(r, sdu, 0, profile->tlvs, profile->len);
+  } else if (message == 0x29u) {
+    if (bb_wds_profile_answer(r, sdu, 0)) bzero(profile, sizeof *profile);
+  } else {  // Modify Profile / Reset and Modify Profile Settings
+    bb_wds_profile next = {};
+    const bb_wds_profile *previous = message == 0x28u ? profile : nullptr;
+    if (!bb_wds_profile_settings(next, previous, sdu, n, id[0]))
+      bb_wds_profile_answer(r, sdu, BB_WDS_INVALID_ARG);
+    else if (bb_wds_profile_answer(r, sdu, 0))
+      *profile = next;
+  }
+  return true;
+}
+
+// Expand a bridge index into an ordinary temporary Start Network. Keep the
+// caller's explicit APN, auth and family overrides and the rest of its dial TLVs.
+static uint32_t bb_wds_profile_start(const uint8_t *sdu, uint32_t n, uint8_t sub, uint32_t &rewritten)
+{
+  if (!cbd_sdu_ok(sdu, n) || n != CBQ_SDU_HDR + cbd_rd16(sdu + 5)) return CBQ_ERR_MALFORMED_MESSAGE;
+  const bb_wds_profile *profiles[2] = {};
+  uint32_t index_fields = 0;
+  for (uint32_t at = CBQ_SDU_HDR; at < n; at += 3u + cbd_rd16(sdu + at + 1)) {
+    const uint8_t id = sdu[at];
+    if (id != 0x31u && id != 0x32u) continue;
+    const uint8_t type = id - 0x31u;
+    if (cbd_rd16(sdu + at + 1) != 1u || (index_fields & (1u << type))) return BB_WDS_INVALID_ARG;
+    index_fields |= 1u << type;
+    const uint8_t index = sdu[at + 3];
+    if (!bb_wds_profile_reserved(index)) continue;
+    profiles[type] = bb_wds_profile_find(sub, type, index);
+    if (!profiles[type]) return BB_WDS_INVALID_PROFILE;
+  }
+  // Apple may include both indices. Prefer 3GPP on LTE unless the dial
+  // explicitly selects 3GPP2 and supplies a profile for it.
+  uint32_t tech_len = 0;
+  const uint8_t *tech = cbd_find(sdu, n, 0x30u, &tech_len);
+  uint32_t extended_len = 0;
+  const uint8_t *extended = cbd_find(sdu, n, 0x34u, &extended_len);
+  const bool prefer_3gpp2 = (tech && tech_len == 1u && *tech == 2u) ||
+    (extended && extended_len == 2u && cbd_rd16(extended) == 0x8001u);
+  const bb_wds_profile *profile = profiles[0];
+  if (profiles[1] && (prefer_3gpp2 || !profile)) profile = profiles[1];
+  if (!profile) return 0;
+
+  memcpy(bb_fix, sdu, CBQ_SDU_HDR);
+  uint32_t used = CBQ_SDU_HDR;
+  for (uint32_t at = CBQ_SDU_HDR; at < n; at += 3u + cbd_rd16(sdu + at + 1)) {
+    const uint8_t id = sdu[at];
+    if (id == 0x31u || id == 0x32u || id == 0x33u) continue;  // No modem indices or autoconnect.
+    const uint32_t added = cbd_tlv(bb_fix + used, sizeof bb_fix - used, id, sdu + at + 3, cbd_rd16(sdu + at + 1));
+    if (!added) return BB_WDS_INVALID_ARG;
+    used += added;
+  }
+  uint32_t ignored = 0;
+  const bool pdn_auth = profile->type == 1u &&
+    (cbq_tlv(profile->tlvs, profile->len, 0xad, &ignored) ||
+     cbq_tlv(profile->tlvs, profile->len, 0xae, &ignored) ||
+     cbq_tlv(profile->tlvs, profile->len, 0xaf, &ignored));
+  static constexpr uint8_t fields[][4] = {
+    // Start Network, 3GPP, 3GPP2 PPP, 3GPP2 PDN
+    { 0x14, 0x14, 0xa1, 0xa1 },  // APN
+    { 0x16, 0x1d, 0x9a, 0xad },  // Authentication
+    { 0x17, 0x1b, 0x9b, 0xae },  // Username
+    { 0x18, 0x1c, 0x9c, 0xaf },  // Password
+    { 0x19, 0x11, 0xa2, 0xa2 },  // IP family derived from PDP/PDN type
+  };
+  for (const auto &field : fields) {
+    uint32_t size = 0;
+    if (cbd_find(sdu, n, field[0], &size)) continue;
+    const uint8_t *value = cbq_tlv(profile->tlvs, profile->len, field[1 + profile->type + pdn_auth], &size);
+    if (!value) continue;
+    uint8_t family = 0;
+    if (field[0] == 0x19u) {
+      if (size != 1u) return BB_WDS_INVALID_ARG;
+      if (*value == 0u) family = 4u;
+      else if (*value == (profile->type == 0u ? 2u : 1u)) family = 6u;
+      else if (*value == (profile->type == 0u ? 3u : 2u) ||
+               (profile->type == 1u && *value == 3u))
+        continue;  // Dual stack or unspecified uses the dial client's family.
+      else return BB_WDS_INVALID_ARG;
+      value = &family;
+    } else if (field[0] == 0x16u && (size != 1u || *value > 3u)) {
+      return BB_WDS_INVALID_ARG;
+    }
+    const uint32_t added = cbd_tlv(bb_fix + used, sizeof bb_fix - used, field[0], value, size);
+    if (!added) return BB_WDS_INVALID_ARG;
+    used += added;
+  }
+  cbd_wr16(bb_fix + 5, used - CBQ_SDU_HDR);
+  rewritten = used;
+  return 0;
+}
 
 // Explicit profile and nonvolatile management requests. RMTFS from the X55
 // itself is handled separately by the read-only firmware service.
@@ -997,8 +1362,11 @@ static bool bb_nv_request(uint32_t service, uint32_t message)
     case 0x0028u:  // Modify Profile
     case 0x0029u:  // Delete Profile
     case 0x004au:  // Set Default Profile Number
+    case 0x004bu:  // Reset Profile
+    case 0x004cu:  // Reset Profile Parameter
     case 0x0093u:  // Set LTE Attach PDN List
-    case 0x00c7u:  // Vendor profile operation
+    case 0x00c7u:  // Reset and Modify Profile Settings
+    case 0x00cdu:  // Delete All Profiles by mask
       return true;
     default:
       return false;
@@ -1038,8 +1406,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
              bb_sahara.state == CBS_FINISHED ? "finished" : bb_sahara.state == CBS_FAILED ? "failed" : "image read",
              bb_sahara.image_index + 1, bb_sahara.image_count, bb_sahara.images[bb_sahara.image_index], bb_sahara.host_mode,
              bb_sahara.host_status, bb_sahara.last_command, bb_sahara.requests, bb_sahara.bytes);
-    if (bb_state_on && !bb_state_qmux_replayed && before != CBS_FINISHED && bb_sahara.state == CBS_FINISHED)
-      bb_state_qmux_pending = true;
+    if (bb_state_on && bb_state_phase == BB_STATE_WAIT_SAHARA && before != CBS_FINISHED && bb_sahara.state == CBS_FINISHED)
+      bb_state_phase = BB_STATE_WAIT_SYNC;
     return;
   }
   if (channel != CBH_QMUX1 && channel != CBH_QMUX2) return;   // counted above, nothing behind it
@@ -1062,7 +1430,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
   cellinfo_prune();   // CTL release/sync/allocation may change NAS ownership immediately
   ims_prune();
   switch (r.kind) {
-  case CBQ_TO_HOST:
+  case CBQ_TO_HOST: {
     // CTL allocation or release may recycle a QRTR port with a different QMUX owner.
     if (r.service == CBD_SVC_WDS && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS) {
       bb_wds_bindings[r.local_port - CBQ_PORT_BASE] = WDS_UNBOUND;
@@ -1070,14 +1438,18 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     }
     if (r.service == CBD_SVC_NAS && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS)
       bb_nas_sub[r.local_port - CBQ_PORT_BASE] = 0;
+    if (r.service == MUNCH_DSD_SERVICE && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS)
+      bb_dsd_clients[r.local_port - CBQ_PORT_BASE] = {};
     ims_note_ctl(data, len, bb_out, r.len);
-    bb_ctl_note(qmux, data, len, bb_out, r.len);
-    bb_push(channel, bb_out, r.len);
+    // A Sync reply dropped by the queue must leave the readiness announcement armed.
+    const bool queued = bb_push(channel, bb_out, r.len);
+    bb_ctl_note(qmux, data, len, bb_out, r.len, queued);
     if (bb_qmux.ctl_other != bb_ctl_logged) {
       bb_ctl_logged = bb_qmux.ctl_other;
       BB_LOG("CTL message 0x%x accepted without action\n", (uint32_t)(data[CBQ_HDR + 2] | data[CBQ_HDR + 3] << 8));
     }
     break;
+  }
   case CBQ_TO_MODEM: {
     const uint8_t *sdu = data + CBQ_HDR;
     uint32_t n = r.len;
@@ -1085,12 +1457,22 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (m) bb_push(channel, bb_out, m);
       static uint32_t apn_local_said;
+      bb_wds_attach_local++;
       if (apn_local_said++ < 8)
         BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
     }
-    if (bb_nv_guard && bb_nv_request(r.service, cbd_rd16(sdu + 3))) {
-      bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), cbd_rd16(sdu + 3), CBQ_ERR_NOT_SUPPORTED,
+    const uint32_t message = cbd_rd16(sdu + 3);
+    const uint32_t wds_slot = r.local_port - CBQ_PORT_BASE;
+    const bool wds = r.service == CBD_SVC_WDS && wds_slot < CBQ_MAX_CLIENTS;
+    if (bb_nv_guard && wds && bb_wds_profile_request(r, sdu, n, bb_wds_sim_slot[wds_slot])) break;
+    if (bb_nv_guard && bb_nv_request(r.service, message)) {
+      if (r.service == CBD_SVC_WDS) {
+        if (message == 0x0027u) bb_wds_create_blocked++;
+        else if (message == 0x0028u) bb_wds_modify_blocked++;
+        else bb_wds_other_blocked++;
+      }
+      bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), message, CBQ_ERR_NOT_SUPPORTED,
                       "persistent modem configuration blocked");
       break;
     }
@@ -1098,6 +1480,18 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     // Network -- TLV 0x31 profile index and vendor 0xC2 -- so it can be matched against the modem's
     // own IMSDCM 0x20 request. Off with the switch; never changes the request.
     ims_wds_profile_probe(r.cid, r.service, sdu, n);
+    if (bb_nv_guard && wds && message == CBP_START) {
+      uint32_t rewritten = 0;
+      const uint32_t error = bb_wds_profile_start(sdu, n, bb_wds_sim_slot[wds_slot], rewritten);
+      if (error) {
+        bb_wds_profile_answer(r, sdu, error);
+        break;
+      }
+      if (rewritten) {
+        sdu = bb_fix;
+        n = rewritten;
+      }
+    }
     if (cellinfo_host(r, sdu, n)) break;
     // Route B (modem-ims): NAS voice domain preference PS only; with the switch off this returns 0
     // and the request is forwarded byte for byte.
@@ -1186,7 +1580,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, n);
     if (r.service == BB_SVC_WDA) bb_wda_request(sdu, n);
     bb_sim_request(r, sdu);
-    const uint32_t wds_slot = r.local_port - CBQ_PORT_BASE;
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
     if (r.service == CBD_SVC_WDS && wds_slot < CBQ_MAX_CLIENTS && msg == 0x00afu) {
       const uint32_t sub = cbd_u32(sdu, n, 0x01u);
@@ -1202,7 +1595,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       sdu = bb_fix;
       n = f.len;
     } else if (n <= sizeof bb_fix) {
-      memcpy(bb_fix, sdu, n);
+      if (sdu != bb_fix) memcpy(bb_fix, sdu, n);
       if (const uint32_t mode = ubp_dms_mode_fix(r.service, bb_fix, n)) {
         BB_LOG("DMS operating mode %u (%s) sent as low power (1): the X55 is not restarted here\n", mode,
                mode == UBP_MODE_RESET ? "reset" : "shutting down");
@@ -1221,7 +1614,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00
     };
     if (r.service != CBD_SVC_WDS || wds_slot >= CBQ_MAX_CLIENTS) {
-      bb_forward(r, sdu, n);
+      if (bb_forward(r, sdu, n) && r.service == MUNCH_DSD_SERVICE && wds_slot < CBQ_MAX_CLIENTS)
+        bb_dsd_request(r, sdu, n);
       break;
     }
     enum wds_binding &binding = bb_wds_bindings[wds_slot];
@@ -1229,6 +1623,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (action == WDS_BIND_BEFORE && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
       binding = WDS_FALLBACK;
     if (bb_forward(r, sdu, n)) {
+      if (msg == CBD_WDS_BIND_MUX_DATA_PORT) bb_wds_bind_mux.queued++;
+      if (msg == CBP_START) bb_wds_start_network.queued++;
       if (action == WDS_RECORD_EXPLICIT)
         binding = WDS_EXPLICIT;
       else if (action == WDS_BIND_AFTER_MUX && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
@@ -1417,7 +1813,7 @@ IOReturn AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
   if (ims_ctl_wants_switch(copy, len)) ims_sample_switch();
   IOLockLock(bb_lock);
   bb_host_write(fChannel, copy, len);
-  const bool wake_modem = bb_tx_count != 0 || bb_state_replay;
+  const bool wake_modem = bb_tx_count != 0 || bb_state_phase == BB_STATE_QUEUED;
   IOLockUnlock(bb_lock);
   IOFreeData(copy, len);
   if (wake_modem) munch_alt_modem_wake();
@@ -1744,20 +2140,22 @@ IOReturn AppleBasebandUserClient::nativeMethod(uint32_t selector, IOExternalMeth
     if (!result && (selector == CBC_RESET_MODEM || selector == CBC_POWERCYCLE || (selector == CBC_POWER && args->scalarInputCount && args->scalarInput[0]))) {
       bb_boot_image_sent = false;
       bb_hello_wanted = false;
-      bb_state_qmux_pending = false;
-      if (bb_state_replay == BB_REPLAY_QMUX) bb_state_replay = BB_REPLAY_NONE;
+      if (bb_state_phase != BB_STATE_ANNOUNCED) bb_state_phase = BB_STATE_WAIT_SAHARA;
       bb_flush(CBH_SAHARA);
       bb_flush(CBH_QMUX1);
       bb_flush(CBH_QMUX2);
       bb_act_known = 0;
       const uint32_t stopped = bb_reset_calls();
+      munch_call_native_status(nullptr, 0, 0);
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ubp_forget(&bb_pending, CBQ_PORT_BASE + i);
       const uint32_t freed = cbq_reset_host_clients(&bb_qmux);
       bzero(bb_nas_sub, sizeof bb_nas_sub);
       bzero(bb_nas_ind_on, sizeof bb_nas_ind_on);
       bzero(bb_nas_pend, sizeof bb_nas_pend);
+      bb_dsd_reset();
       bzero(bb_wds_sim_slot, sizeof bb_wds_sim_slot);
+      bzero(bb_wds_profiles, sizeof bb_wds_profiles);
       cellinfo_prune();
       // Report what is really there: only a live link may be called untouched. munch_alt_modem.c holds PERST after a fault and
       // restarts the X55 itself, so a reset ABM asks for while the transport is dead is what starts (or retries) that
@@ -1805,15 +2203,7 @@ IOReturn AppleBaseband::openNative(task_t t, void *s, UInt32 type, OSDictionary 
   {
     static uint32_t seen;
     if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) BB_LOG("first user client on AppleBaseband\n");
-    IOReturn result = bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
-    if (bb_state_on && result == kIOReturnSuccess) {
-      IOLockLock(bb_lock);
-      const bool ready = bb_modem_ready;
-      if (ready && bb_state_replay == BB_REPLAY_NONE) bb_state_replay = BB_REPLAY_OPEN;
-      IOLockUnlock(bb_lock);
-      if (ready) munch_alt_modem_wake();
-    }
-    return result;
+    return bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
   }
 IOReturn AppleBaseband::newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out)
 {
@@ -1965,7 +2355,6 @@ static void bb_pdp_update(void)
   }
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) active[i] = bb_link_ok ? cbp_active_families(bb_pdp_clients, CBQ_MAX_CLIENTS, i + 1u) : 0;
   IOLockUnlock(bb_lock);
-  if (!munch_alt_clients_pdp(active[0] != 0)) active[0] = 0;
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) {
     bb_pdp_if *p = &bb_pdp_ifaces[i];
     if (!p->ifp) continue;
@@ -2119,14 +2508,13 @@ static void bb_set_bootstage(uint32_t stage)
 
 static void bb_announce_ready(void)
 {
-  bb_set_bootstage(2);  // AMSS; libTelephonyBasebandDynamic treats PBL and SBL as down.
   uint32_t state = 3;
   bb_nub_service->setProperty("BasebandState", state, 64);
   (void)bb_nub_service->messageClients(0xE3FF8001u, &state, sizeof state);
   state = 4;
   bb_nub_service->setProperty("BasebandState", state, 64);
   (void)bb_nub_service->messageClients(0xE3FF8004u, &state, sizeof state);
-  BB_LOG("bootstage AMSS; BasebandState Booted then IsReady\n");
+  BB_LOG("BasebandState Booted then IsReady after ABM Sahara and QMUX1 Sync\n");
 }
 
 // ------------------------------------------------------------------ publication and the modem thread's entry points
@@ -2204,7 +2592,7 @@ extern "C" void munch_alt_bb_publish(void)
   imsrtp_dev_init();
   IOService *provider = IOService::getResourceService();
   int made = 0;
-  /* bb_state=0  Publish and replay impl2 Booted/IsReady IOKit notifications. */
+  /* bb_state=0  Publish impl2 Booted/IsReady IOKit notifications after Sahara and QMUX1 Sync. */
   int bb_state = 0;
   bb_state_on = PE_parse_boot_argn("bb_state", &bb_state, sizeof bb_state) && bb_state == 1;
   BB_LOG("IOKit boot state publication %s\n", bb_state_on ? "enabled" : "disabled");
@@ -2233,8 +2621,12 @@ extern "C" void munch_alt_bb_publish(void)
 
 extern "C" void munch_alt_bb_modem_ready(void)
 {
-  munch_alt_clients_online(bb_published);
-  if (!bb_published) return;
+  if (!bb_published) {
+    munch_alt_clients_online(false);
+    return;
+  }
+  // The physical stage is readable before ABM's logical Sahara and QMUX startup.
+  if (bb_state_on) bb_set_bootstage(2);
   IOLockLock(bb_lock);
   uint32_t servers = 0;
   for (uint32_t i = 0; i < CBQ_MAX_SERVERS; i++) servers += bb_qmux.server[i].present;
@@ -2244,7 +2636,7 @@ extern "C" void munch_alt_bb_modem_ready(void)
   bb_hello_wanted = false;
   if (hello) bb_sahara_restart();
   IOLockUnlock(bb_lock);
-  if (bb_state_on) bb_announce_ready();
+  munch_alt_clients_online(true);
   BB_LOG("X55 QMI is up (%u services known)%s\n", servers, hello ? ": the held sahara hello is sent" : "");
 }
 
@@ -2261,8 +2653,7 @@ extern "C" void munch_alt_bb_modem_lost(void)
   if (!bb_published) return;
   IOLockLock(bb_lock);
   bb_modem_ready = false;
-  bb_state_replay = BB_REPLAY_NONE;
-  bb_state_qmux_pending = false;
+  bb_state_phase = BB_STATE_WAIT_SAHARA;
   bb_transport_lost = true;    // from here on ABM's QMUX requests are dropped, not answered
   bb_link_ok = false;
   bb_act_known = 0;
@@ -2289,9 +2680,11 @@ extern "C" void munch_alt_bb_modem_lost(void)
   bzero(bb_pdp_owners, sizeof bb_pdp_owners);
   bzero(bb_wds_bindings, sizeof bb_wds_bindings);
   bzero(bb_wds_sim_slot, sizeof bb_wds_sim_slot);
+  bzero(bb_wds_profiles, sizeof bb_wds_profiles);
   bzero(bb_nas_sub, sizeof bb_nas_sub);
   bzero(bb_nas_ind_on, sizeof bb_nas_ind_on);
   bzero(bb_nas_pend, sizeof bb_nas_pend);
+  bb_dsd_reset();
   ims_audit.registration = -1; ims_audit.pending = false; ims_audit.bound = false;
   ims_audit.release = false; ims_audit.port = 0; ims_audit.next_at = bb_now_ms();
   ims_imss_chain = 0;   /* the 0x2a control-point registration died with the modem: redo the preamble */
@@ -2324,6 +2717,21 @@ extern "C" void munch_alt_bb_del_server(uint32_t service, uint32_t node, uint32_
   munch_alt_clients_server(false, service, 0, node, port);
   if (!bb_published) return;
   IOLockLock(bb_lock);
+  if (service == MUNCH_DSD_SERVICE || service == CBD_SVC_NAS) {
+    const auto *server = cbq_server_find(&bb_qmux, service);
+    if (server && server->node == node && server->port == port) {
+      if (service == CBD_SVC_NAS) bb_dsd_set_nas_lte(false);
+      else {
+        for (auto &client : bb_dsd_clients) client.empty = false;
+        bb_dsd_dirty = true;
+      }
+    }
+  }
+  if (service == VOICE_QMI_SERVICE) {
+    const struct cbq_server *voice_server = cbq_server_find(&bb_qmux, service);
+    if (voice_server && voice_server->node == node && voice_server->port == port)
+      munch_call_native_status(nullptr, 0, 0);
+  }
   cbq_server_del(&bb_qmux, service, node, port);
   if (service == MUNCH_ALT_IMS_IMSA && ims_audit.node == node && ims_audit.port == port) {
     ims_audit.registration = -1; ims_audit.pending = false; ims_audit.bound = false; ims_audit.indications = 0;
@@ -2403,6 +2811,8 @@ extern "C" int munch_alt_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t 
     if (size < CBQ_SDU_HDR || CBQ_HDR + size > sizeof bb_out) return 1;
     const uint8_t sub = (uint8_t)(dst_port - BB_NAS_MUX_PORT_BASE);
     IOLockLock(bb_lock);
+    const auto *nas_server = cbq_server_find(&bb_qmux, CBD_SVC_NAS);
+    const bool primary_nas = sub == 0 && nas_server && nas_server->node == src_node && nas_server->port == src_port;
     if (sdu[0] == CBQ_QMI_RESPONSE) {
       const uint16_t mtxn = (uint16_t)cbd_rd16(sdu + 1);
       for (uint32_t i = 0; i < BB_NAS_PENDING_MAX; i++) {
@@ -2422,9 +2832,17 @@ extern "C" int munch_alt_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t 
         voice_note("rx", r, bb_out + CBQ_HDR, size);
         bb_vops_claim(CBD_SVC_NAS, bb_out, CBQ_HDR + size);
         bb_push(p.channel == 0 ? CBH_QMUX1 : CBH_QMUX2, bb_out, CBQ_HDR + size);
+        if (primary_nas && p.msg == cbd_rd16(sdu + 3)) {
+          const int lte = munch_nas_lte_ps(sdu, size);
+          if (lte >= 0) bb_dsd_set_nas_lte(lte != 0);
+        }
         break;
       }
     } else if (sdu[0] == CBQ_QMI_INDICATION) {
+      if (primary_nas) {
+        const int lte = munch_nas_lte_ps(sdu, size);
+        if (lte >= 0) bb_dsd_set_nas_lte(lte != 0);
+      }
       bool noted = false;
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
         const struct cbq_client &c = bb_qmux.client[i];
@@ -2479,6 +2897,14 @@ extern "C" int munch_alt_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t 
       IOLockUnlock(bb_lock);
       return 1;
     }
+    if (r.service == CBD_SVC_WDS) {
+      bb_wds_counts *counts = message == CBD_WDS_BIND_MUX_DATA_PORT ? &bb_wds_bind_mux :
+                             message == CBP_START ? &bb_wds_start_network : nullptr;
+      if (counts) {
+        if (cbd_sdu_ok(sdu, size) && cbd_error(sdu, size) == 0) counts->ok++;
+        else counts->error++;
+      }
+    }
     if (r.service == UCI_SERVICE) cellinfo_observe(dst_port - CBQ_PORT_BASE, sdu, size);
     if (bb_req_lines++ < BB_REQ_LINES)
       BB_LOG("rsp svc 0x%x msg 0x%x txn %u cid %u error 0x%x after %u ms\n", r.service, message, txn, r.cid,
@@ -2495,8 +2921,11 @@ extern "C" int munch_alt_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t 
     const uint32_t bb_channel = r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2;
     if (!(r.service == CBD_SVC_WDS &&
           ims_dad_hold_response(bb_channel, dst_port - CBQ_PORT_BASE, sdu, size, bb_out, r.len))) {
-      bb_vops_claim(r.service, bb_out, r.len);   // munch_alt_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
-      bb_push(bb_channel, bb_out, r.len);
+      if (r.service == MUNCH_DSD_SERVICE) bb_dsd_deliver(r, sdu, size);
+      else {
+        bb_vops_claim(r.service, bb_out, r.len);   // munch_alt_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
+        bb_push(bb_channel, bb_out, r.len);
+      }
     }
     // A Start Network refused with a 3GPP / Mobile IP reason: the Packet Service Status indication Apple's baseband sends with
     // that reason, which CommCenter waits for (munch_alt_bb_pending.h). The X55's own reason, family and status, nothing invented.
@@ -2556,12 +2985,8 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
-  const auto replay_state = bb_modem_ready ? bb_state_replay : BB_REPLAY_NONE;
-  if (replay_state == BB_REPLAY_QMUX) {
-    bb_state_qmux_replayed = true;
-    bb_state_qmux_pending = false;
-  }
-  bb_state_replay = BB_REPLAY_NONE;
+  const bool announce_ready = bb_modem_ready && bb_state_phase == BB_STATE_QUEUED;
+  if (announce_ready) bb_state_phase = BB_STATE_ANNOUNCED;
   ims_apply_switch();
   /* D3 (v30 diag): IMSA stops answering 6-20 s into a VoLTE attempt, 60-95 s before the whole PCIe
    * function leaves the bus (v29t/u/v). munch_alt_ims.inc times a request out inside ims_poll; sampling the
@@ -2584,6 +3009,7 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
   const bool dcm_announce = ims_dcm_announce(&dcm_service, &dcm_version, &dcm_instance, &dcm_local) != 0;
   const uint32_t dcm_len = ims_dcm_reply(dcm_packet, sizeof dcm_packet, &dcm_node, &dcm_port, &dcm_reply_local);
   ims_dad_poll();   // synthesized WDS DAD complete: absorbs diagnostic ioctls and fires due timers
+  bb_dsd_poll();
   const uint32_t cell_len = cellinfo_poll(cellinfo_switch_wanted, cell, &cell_node, &cell_port);
   const bool cell_release = cellinfo.release;
   cellinfo.release = false;
@@ -2616,10 +3042,7 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
     }
   }
   IOLockUnlock(bb_lock);
-  if (replay_state != BB_REPLAY_NONE) {
-    if (replay_state == BB_REPLAY_QMUX) BB_LOG("replaying IOKit boot state after ABM Sahara and QMUX1 Sync\n");
-    bb_announce_ready();
-  }
+  if (announce_ready) bb_announce_ready();
   for (uint32_t i = 0; i < n; i++) {
     send(batch[i].local_port, batch[i].node, batch[i].port, batch[i].data, batch[i].len);
     IOFreeData(batch[i].data, batch[i].len);
@@ -2643,6 +3066,7 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
 
 extern "C" void munch_alt_bb_report(unsigned second)
 {
+  munch_call_diag(second);
   if (!bb_published) return;
   IOLockLock(bb_pdp_lock);
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) {
@@ -2658,6 +3082,31 @@ extern "C" void munch_alt_bb_report(unsigned second)
   for (uint32_t i = 0; i < CBQ_MAX_SERVERS; i++) servers += bb_qmux.server[i].present;
   uint32_t owed = 0;
   for (uint32_t i = 0; i < UBP_MAX; i++) owed += bb_pending.e[i].used;
+  // (diagnostic) every QMI message kind seen so far, with counts: survives the console ring. Key: direction
+  // (h = host to modem, t = to host), service, type, message, error.
+  if (second / 30u % 2u == 0u) {
+    char row[240];
+    uint32_t used = 0, kinds = 0;
+    for (uint32_t i = 0; i < BB_TRACE_KINDS; i++) {
+      const uint64_t k = bb_trace_key[i];
+      if (!k) continue;
+      const uint64_t key = k - 1u;
+      const char d = (char)((key >> 56) & 0xffu) == 'h' ? 'h' : 't';
+      int w = snprintf(row + used, sizeof row - used, " %c%x/%u/%x/%x=%u", d, (unsigned)((key >> 40) & 0xffu),
+          (unsigned)((key >> 32) & 0xffu), (unsigned)((key >> 16) & 0xffffu), (unsigned)(key & 0xffffu), bb_trace_count[i]);
+      if (w < 0) continue;
+      if (used + (uint32_t)w >= sizeof row - 1u) {
+        row[used] = 0;
+        BB_LOG("%u s: kinds%s\n", second, row);
+        used = 0;
+        w = snprintf(row, sizeof row, " %c%x/%u/%x/%x=%u", d, (unsigned)((key >> 40) & 0xffu),
+            (unsigned)((key >> 32) & 0xffu), (unsigned)((key >> 16) & 0xffffu), (unsigned)(key & 0xffffu), bb_trace_count[i]);
+      }
+      used += (uint32_t)w;
+      kinds++;
+    }
+    if (used) BB_LOG("%u s: kinds%s (%u kinds)\n", second, row, kinds);
+  }
   BB_LOG("%u s: %u QMI services, %u clients, dropped %u/%u; sahara state %u, %u requests; board calls %u (%u unsupported); %u activations; trace %u lines, %u held; vops flips %u; restarts %u\n",
          second, servers, clients, bb_qmux.dropped, bb_tx_dropped, bb_sahara.state, bb_sahara.requests, bb_control.calls,
          bb_control.unsupported, bb_activations, bb_trace_lines, bb_trace_held, bb_vops_flips, munch_alt_modem_restarts());
@@ -2667,6 +3116,10 @@ extern "C" void munch_alt_bb_report(unsigned second)
          second, bb_ctl_count.sync[0], bb_ctl_count.sync[1], bb_ctl_count.version, bb_ctl_count.releases,
          bb_ctl_count.gets[CBD_SVC_BSP], bb_ctl_count.gets[CBD_SVC_WDS], bb_ctl_count.gets[0x02],
          bb_ctl_count.gets[CBD_SVC_NAS], bb_ctl_count.gets[BB_SVC_UIM]);
+  BB_LOG("%u s: WDS queued/ok/error: bind mux %u/%u/%u, start network %u/%u/%u; profile blocks create %u modify %u other %u; attach handled locally %u\n",
+         second, bb_wds_bind_mux.queued, bb_wds_bind_mux.ok, bb_wds_bind_mux.error,
+         bb_wds_start_network.queued, bb_wds_start_network.ok, bb_wds_start_network.error,
+         bb_wds_create_blocked, bb_wds_modify_blocked, bb_wds_other_blocked, bb_wds_attach_local);
   BB_LOG("%u s: NAS5G: mode=%d nr5g_dis=%d (set=%d/%d #%u) pref=%u sys=%u reg=%d rat=%d lte_svc=%d vops=%d nr5g_svc=%d dom=%d cap=%d endc=%d dcnr=%d\n",
          second, nas_obs.mode, nas_obs.nr5g_dis, nas_obs.set_mode, nas_obs.set_nr5g_dis, nas_obs.set_seen,
          nas_obs.pref_seen, nas_obs.sys_info_seen, nas_obs.serving_reg, nas_obs.serving_rat,

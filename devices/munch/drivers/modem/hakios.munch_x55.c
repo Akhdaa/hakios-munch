@@ -10001,7 +10001,7 @@ x55_loc_lost(void)
  * Its QRTR and IP_HW0 rings remain single-owner, including during an RPC wait.
  */
 static struct {
-	bool native, online, link, internet_active, sms, voice, ipv6, bearer_uncertain;
+	bool native, online, link, sms, voice, ipv6, bearer_uncertain;
 	uint64_t next_sim, next_data, next_voice, next_ra;
 } alt_clients;
 
@@ -10094,11 +10094,16 @@ munch_alt_clients_online(bool published)
 	alt_clients.sms = x55_data_enabled == 1 && sms == 1;
 	alt_clients.voice = alt_clients.sms && voice == 1;
 	alt_clients.ipv6 = ipv6 == 1;
-	if (x55_data_enabled != 1) return;
+	/* Native CommCenter owns all WDS contexts on IP_HW0. Keep the
+	 * independent SMS, voice and LOC clients available on this profile. */
+	const bool kernel_data = x55_data_enabled == 1 && !alt_clients.native;
+	if (!kernel_data && !alt_clients.sms) return;
 	x55_rpc.client = x55_qrtr_open(x55_rpc_receive, x55_rpc_server, NULL);
 	x55_rpc.voice_details = alt_clients.voice;
-	(void)x55_qrtr_lookup(x55_rpc.client, 1, 0, 0);
-	(void)x55_qrtr_lookup(x55_rpc.client, 0x1a, 0, 0);
+	if (kernel_data) {
+		(void)x55_qrtr_lookup(x55_rpc.client, 1, 0, 0);
+		(void)x55_qrtr_lookup(x55_rpc.client, 0x1a, 0, 0);
+	}
 	if (alt_clients.sms) {
 		(void)x55_qrtr_lookup(x55_rpc.client, WMS_SERVICE, 0, 0);
 		lck_mtx_lock(&x55_sms_lock);
@@ -10109,8 +10114,10 @@ munch_alt_clients_online(bool published)
 		(void)x55_qrtr_lookup(x55_rpc.client, VOICE_SERVICE, 0, 0);
 		x55_voice_reset();
 	}
-	__atomic_store_n(&x55_data_requested, 1, __ATOMIC_RELEASE);
-	x55_data_state(MUNCH_DATA_WAITING);
+	if (kernel_data) {
+		__atomic_store_n(&x55_data_requested, 1, __ATOMIC_RELEASE);
+		x55_data_state(MUNCH_DATA_WAITING);
+	}
 }
 
 void
@@ -10121,20 +10128,11 @@ munch_alt_clients_link(bool available)
 	x55_data_formatted = available;
 }
 
-/* The Mav Internet bearer is pdp_ip0. Its activation owns the lifetime
- * of the optional en1 session when stock CommCenter controls the radio. */
-bool
-munch_alt_clients_pdp(bool internet_active)
-{
-	alt_clients.internet_active = internet_active;
-	return x55_data_enabled != 1 || __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE);
-}
-
 void
 munch_alt_clients_lost(void)
 {
 	__atomic_store_n(&x55_commcenter_online, 0, __ATOMIC_RELEASE);
-	x55_up = alt_clients.online = alt_clients.link = alt_clients.internet_active = false;
+	x55_up = alt_clients.online = alt_clients.link = false;
 	x55_wds_lost = true;
 	(void)x55_data_stop(false, 0);
 	x55_data_state(MUNCH_DATA_UNAVAILABLE);
@@ -10201,8 +10199,7 @@ munch_alt_clients_data(uint64_t now)
 {
 	uint8_t sub = x55_packet_subscription();
 	bool requested = __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE) != 0;
-	bool active = requested && (!alt_clients.native || alt_clients.internet_active);
-	if (x55_tx.up && (!active || !alt_clients.link || x55_wds_lost || x55_data_subscription != sub)) {
+	if (x55_tx.up && (!requested || !alt_clients.link || x55_wds_lost || x55_data_subscription != sub)) {
 		x55_data_state(MUNCH_DATA_STOPPING);
 		alt_clients.bearer_uncertain = !x55_data_stop(true, UINT64_MAX);
 		alt_clients.next_data = now;
@@ -10211,7 +10208,7 @@ munch_alt_clients_data(uint64_t now)
 		x55_data_state(MUNCH_DATA_UNAVAILABLE);
 		return;
 	}
-	if (active && !x55_tx.up && sub && alt_clients.link && now >= alt_clients.next_data) {
+	if (requested && !x55_tx.up && sub && alt_clients.link && now >= alt_clients.next_data) {
 		x55_data_state(MUNCH_DATA_STARTING);
 		int e = x55_data_start(UINT64_MAX, alt_clients.ipv6, sub);
 		if (e == EINPROGRESS || (e && !x55_data_stop(true, UINT64_MAX))) {
@@ -10258,7 +10255,7 @@ munch_alt_clients_tick(void)
 			x55_voice_tick(now, UINT64_MAX, cellular_registered && voice_subscription == sub);
 		}
 	}
-	munch_alt_clients_data(now);
+	if (!alt_clients.native) munch_alt_clients_data(now);
 }
 
 static uint8_t *sfr;

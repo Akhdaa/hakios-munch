@@ -22,6 +22,9 @@ void munch_call_codec_poll(uint32_t node, uint32_t port, uint64_t now,
 unsigned munch_call_registry(const uint8_t *req, unsigned length, uint8_t *out, unsigned room);
 bool munch_call_sat_enabled(void);
 void munch_call_status(const uint8_t *calls, unsigned count, unsigned line);
+/* A validated CommCenter snapshot. An empty snapshot on line 0 clears bridge ownership. */
+void munch_call_diag(unsigned second);
+void munch_call_native_status(const uint8_t *calls, unsigned count, unsigned line);
 void munch_call_mute(bool mute);
 void munch_call_link(bool satellite, uint64_t (*map_mailbox)(uintptr_t));
 void munch_call_link_down(void);
