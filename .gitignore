@@ -69,6 +69,7 @@ __pycache__/
 !/userland/rc.*
 !/userland/com.hakios.*.plist
 !/userland/org.munch.*.plist
+!/userland/HakiosGNSS.Info.plist
 !/userland/src/
 !/userland/libmini/
 !/userland/var/

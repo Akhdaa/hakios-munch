@@ -892,7 +892,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		fi
 		# PREBUILT=1 (a kit): dyn takes the kit's signed gnss_feed and loc_enable; ldid re-signs them the same way
 		for tool in gnss_feed loc_enable; do
-			$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "obj/$tool" "src/$tool.m"
+			# (loc_enable, alioth's whole: sqlite3 for --all's Photos rows)
+			$DYN -fobjc-arc -framework Foundation -framework CoreLocation $([ "$tool" = loc_enable ] && echo -lsqlite3) \
+			    -o "obj/$tool" "src/$tool.m"
 			"${LDID:-ldid}" "-Ssrc/$tool.entitlements" "obj/$tool"
 			install -m 0755 "obj/$tool" root/bin/
 		done
