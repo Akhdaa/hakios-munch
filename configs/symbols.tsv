@@ -63,20 +63,20 @@ APFS_WRITE_PATH	arg	apfs_write_path	Storage and APFS	k	hakios.apfs_check.c	the f
 APP_IMAGES	arg	app_images	User space	u	inject_ui.c	
 APPCI	arg	appci	User space	u	inject_appgl.c	Keep the app backend out of Core Image
 APPGL	arg	appgl	User space	u	inject_appgl.c	Disable the app OpenGL ES backend
-APPGL_DISCARD	arg	appgl_discard	GPU and display	u	eagl_app.c	all of it passed on.
-APPGL_ERRORS	arg	appgl_errors	GPU and display	u	eagl_app.c	the first 60 errors logged, with the call (the application no longer gets them)
-APPGL_FINISH	arg	appgl_finish	GPU and display	u	eagl_app.c	
-APPGL_FPS	arg	appgl_fps	GPU and display	u	eagl_app.c	
+APPGL_DISCARD	arg	appgl_discard	GPU and display	u	eagl.c,eagl_app.c	all of it passed on.
+APPGL_ERRORS	arg	appgl_errors	GPU and display	u	eagl.c,eagl_app.c	the first 60 errors logged, with the call (the application no longer gets them)
+APPGL_FINISH	arg	appgl_finish	GPU and display	u	eagl.c,eagl_app.c	
+APPGL_FPS	arg	appgl_fps	GPU and display	u	eagl.c,eagl_app.c	
 APPGL_LAZY	arg	appgl_lazy	User space	u	inject_appgl.c	Load on the first EAGLContext in apps without a direct OpenGLES dependency
-APPGL_MARK	arg	appgl_mark	GPU and display	u	eagl_app.c	a square 8 pixels further on in every frame, cleared into the copy -- a picture that stands still
+APPGL_MARK	arg	appgl_mark	GPU and display	u	eagl.c,eagl_app.c	a square 8 pixels further on in every frame, cleared into the copy -- a picture that stands still
 APPGL_MEDIA	arg	appgl_media	User space	u	init.c	Enable the Core Image and Core Video bridges for eligible apps
-APPGL_SEED	arg	appgl_seed	GPU and display	u	eagl_app.c	
-APPGL_SUM	arg	appgl_sum	GPU and display	u	eagl_app.c	once a second what the frame holds (a sum over a sparse sample), to tell a frame that does
-APPGL_SURFACES	arg	appgl_surfaces	GPU and display	u	eagl_app.c	
-APPGL_WAIT_MS	arg	appgl_wait_ms	GPU and display	u	eagl_app.c	
-APPGL_WATCH	arg	appgl_watch	GPU and display	u	eagl_app.c	
-APPGL_WAY	arg	appgl_way	GPU and display	u	eagl_app.c	
-APPGL_WAYS	arg	appgl_ways	GPU and display	u	eagl_app.c	
+APPGL_SEED	arg	appgl_seed	GPU and display	u	eagl.c,eagl_app.c	
+APPGL_SUM	arg	appgl_sum	GPU and display	u	eagl.c,eagl_app.c	once a second what the frame holds (a sum over a sparse sample), to tell a frame that does
+APPGL_SURFACES	arg	appgl_surfaces	GPU and display	u	eagl.c,eagl_app.c	
+APPGL_WAIT_MS	arg	appgl_wait_ms	GPU and display	u	eagl.c,eagl_app.c	
+APPGL_WATCH	arg	appgl_watch	GPU and display	u	eagl.c,eagl_app.c	
+APPGL_WAY	arg	appgl_way	GPU and display	u	eagl.c,eagl_app.c	
+APPGL_WAYS	arg	appgl_ways	GPU and display	u	eagl.c,eagl_app.c	
 APPLOG	arg	applog	CPU, memory and boot	k	(patch)	
 APPLOG_NAME	arg	applog_name	CPU, memory and boot	k	(patch)	
 APPMODEL	arg	appmodel	User space	u	inject_ui.c	
@@ -214,15 +214,19 @@ FR_MIN_ALL	arg	fr_min_all	User space	u	inject_ui.c	the applications' own too). A
 GAMUT	arg	gamut	Loader	l	loader.c	
 GL	arg	gl	User space	u	inject.c,inject_sb.c	not even with a GPU; gl=1: also without one, by Mesa's software driver (slow; for working on eagl.c in QEMU)
 GL_DRAWN_SEED	arg	gl_drawn_seed	GPU and display	ku	MiniIOSurface.cpp,eagl.c,eagl_app.c	
-GL_DRIVER_PRIO	arg	gl_driver_prio	GPU and display	u	eagl_app.c	
-GL_GPU_TRACE	arg	gl_gpu_trace	GPU and display	u	gl_osmesa_app.c	freedreno's GPU timestamps around every render pass of the processes whose name has NAME in it (1: every one) -- Mesa's u_trace "print", only
-GL_WRAP_ONCE	arg	gl_wrap_once	GPU and display	u	eagl_app.c	
+GL_DRIVER_PRIO	arg	gl_driver_prio	GPU and display	u	eagl.c,eagl_app.c	
+GL_GPU_TRACE	arg	gl_gpu_trace	GPU and display	u	gl_osmesa.c,gl_osmesa_app.c	freedreno's GPU timestamps around every render pass of the processes whose name has NAME in it (1: every one) -- Mesa's u_trace "print", only
+GL_IR3_THREADS	arg	gl_ir3_threads	GPU and display	u	gl_osmesa.c,gl_osmesa_app.c	
+GL_NODEFER	arg	gl_nodefer	GPU and display	u	gl_osmesa.c,gl_osmesa_app.c	
+GL_RESTORE_SYSMEM_DRAWS	arg	gl_restore_sysmem_draws	GPU and display	u	gl_osmesa.c,gl_osmesa_app.c	
+GL_STATE_STREAM	arg	gl_state_stream	GPU and display	u	gl_osmesa.c,gl_osmesa_app.c	
+GL_WRAP_ONCE	arg	gl_wrap_once	GPU and display	u	eagl.c,eagl_app.c	
 GLBLIT	arg	glblit	GPU and display	u	eagl.c,eagl_app.c	the surface's memory, as before
 GLCENSUS	arg	glcensus	GPU and display	u	eagl.c,eagl_app.c	
-GLCHECK	arg	glcheck	GPU and display	u	eagl_app.c	
+GLCHECK	arg	glcheck	GPU and display	u	eagl.c,eagl_app.c	
 GLCOMPILE	arg	glcompile	User space	u	inject.c	
 GLCOPY	arg	glcopy	GPU and display	u	eagl.c,eagl_app.c	
-GLEARLY	arg	glearly	GPU and display	u	eagl_app.c	
+GLEARLY	arg	glearly	GPU and display	u	eagl.c,eagl_app.c	
 GLENV	arg	glenv	GPU and display	u	eagl.c,eagl_app.c	
 GLFETCH	arg	glfetch	GPU and display	u	eagl.c,eagl_app.c	
 GLFRAMES	arg	glframes	GPU and display	u	eagl.c,eagl_app.c	
@@ -234,9 +238,9 @@ GLNO	arg	glno	User space	u	inject.c
 GLNUMBERS	arg	glnumbers	GPU and display	u	eagl.c,eagl_app.c	
 GLPLAIN	arg	glplain	GPU and display	u	eagl.c,eagl_app.c	leave such draws as they are; 2: also those without a texture; 3: the two with a colour matrix drawn plainly too
 GLPRECISION	arg	glprecision	GPU and display	u	eagl.c,eagl_app.c	as the shaders say.
-GLPROBE	arg	glprobe	GPU and display	u	eagl_app.c	
+GLPROBE	arg	glprobe	GPU and display	u	eagl.c,eagl_app.c	
 GLPROF	arg	glprof	GPU and display	u	eagl.c,eagl_app.c	
-GLPROF_THREAD	arg	glprof_thread	GPU and display	u	eagl_app.c	
+GLPROF_THREAD	arg	glprof_thread	GPU and display	u	eagl.c,eagl_app.c	
 GLSB3	arg	glsb3	User space	u	inject.c	
 GLSHADERS	arg	glshaders	GPU and display	u	eagl.c,eagl_app.c	
 GLSHOW	arg	glshow	GPU and display	u	eagl.c,eagl_app.c	the first texture of that size there is (names are handed out afresh every run)
@@ -244,9 +248,8 @@ GLSHOW_PART	arg	glshow_part	GPU and display	u	eagl.c,eagl_app.c
 GLSHOW_ZOOM	arg	glshow_zoom	GPU and display	u	eagl.c,eagl_app.c	
 GLSKIP	arg	glskip	GPU and display	u	eagl.c,eagl_app.c	the draws of those programs are left out of the picture, which says what in it is their work
 GLSLOW	arg	glslow	GPU and display	u	eagl.c,eagl_app.c	
-GLSTILL	arg	glstill	GPU and display	u	eagl.c	
 GLSYNC	arg	glsync	GPU and display	u	eagl.c,eagl_app.c	
-GLTARGETCOPY	arg	gltargetcopy	GPU and display	u	eagl_app.c	copy render targets back with glReadPixels, but keep source surfaces shared
+GLTARGETCOPY	arg	gltargetcopy	GPU and display	u	eagl.c,eagl_app.c	copy render targets back with glReadPixels, but keep source surfaces shared
 GLTRACE	arg	gltrace	GPU and display	u	eagl.c,eagl_app.c	
 GLTRACE_AT	arg	gltrace_at	GPU and display	u	eagl.c,eagl_app.c	
 GLTRACE_CORNERS	arg	gltrace_corners	GPU and display	u	eagl.c,eagl_app.c	
@@ -336,17 +339,20 @@ MDM_IDLE	arg	mdm_idle	User space	k	hakios.munch_modem.c,hakios.munch_x55.c
 MDM_IRQ	arg	mdm_irq	User space	k	hakios.munch_modem.c	Wake the X55 mission on PCIe2 MSI when mdm_idle is enabled
 MDP_CLK	arg	mdp_clk	GPU and display	k	munch_dsi.c	MDP MHz at panel_hz=120 (default 400 after an MMCX vote, 0 keeps the inherited setting)
 MEMBENCH	arg	membench	CPU, memory and boot	k	hakios.cpufreq.c	
-MESA_CACHE	arg	mesa_cache	GPU and display	u	alioth_metal.m,gl_osmesa_app.c	
-METAL	arg	metal	GPU and display	ku	HakiosMetal.m,MiniIOMobileFramebuffer.cpp,inject_alioth_metal.c,inject_sb.c	only the program metal_test (userland/src/metal_test.m): the safe level, for seeing what Metal does with the device
+MESA_CACHE	arg	mesa_cache	GPU and display	u	alioth_metal.m,gl_osmesa.c,gl_osmesa_app.c	
+MESA_CACHE_FILES	arg	mesa_cache_files	GPU and display	u	alioth_metal.m,gl_osmesa.c,gl_osmesa_app.c	
+METAL	arg	metal	GPU and display	ku	HakiosMetal.m,MiniIOMobileFramebuffer.cpp,inject_alioth_metal.c,inject_sb.c	only the program metal_test (components/metal/src/metal_test.m): the safe level, for seeing what Metal does with the device
 METAL_AIR_CACHE	arg	metal_air_cache	User space	u	alioth_metal.m	
 METAL_AIR_DISK	arg	metal_air_disk	User space	u	alioth_metal.m	
 METAL_ALL	arg	metal_all	User space	u	HakiosMetalCA.m	
 METAL_APPS	arg	metal_apps	User space	u	inject_alioth_metal.c	Allow all installed apps by default
+METAL_BIND_FILTER	arg	metal_bind_filter	User space	u	alioth_metal.m	
 METAL_BLIT	arg	metal_blit	User space	u	HakiosMetalCA.m	
 METAL_CA_UBER	arg	metal_ca_uber	User space	u	HakiosMetalCA.m	
 METAL_CACHE	arg	metal_cache	User space	u	HakiosMetalCA.m	
 METAL_DAMAGE	arg	metal_damage	User space	u	HakiosMetalCA.m	every commit copy of a surface target whole (the stalefix run's), not only its damage
 METAL_DEFER	arg	metal_defer	User space	u	HakiosMetalCA.m	this queue's command buffers recorded by a thread of hakios-metal's own (deferred recording), so that the window server's render thread does not wait
+METAL_DRAW_LEAN	arg	metal_draw_lean	User space	u	alioth_metal.m	
 METAL_DRAWABLE_PEEK	arg	metal_drawable_peek	User space	u	alioth_metal.m	
 METAL_DRIVER	arg	metal_driver	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject_alioth_metal.c	Select Alioth app Metal by default or the Hakios accelerator plug-in explicitly
 METAL_DUMP	arg	metal_dump	User space	u	HakiosMetalCA.m	
@@ -354,6 +360,7 @@ METAL_DUMP_AIR	arg	metal_dump_air	User space	u	alioth_metal.m
 METAL_FD_DEBUG	arg	metal_fd_debug	User space	u	alioth_metal.m	
 METAL_FD_TRACE	arg	metal_fd_trace	User space	u	alioth_metal.m	
 METAL_FD_VSC	arg	metal_fd_vsc	User space	u	alioth_metal.m	
+METAL_FEW_HOPS	arg	metal_few_hops	User space	u	alioth_metal.m	fewer queue hops: a commit puts no block on the run queue while its drain is running anyway
 METAL_FLUTTER	arg	metal_flutter	User space	u	inject_alioth_metal.c	Allow apps with an embedded Flutter framework outside the allow-list
 METAL_FPS	arg	metal_fps	User space	u	HakiosMetalCA.m	once per attachment 1 texture a Tbds draw meets (at most 24), what hm_ca_att1_note saw of it and the load
 METAL_GMEM	arg	metal_gmem	User space	u	HakiosMetalCA.m	
@@ -364,11 +371,13 @@ METAL_GPU_T2T	arg	metal_gpu_t2t	User space	u	alioth_metal.m
 METAL_GPU_TRACE	arg	metal_gpu_trace	User space	u	alioth_metal.m	
 METAL_INDEX_WALK	arg	metal_index_walk	User space	u	alioth_metal.m	
 METAL_IR3_THREADS	arg	metal_ir3_threads	User space	u	alioth_metal.m	
+METAL_KEEP_DESC	arg	metal_keep_desc	User space	u	alioth_metal.m	
 METAL_LAZY_MEMORYLESS	arg	metal_lazy_memoryless	User space	u	alioth_metal.m	
 METAL_LUMA_BOOST	arg	metal_luma_boost	User space	u	HakiosMetalCA.m	
 METAL_M2V	arg	metal_m2v	User space	u	HakiosMetalCA.m	
 METAL_MEMORYLESS	arg	metal_memoryless	User space	u	alioth_metal.m	0 disables the Metal memoryless render-target capability. Default 1.
 METAL_MSAA_CLEAR	arg	metal_msaa_clear	User space	u	alioth_metal.m	
+METAL_NODEFER	arg	metal_nodefer	User space	u	alioth_metal.m	
 METAL_OUT_ONCE	arg	metal_out_once	User space	u	alioth_metal.m	Copies shader outputs out once when the shader stores them on multiple paths
 METAL_PRESENT_AFTER_GPU	arg	metal_present_after_gpu	User space	u	alioth_metal.m	
 METAL_PROFILE	arg	metal_profile	User space	u	alioth_metal.m	is refused by the kernel: the GPU cannot take such memory (alioth_drawable.m says which answer that is)
@@ -376,16 +385,22 @@ METAL_PTR_SLOTS	arg	metal_ptr_slots	User space	u	alioth_metal.m	Translates point
 METAL_RUN_THREAD	arg	metal_run_thread	User space	u	alioth_metal.m	
 METAL_SKIP	arg	metal_skip	User space	u	HakiosMetalCA.m	
 METAL_SPEC_CONTROL	arg	metal_spec_control	User space	u	HakiosMetalCA.m	analyze the shader to specialize only on its control bytes
+METAL_STATE_STREAM	arg	metal_state_stream	User space	u	alioth_metal.m	freedreno streams a draw's state groups out of the submit's own BOs -- no BO reference and release per group, no table lookup for a BO it just
 METAL_STATS	arg	metal_stats	User space	u	alioth_metal.m	
 METAL_STRICT	arg	metal_strict	User space	u	alioth_metal.m	
+METAL_SUBMIT_NOW	arg	metal_submit_now	User space	u	alioth_metal.m	a command buffer's work sent to the kernel at its commit: rwa_fence_peek right after rwa_flush
 METAL_TILE_DEPTH	arg	metal_tile_depth	User space	u	alioth_metal.m	
 METAL_TILE_RESOLVE	arg	metal_tile_resolve	User space	u	alioth_metal.m	
 METAL_TILE_SKIP	arg	metal_tile_skip	User space	u	alioth_metal.m	
 METAL_TRACE	arg	metal_trace	User space	u	HakiosMetalCA.m	
+METAL_UBO_ALIGN	arg	metal_ubo_align	User space	u	alioth_metal.m	
 METAL_UPLOAD	arg	metal_upload	User space	u	alioth_metal.m	
+METAL_WAIT_BATCH	arg	metal_wait_batch	User space	u	alioth_metal.m	the wait queue waits once for the newest fence of the buffers flushed so far and completes those
 METAL_WAIT_QOS	arg	metal_wait_qos	User space	u	alioth_metal.m	
 METAL_WATCH	arg	metal_watch	User space	u	inject.c	
+METAL_WORK_LAZY	arg	metal_work_lazy	User space	u	alioth_metal.m	
 METAL_WORK_POOL	arg	metal_work_pool	User space	u	alioth_metal.m	
+METAL_YCBCR	arg	metal_ycbcr	User space	u	alioth_metal.m	
 MIC_ADC	arg	mic_adc	Audio and battery	k	hakios.mic.c	
 MIC_DEC	arg	mic_dec	Audio and battery	k	hakios.mic.c	
 MIC_IDLE	arg	mic_idle	Audio and battery	k	hakios.mic.c	
@@ -459,10 +474,10 @@ MUNCH_CHARGE_PD	arg	munch_charge_pd	USB	k	hakios.munch_battery.c,hakios.usbhost.
 MUNCH_CHARGE_QC	arg	munch_charge_qc	User space	k	hakios.munch_battery.c	Enable QC2/QC3 up to 9 V on munch (default 0, requires munch_charge_typec=1)
 MUNCH_CHARGE_TYPEC	arg	munch_charge_typec	User space	k	hakios.munch_battery.c	Enable Type-C input current and JEITA charge limits on munch (default 0)
 MUNCH_CHARGER_LOOK	arg	munch_charger_look	User space	k	hakios.munch_battery.c	
-MUNCH_COMMCENTER	arg	munch_commcenter	User space	ku	hakios.munch_x55.c,init.c,munch_cell_settings.m,munch_commcenter_sms.m,munch_voice.m,munch_voice_phone.m	Publish the 20F66 native CommCenter bridge on the RAM SIM profile
+MUNCH_COMMCENTER	arg	munch_commcenter	User space	ku	hakios.munch_x55.c,init.c,loc_enable.m,munch_cell_settings.m,munch_commcenter_sms.m,munch_locationd.m,munch_voice.m,munch_voice_phone.m	Publish the 20F66 native CommCenter bridge on the RAM SIM profile
 MUNCH_DSDS	arg	munch_dsds	User space	ku	hakios.munch_x55.c,munch_commcenter_dsds.c	1 turns on dual SIM (as alioth's dualsim=1): the CommCenter DSDS shim, dual SIM capability, a stable label per slot and the second SIM's GW session; 2 also logs CommCenter's label probes; default 0, one SIM.
 MUNCH_FLIP	arg	munch_flip	User space	k	hakios.munch_flip.c	
-MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	
+MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	Leaves Location Services' switch as iOS has it (default 1: on, as alioth)
 MUNCH_LOC_TEST	arg	munch_loc_test	User space	u	loc_enable.m	Permits unattended location authorization on a RAM-only test image
 MUNCH_MIC_DUAL	arg	munch_mic_dual	Audio and battery	k	hakios.mic.c	Selects the WCD938x two-channel handset route for mic=3/4 capture (default 0)
 MUNCH_MODEM	arg	munch_modem	CPU, memory and boot	ku	GenericARMPE.cpp,hakios.munch_modem.c,hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	exercise the eSoC status handshake without bringing up PCIe
@@ -619,6 +634,7 @@ RETURN_PANIC	arg	return_panic	CPU, memory and boot	k	loader_return.c
 RETURN_TRACE	arg	return_trace	User space	k	hakios.munch_flip.c	on the way back to the loader (loader_return.c), whether INTF_1 still sends frames after each step
 ROOT_APFS	arg	root_apfs	Audio and battery	klu	hakios.adsp.c,hakios.munch_x55.c,hakios.otg.c,hakios.sound.c,init.c,inject_ui.c,loader.c,usbmount.c	the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read only
 SB_REFLECT	arg	sb_reflect	User space	u	inject_sb.c	Print startup status-bar method diagnostics (default 0)
+SBX	arg	sbx	Security stand-ins	k	kern_minimac.c	
 SCREEN_CAPTURE	arg	screen_capture	Touch and buttons	kl	hakios.input.c,hakios.munch_flip.c,loader.c	Enable read-only /dev/hakios-screen for root on Munch (default off)
 SCREEN_OFF_MHZ	arg	screen_off_mhz	CPU, memory and boot	k	hakios.cpufreq.c	Maximum CPU frequency while the display is off (subject to the allowed rows)
 SCREEN_POWER	arg	screen_power	GPU and display	k	MiniIOMobileFramebuffer.cpp	Coordinate CPU, GPU and DDR transitions with the Munch panel
