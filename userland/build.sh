@@ -20,6 +20,7 @@
 #                      GNSS=1        stage the X55 GNSS feeder, Location Services helper and locationd job
 #                                    (on by default on munch; GNSS=0 leaves them out)
 #                      WIFI_AUTOJOIN=1 build the opt-in saved-network association helper
+#                      MUNCH_OSLOG_APPS=1 Safari's, WebKit's and the media daemons' os_log on the console (munch_oslog_tail)
 #                      INCLUDE_WIFI_NETWORK=0 leave the saved Wi-Fi network out of this RAM image
 #                      WEATHER=1    build the opt-in local WeatherDaemon adapter
 #                      MUNCH_DATA=1 include the Munch mobile data clients
@@ -910,6 +911,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		"${LDID:-ldid}" -Ssrc/hk_wifijoin.entitlements obj/hk_wifijoin
 		install -m 0755 obj/hk_wifijoin root/bin/
 		install -m 0644 com.hakios.wifijoin.plist root/LaunchDaemons/
+	fi
+	# MUNCH_OSLOG_APPS=1: the os_log of Safari, WebKit's services and the media daemons on the console
+	# (src/munch_oslog_tail.m, logd's live stream; rate-limited, munch_oslog_rate=), for applications OSLOG= cannot reach
+	if [ "${MUNCH_OSLOG_APPS:-0}" = 1 ]; then
+		$DYN -fobjc-arc -framework Foundation -o obj/munch_oslog_tail src/munch_oslog_tail.m
+		"${LDID:-ldid}" -Ssrc/munch_oslog_tail.entitlements obj/munch_oslog_tail
+		install -m 0755 obj/munch_oslog_tail root/bin/
+		install -m 0644 com.hakios.oslog-tail.plist root/LaunchDaemons/
 	fi
 	if [ "${WEATHER:-0}" = 1 ]; then
 		mkdir -p root/lib
