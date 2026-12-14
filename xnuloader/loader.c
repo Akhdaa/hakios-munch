@@ -3496,6 +3496,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	/* munch_bb_dt=0  Also publish the impl2 Mav17 baseband node under arm-io. */
 	int baseband_arm_io = 0;
 	int buttons_off = 0;
+	/*
+	 * dt_serial=XXXX (munch, off by default): the serial number iOS reads from the device tree, in place of the
+	 * made-up MCH0REDMIK40S (8 to 20 of A-Z and 0-9; anything else is ignored). It is the owner's own, kept in
+	 * the local settings.txt, never in the tree or a kit; MobileGestalt derives the UDID from it, so changing it
+	 * changes the UDID too. The logic board's serial (mlb-serial-number) follows it: SERIAL + "MLB00".
+	 */
+	char dt_serial[21] = "";
 	int modem_impl = 0;
 	/* munch_cell=1: the kernel's cellular profile (pexpert/gen/bootargs.c); here its three loader arguments */
 	int cell_requested = 0, baseband_given = 0, bb_dt_given = 0;
@@ -3532,6 +3539,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 			}
 			if (starts_with(c, "blk_wfe=1") && (c[9] == 0 || c[9] == ' ' || c[9] == '\t')) {
 				blk_wfe = 1;
+			}
+			if (starts_with(c, "dt_serial=")) {
+				const char *value = c + sizeof("dt_serial=") - 1;
+				uint32_t n = 0;
+
+				while (n < sizeof(dt_serial) - 1 && ((value[n] >= 'A' && value[n] <= 'Z') || (value[n] >= '0' && value[n] <= '9'))) {
+					n++;
+				}
+				if (n >= 8 && (value[n] == 0 || value[n] == ' ' || value[n] == '\t')) {
+					for (uint32_t i = 0; i < n; i++) {
+						dt_serial[i] = value[i];
+					}
+					dt_serial[n] = 0;
+				}
 			}
 			if (!modem_impl && starts_with(c, "munch_modem_impl=")) {
 				const char *value = c + sizeof("munch_modem_impl=") - 1;
@@ -3999,8 +4020,23 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	dt_prop_str(&w, "platform-name", "t8015");
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	/* made up, not a phone's own; MobileGestalt derives the UDID from it */
-	dt_prop_padded(&w, "serial-number", plat == &platform_munch ? "MCH0REDMIK40S" : "RDW00POCOX5P", 32);
-	dt_prop_padded(&w, "mlb-serial-number", plat == &platform_munch ? "MCH0REDMIK40SMLB00" : "RDW00POCOX5PMLB00", 32);
+	dt_prop_padded(&w, "serial-number", plat == &platform_munch ? (dt_serial[0] ? dt_serial : "MCH0REDMIK40S") :
+	    "RDW00POCOX5P", 32);
+	{
+		/* with dt_serial=, the logic board's serial follows it the way the made-up pair does (SERIAL + "MLB00") */
+		char mlb[sizeof(dt_serial) + 5];
+		uint32_t n = 0;
+
+		for (; dt_serial[n]; n++) {
+			mlb[n] = dt_serial[n];
+		}
+		for (uint32_t i = 0; i < 5; i++) {
+			mlb[n + i] = "MLB00"[i];
+		}
+		mlb[n + 5] = 0;
+		dt_prop_padded(&w, "mlb-serial-number", plat == &platform_munch ? (dt_serial[0] ? mlb : "MCH0REDMIK40SMLB00") :
+		    "RDW00POCOX5PMLB00", 32);
+	}
 	dt_prop_padded(&w, "model-number", "MQAC2", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
