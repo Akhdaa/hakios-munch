@@ -461,6 +461,7 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	    src/munch_commcenter_boot.c src/munch_commcenter_state.m src/munch_commcenter_dsds.c src/munch_commcenter_labels.c \
 	    src/munch_commcenter_trace.m \
 	    src/munch_commcenter_actrace.c \
+	    src/munch_commcenter_ticket.c \
 	    -lMobileGestalt \
 	    -o root/lib/libhakios.munch-commcenter.dylib
 	if [ "${GNSS:-0}" = 1 ]; then
