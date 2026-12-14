@@ -84,6 +84,9 @@ SKIP_EXT = ('.weights', '.weights_nonane', '.mov', '.pcm', '.scnz', '.espresso.n
 # the layouts of the on-screen keyboard, the emoji, the list of public domain suffixes
 DATA_FRAMEWORKS = tuple(f'System/Library/{name}.framework/' for name in (
     'PrivateFrameworks/TextInputUI', 'PrivateFrameworks/CoreEmoji', 'Frameworks/CFNetwork'))
+# WeatherUI's Mica/*.caml animations load these .heic textures through CAMLParser and call CFRetain(NULL)
+# (SIGTRAP) when one is missing: about 2.2 MB in 99 files. From printlndarling/hakios-thyme 41afb20.
+MICA_ASSETS = ('System/Library/PrivateFrameworks/WeatherUI.framework/Mica/',)
 # never from applications: their sound, video and 3D content
 SKIP_APP_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.heic', '.aiff', '.scnz', '.usdz')
 # pictures the user interface is drawn with: small images, and asset catalogs up to this size
@@ -214,6 +217,8 @@ def wanted_file(path, size):
         if path.endswith('.loctable'):
             return size <= MAX_STRING_TABLE
         if path.startswith(DATA_FRAMEWORKS) and path.lower().endswith(('.dat', '.bin')):
+            return size <= SMALL
+        if path.startswith(MICA_ASSETS) and path.lower().endswith('.heic'):
             return size <= SMALL
         # the program of an app extension, right inside NAME.appex, as big as the helpers above may be: an
         # extension whose program is not there is no extension at all. Five are over SMALL, 31 MB, all of the
