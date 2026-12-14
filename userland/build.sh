@@ -530,7 +530,9 @@ if [ "$USB_IPHONE" = 1 ]; then
 fi
 # APPLEID=1: Apple ID, iCloud and App Store sign-in without a Secure Enclave (src/appleid/: buhuo666/xiaomi-pad5-nabu-ipad-os's
 # common mainline, MIT), with the on-device anisette service src/munch_anisetted.mm (nx789j-hakios-ios26's redwood_anisetted,
-# MPL-2.0) over apple-auth and mbedTLS (tools/mk-appleid-deps.sh; FairPlay left out: MUNCH_FAIRPLAY=0)
+# MPL-2.0) over apple-auth and mbedTLS (tools/mk-appleid-deps.sh). The service's FairPlay endpoints and decrypt worker are
+# built in by default (MUNCH_FAIRPLAY=1; MUNCH_FAIRPLAY=0 leaves them out). The fairplayd stand-in is always built here,
+# and sapd is staged when SAPD_DIR (or $HOME/hakios-build/sapd) holds it.
 if [ "${APPLEID:-0}" = 1 ]; then
 	if [ -z "${SAPD_DIR+set}" ] && [ -x "$HOME/hakios-build/sapd/sapd-ios" ] && [ -d "$HOME/hakios-build/sapd/sap-cache/apple-assets-v2" ]; then
 		SAPD_DIR="$HOME/hakios-build/sapd"
