@@ -18,7 +18,7 @@
 #                      RC=<file>    etc/rc: rc.launchd (default) hands process 1 to the Darwin launchd
 #                                   after init's checks; rc.darwin runs a few Darwin programs and halts
 #                      GNSS=1        stage the X55 GNSS feeder, Location Services helper and locationd job
-#                                    (off by default for now: locationd hangs; GNSS=1 to try it)
+#                                    (on by default on munch; GNSS=0 leaves them out)
 #                      WIFI_AUTOJOIN=1 build the opt-in saved-network association helper
 #                      INCLUDE_WIFI_NETWORK=0 leave the saved Wi-Fi network out of this RAM image
 #                      WEATHER=1    build the opt-in local WeatherDaemon adapter
@@ -185,9 +185,9 @@ DARWIN_JOBS=${JOBS-"
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
 # The device the image is for: the configuration's, or HAKIOS_DEVICE (a kit has no .config).
 is_munch() { [ "${HAKIOS_DEVICE:-}" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; }
-# munch: GNSS (Location Services on, the X55's GPS) is off for now: locationd hangs (System Check's GPS and Sensor
-# tabs, Map, Settings' Location pages wait on it). GNSS=1 puts it back. (The owner, 2026-12-14.)
-if [ -z "${GNSS+x}" ] && [ -z "$FLASHBOOT" ] && is_munch; then GNSS=0; fi
+# munch: GNSS (Location Services on, the X55's GPS) is on by default: locationd's Mescal signer no longer waits on
+# fairplayd (src/munch_locationd_mescal.c), and the phone got a fix on 2026-12-14. GNSS=0 leaves it out.
+if [ -z "${GNSS+x}" ] && [ -z "$FLASHBOOT" ] && is_munch; then GNSS=1; fi
 if [ "${GNSS:-0}" = 1 ] && [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.locationd[[:space:]]* ]]; then
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.locationd"
 fi
