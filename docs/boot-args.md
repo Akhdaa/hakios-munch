@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **878 arguments**: 664 read by the kernel, 42 by the loader, 243 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **879 arguments**: 664 read by the kernel, 42 by the loader, 244 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -740,7 +740,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (283)
+## User space (284)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -750,6 +750,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `af_status` | U | `camera_device.c` | `CONFIG_AF_STATUS` |  |
 | `airplane` | U | `init.c` | `CONFIG_AIRPLANE` |  |
 | `anim_max` | U | `inject_sb.c` | `CONFIG_ANIM_MAX` |  |
+| `app_hang_trace` | U | `munch_locationd.m` | `CONFIG_APP_HANG_TRACE` |  |
 | `app_images` | U | `inject_ui.c` | `CONFIG_APP_IMAGES` |  |
 | `appci` | U | `inject_appgl.c` | `CONFIG_APPCI` |  |
 | `appgl` | U | `inject_appgl.c` | `CONFIG_APPGL` |  |
@@ -808,6 +809,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `jb` | U | `init.c` | `CONFIG_JB` |  |
 | `lang` | U | `init.c` | `CONFIG_LANG` |  |
 | `layercheck` | U | `inject_ui.c` | `CONFIG_LAYERCHECK` |  |
+| `loc_photos_v2` | U | `loc_enable.m` | `CONFIG_LOC_PHOTOS_V2` |  |
 | `loc_poll` | U | `loc_enable.m` | `CONFIG_LOC_POLL` |  |
 | `logsave` | U | `logsave.c` | `CONFIG_LOGSAVE` |  |
 | `logsave_dark_ms` | U | `logsave.c` | `CONFIG_LOGSAVE_DARK_MS` |  |
@@ -894,11 +896,10 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_charge_qc` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_QC` |  |
 | `munch_charge_typec` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_TYPEC` |  |
 | `munch_charger_look` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGER_LOOK` |  |
-| `munch_commcenter` | KU | `hakios.munch_x55.c`, `init.c`, `loc_enable.m`, `munch_cell_settings.m`, `munch_commcenter_sms.m`, `munch_locationd.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_COMMCENTER` |  |
+| `munch_commcenter` | KU | `hakios.munch_x55.c`, `init.c`, `munch_cell_settings.m`, `munch_commcenter_sms.m`, `munch_locationd.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_COMMCENTER` |  |
 | `munch_dsds` | KU | `hakios.munch_x55.c`, `munch_commcenter_dsds.c` | `CONFIG_MUNCH_DSDS` |  |
 | `munch_flip` | K | `hakios.munch_flip.c` | `CONFIG_MUNCH_FLIP` |  |
 | `munch_loc_enable` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_ENABLE` |  |
-| `munch_loc_test` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_TEST` |  |
 | `munch_modem_ap2mdm` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_AP2MDM` |  |
 | `munch_modem_assist` | KU | `gnss_feed.m`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ASSIST` |  |
 | `munch_modem_ats` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_ATS` |  |

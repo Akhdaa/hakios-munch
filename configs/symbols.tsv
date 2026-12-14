@@ -60,6 +60,7 @@ APFS_WRITE_AT	arg	apfs_write_at	Storage and APFS	k	hakios.apfs_check.c	where in 
 APFS_WRITE_BYTE	arg	apfs_write_byte	Storage and APFS	k	hakios.apfs_check.c	what to fill them with (default 0xa5)
 APFS_WRITE_LEN	arg	apfs_write_len	Storage and APFS	k	hakios.apfs_check.c	how many bytes (default 4096, at most APFS_WRITE_MAX)
 APFS_WRITE_PATH	arg	apfs_write_path	Storage and APFS	k	hakios.apfs_check.c	the file in it, by path from the volume's root
+APP_HANG_TRACE	arg	app_hang_trace	User space	u	munch_locationd.m	
 APP_IMAGES	arg	app_images	User space	u	inject_ui.c	
 APPCI	arg	appci	User space	u	inject_appgl.c	Keep the app backend out of Core Image
 APPGL	arg	appgl	User space	u	inject_appgl.c	Disable the app OpenGL ES backend
@@ -326,7 +327,8 @@ LAYERCHECK	arg	layercheck	User space	u	inject_ui.c
 LOADER_LEAVE	arg	loader_leave	Touch and buttons	k	hakios.input.c	Let root write 1 to kern.hakios.leave to return to the loader (default off)
 LOADER_QUIESCE_IRQOFF	arg	loader_quiesce_irqoff	CPU, memory and boot	k	loader_return.c	Mask interrupts before driver quiesce, including on single-core boots (default 0)
 LOADER_RETURN_WALL	arg	loader_return_wall	CPU, memory and boot	k	loader_return.c	1 counts loader_return_after on CNTVCT_EL0, which runs on during system sleep, so a test run that slept still ends on time (alioth 03ba485). Default 0.
-LOC_POLL	arg	loc_poll	User space	u	loc_enable.m	Sets the fallback app census interval for loc_enable --all
+LOC_PHOTOS_V2	arg	loc_photos_v2	User space	u	loc_enable.m	
+LOC_POLL	arg	loc_poll	User space	u	loc_enable.m	
 LOGSAVE	arg	logsave	User space	u	logsave.c	Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable.
 LOGSAVE_DARK_MS	arg	logsave_dark_ms	User space	u	logsave.c	Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval.
 LOGSAVE_ROTATE	arg	logsave_rotate	User space	u	logsave.c	Rotate logs at the requested size in MiB and compress closed segments. Default 16; 0 writes one file per boot.
@@ -476,11 +478,10 @@ MUNCH_CHARGE_PD	arg	munch_charge_pd	USB	k	hakios.munch_battery.c,hakios.usbhost.
 MUNCH_CHARGE_QC	arg	munch_charge_qc	User space	k	hakios.munch_battery.c	Enable QC2/QC3 up to 9 V on munch (default 0, requires munch_charge_typec=1)
 MUNCH_CHARGE_TYPEC	arg	munch_charge_typec	User space	k	hakios.munch_battery.c	Enable Type-C input current and JEITA charge limits on munch (default 0)
 MUNCH_CHARGER_LOOK	arg	munch_charger_look	User space	k	hakios.munch_battery.c	
-MUNCH_COMMCENTER	arg	munch_commcenter	User space	ku	hakios.munch_x55.c,init.c,loc_enable.m,munch_cell_settings.m,munch_commcenter_sms.m,munch_locationd.m,munch_voice.m,munch_voice_phone.m	Publish the 20F66 native CommCenter bridge on the RAM SIM profile
+MUNCH_COMMCENTER	arg	munch_commcenter	User space	ku	hakios.munch_x55.c,init.c,munch_cell_settings.m,munch_commcenter_sms.m,munch_locationd.m,munch_voice.m,munch_voice_phone.m	Publish the 20F66 native CommCenter bridge on the RAM SIM profile
 MUNCH_DSDS	arg	munch_dsds	User space	ku	hakios.munch_x55.c,munch_commcenter_dsds.c	1 turns on dual SIM (as alioth's dualsim=1): the CommCenter DSDS shim, dual SIM capability, a stable label per slot and the second SIM's GW session; 2 also logs CommCenter's label probes; default 0, one SIM.
 MUNCH_FLIP	arg	munch_flip	User space	k	hakios.munch_flip.c	
 MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	Leaves Location Services' switch as iOS has it (default 1: on, as alioth)
-MUNCH_LOC_TEST	arg	munch_loc_test	User space	u	loc_enable.m	Permits unattended location authorization on a RAM-only test image
 MUNCH_MIC_DUAL	arg	munch_mic_dual	Audio and battery	k	hakios.mic.c	Selects the WCD938x two-channel handset route for mic=3/4 capture (default 0)
 MUNCH_MODEM	arg	munch_modem	CPU, memory and boot	ku	GenericARMPE.cpp,hakios.munch_modem.c,hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	exercise the eSoC status handshake without bringing up PCIe
 MUNCH_MODEM_AP2MDM	arg	munch_modem_ap2mdm	User space	k	hakios.munch_modem.c	

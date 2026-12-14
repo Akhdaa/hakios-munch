@@ -61,6 +61,7 @@ apfs_write_at	k
 apfs_write_byte	k
 apfs_write_len	k
 apfs_write_path	k
+app_hang_trace	u
 app_images	u
 appci	u
 appgl	u
@@ -340,6 +341,7 @@ loader_leave	k
 loader_quiesce_irqoff	k
 loader_return_after	kl
 loader_return_wall	k
+loc_photos_v2	u
 loc_poll	u
 logsave	u
 logsave_dark_ms	u
@@ -498,7 +500,6 @@ munch_commcenter	ku
 munch_dsds	ku
 munch_flip	k
 munch_loc_enable	u
-munch_loc_test	u
 munch_mic_dual	k
 munch_modem	ku
 munch_modem_ap2mdm	k
