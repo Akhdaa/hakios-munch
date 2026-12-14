@@ -705,6 +705,23 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			    -framework IOSurface -framework ImageIO -framework IOKit -o obj/ca_metal_probe src/ca_metal_probe.m
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.alioth-app.dylib -lobjc \
 				-o obj/libhakios.alioth-app.dylib src/inject_alioth_metal.c
+			# (2026-12-13, ported from xiongnemo/hakios-alioth 678f84d) the Metal plug-in AliothMetal.bundle's executable
+			# (src/alioth_metal_plugin.m): the small class Metal's own discovery loads in every process that asks for a
+			# device once the kernel names it (boot-arg metal_plugin=1); it decides per process (src/metal_allow.h) and
+			# hands Metal this driver's AliothMetalDevice, or nothing. A bundle (MH_BUNDLE), no ARC as the driver; ad hoc
+			# signed when ldid is here, without entitlements. The root takes it into lib/AliothMetal.bundle below.
+			$DYN -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -o obj/AliothMetal \
+				src/alioth_metal_plugin.m
+			# (what discovery needs of it: the class, a subclass of Metal's _MTLDevice; no +load of its own)
+			plugin_nm=$(llvm-nm obj/AliothMetal 2> /dev/null || true)
+			if [ -n "$plugin_nm" ]; then
+				grep -q '_OBJC_CLASS_\$_AliothMetalPlugin$' <<< "$plugin_nm" &&
+					grep -q ' U _OBJC_CLASS_\$__MTLDevice$' <<< "$plugin_nm" ||
+					{ echo "build.sh: obj/AliothMetal has no AliothMetalPlugin, or it is not a _MTLDevice" >&2; exit 1; }
+				echo "build.sh: the Metal plug-in AliothMetal: class AliothMetalPlugin, a subclass of _MTLDevice"
+			fi
+			{ ${LDID:-ldid} -S obj/AliothMetal 2>/dev/null && echo "build.sh: the Metal plug-in AliothMetal, ad hoc signed"; } ||
+			  echo "build.sh: no ldid: the Metal plug-in AliothMetal is unsigned"
 		fi
 		if is_munch; then
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.ui.dylib -framework CoreFoundation \
@@ -960,6 +977,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		mkdir -p root/lib/HakiosMetal.bundle
 		cp obj/HakiosMetal root/lib/HakiosMetal.bundle/
 		cp src/HakiosMetal.plist root/lib/HakiosMetal.bundle/Info.plist
+	fi
+	# (2026-12-13, alioth 678f84d) the Metal plug-in, which the system image's /System/Library/Extensions/AliothMetal.bundle
+	# links to (below); Metal opens it only where the kernel names it (boot-arg metal_plugin=1)
+	if [ "${METAL:-0}" = 1 ] && [ -f obj/AliothMetal ]; then
+		mkdir -p root/lib/AliothMetal.bundle
+		cp obj/AliothMetal root/lib/AliothMetal.bundle/
+		cp src/alioth_metal_plugin.plist root/lib/AliothMetal.bundle/Info.plist
 	fi
 	if [ -n "${TURNIP:-}" ]; then
 		cp obj/libvulkan_freedreno.dylib root/lib/
@@ -1774,6 +1798,11 @@ PYTHON
 	fi
 	mkdir -p sysroot/System/Library/Extensions
 	[ -d root/lib/HakiosMetal.bundle ] && ln -sfn /redwood/lib/HakiosMetal.bundle sysroot/System/Library/Extensions/HakiosMetal.bundle
+	# (2026-12-13, alioth 678f84d) the port's Metal plug-in where Metal's own discovery looks (the only folder it takes):
+	# with the boot-arg metal_plugin=1 the kernel's accelerator names "AliothMetal" (src/alioth_metal_plugin.m). A link
+	# into the root disk, as the audio device's; a root without the Metal driver leaves it dangling, and Metal then finds
+	# no bundle and no device -- as without the boot-arg.
+	ln -sfn /redwood/lib/AliothMetal.bundle sysroot/System/Library/Extensions/AliothMetal.bundle
 	# the OS cryptex: on a device a separate volume grafted at /System/Cryptexes/OS. It holds the dyld
 	# shared cache (dyld looks there first) and a few libraries and resources outside the cache.
 	mkdir -p sysroot/System/Cryptexes

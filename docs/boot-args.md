@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **874 arguments**: 660 read by the kernel, 42 by the loader, 241 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **876 arguments**: 662 read by the kernel, 42 by the loader, 243 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -65,7 +65,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `wifi_leave_quiet` | 1 suppresses link-down when a Wi-Fi leave finds no active link. Default 0. |
 | `wifi_ps_dark` | 1 enables station power saving while the panel is blanked. Default 0. |
 
-## GPU and display (193)
+## GPU and display (195)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -232,6 +232,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `mesa_cache_files` | U | `alioth_metal.m`, `gl_osmesa.c`, `gl_osmesa_app.c` | `CONFIG_MESA_CACHE_FILES` |  |
 | `metal` | KU | `HakiosMetal.m`, `MiniIOMobileFramebuffer.cpp`, `inject_alioth_metal.c`, `inject_sb.c` | `CONFIG_METAL` |  |
 | `metal_driver` | KU | `MiniIOMobileFramebuffer.cpp`, `inject_alioth_metal.c` | `CONFIG_METAL_DRIVER` |  |
+| `metal_plugin` | KU | `MiniIOMobileFramebuffer.cpp`, `alioth_metal_plugin.m` | `CONFIG_METAL_PLUGIN` |  |
+| `metal_procs` | KU | `MiniIOMobileFramebuffer.cpp`, `alioth_metal_plugin.m` | `CONFIG_METAL_PROCS` |  |
 | `panel` | K | `munch_dsi.c` | `CONFIG_PANEL` |  |
 | `panel_11bit` | K | `munch_dsi.c` | `CONFIG_PANEL_11BIT` |  |
 | `panel_bl_curve` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_PANEL_BL_CURVE` |  |
@@ -819,7 +821,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `metal_air_cache` | U | `alioth_metal.m` | `CONFIG_METAL_AIR_CACHE` |  |
 | `metal_air_disk` | U | `alioth_metal.m` | `CONFIG_METAL_AIR_DISK` |  |
 | `metal_all` | U | `HakiosMetalCA.m` | `CONFIG_METAL_ALL` |  |
-| `metal_apps` | U | `inject_alioth_metal.c` | `CONFIG_METAL_APPS` |  |
+| `metal_apps` | U | `metal_allow.h` | `CONFIG_METAL_APPS` |  |
 | `metal_bind_filter` | U | `alioth_metal.m` | `CONFIG_METAL_BIND_FILTER` |  |
 | `metal_blit` | U | `HakiosMetalCA.m` | `CONFIG_METAL_BLIT` |  |
 | `metal_ca_uber` | U | `HakiosMetalCA.m` | `CONFIG_METAL_CA_UBER` |  |
@@ -834,7 +836,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `metal_fd_trace` | U | `alioth_metal.m` | `CONFIG_METAL_FD_TRACE` |  |
 | `metal_fd_vsc` | U | `alioth_metal.m` | `CONFIG_METAL_FD_VSC` |  |
 | `metal_few_hops` | U | `alioth_metal.m` | `CONFIG_METAL_FEW_HOPS` |  |
-| `metal_flutter` | U | `inject_alioth_metal.c` | `CONFIG_METAL_FLUTTER` |  |
+| `metal_flutter` | U | `metal_allow.h` | `CONFIG_METAL_FLUTTER` |  |
 | `metal_fps` | U | `HakiosMetalCA.m` | `CONFIG_METAL_FPS` |  |
 | `metal_gmem` | U | `HakiosMetalCA.m` | `CONFIG_METAL_GMEM` |  |
 | `metal_gmem_draws` | U | `HakiosMetalCA.m` | `CONFIG_METAL_GMEM_DRAWS` |  |
@@ -875,7 +877,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `metal_work_pool` | U | `alioth_metal.m` | `CONFIG_METAL_WORK_POOL` |  |
 | `metal_ycbcr` | U | `alioth_metal.m` | `CONFIG_METAL_YCBCR` |  |
 | `motion_hook` | U | `inject_motion.c` | `CONFIG_MOTION_HOOK` |  |
-| `mrui_metal` | U | `inject_alioth_metal.c`, `inject_ui.c` | `CONFIG_MRUI_METAL` |  |
+| `mrui_metal` | U | `inject_alioth_metal.c`, `inject_ui.c`, `metal_allow.h` | `CONFIG_MRUI_METAL` |  |
 | `mrui_nobackdrop` | U | `inject_ui.c` | `CONFIG_MRUI_NOBACKDROP` |  |
 | `munch_abm_nv_guard` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ABM_NV_GUARD` |  |
 | `munch_alt_ims` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_IMS` |  |

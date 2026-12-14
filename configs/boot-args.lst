@@ -393,7 +393,9 @@ metal_memoryless	u
 metal_msaa_clear	u
 metal_nodefer	u
 metal_out_once	u
+metal_plugin	ku
 metal_present_after_gpu	u
+metal_procs	ku
 metal_profile	u
 metal_ptr_slots	u
 metal_run_thread	u

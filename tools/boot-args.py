@@ -58,8 +58,8 @@ LOADER = re.compile(r'(?:starts_with\((?:c|cmd|p|a|s)|dsu_token\(pi\.cmdline), "
 # user space reads sysctl kern.bootargs into a buffer called arguments, args or argument, and looks in it with strstr:
 # strstr(arguments, "gltrace_at="), strstr(args, "touch_lat=1"): the name is what stands before the =
 USER = re.compile(r'(?:strstr|boot_arg_number(?:_default)?)\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
-# usbmount's boot_value parser takes the whole boot string and a bare key.
-BOOT_VALUE = re.compile(r'\bboot_value\(\s*(?:args,\s*)?"([a-z][a-z0-9_]*)"')
+# usbmount's boot_value parser and metal_allow.h's metal_allow_arg take the whole boot string and a bare key.
+BOOT_VALUE = re.compile(r'\b(?:boot_value|metal_allow_arg)\(\s*(?:args,\s*)?"([a-z][a-z0-9_]*)"')
 # ... and the Metal plug-in has a helper that is given the whole word: hm_boot_arg_set("metal_m2v=1") in HakiosMetalCA.m
 HM_ARG = re.compile(r'\b(?:hm_boot_arg_set|boot_word)\(\s*"([a-z][a-z0-9_]*)=')
 WORD_ARG = re.compile(r'\b(?:has_boot_arg|boot_arg)\(\s*(?:arguments|args),\s*"([a-z][a-z0-9_]*)=')
