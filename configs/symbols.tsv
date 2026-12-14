@@ -643,6 +643,8 @@ SCREEN_POWER	arg	screen_power	GPU and display	k	MiniIOMobileFramebuffer.cpp	Coor
 SEARCH_MODEL	arg	search_model	User space	u	inject_search.m	Return a file error when a canned Spotlight model is missing (default on for Munch, off elsewhere)
 SENSOR_DARK	arg	sensor_dark	User space	u	inject.c	1 samples orientation and light once per second while blanked. Default 0.
 SERIAL	arg	serial	Loader	l	loader.c	
+SLEEP_CENSUS	arg	sleep_census	User space	k	hakios.sleep_census.c	
+SLEEP_CENSUS_APSS	arg	sleep_census_apss	User space	k	hakios.sleep_census.c	on the phone (12-13) the first look's read here took a bus error (SError) and panicked; - the application processors' RPMh voter, DRV 2 of apps_rsc
 SLEEP_CLOCK	arg	sleep_clock	CPU, memory and boot	k	hakios.cpufreq.c	
 SLEEP_WAKE_AFTER	arg	sleep_wake_after	User space	k	psci_smp.c	
 SLPI	arg	slpi	NFC and sensors	ku	hakios.munch_slpi.c,inject.c	the ramps followed; cblog=1: and every message of CoreBrightness's written out, at all levels

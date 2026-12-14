@@ -665,6 +665,8 @@ screen_power	k
 search_model	u
 sensor_dark	u
 serial	l
+sleep_census	k
+sleep_census_apss	k
 sleep_clock	k
 sleep_wake_after	k
 slpi	ku

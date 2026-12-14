@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **876 arguments**: 662 read by the kernel, 42 by the loader, 243 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **878 arguments**: 664 read by the kernel, 42 by the loader, 243 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -740,7 +740,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (281)
+## User space (283)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -1000,6 +1000,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `sb_reflect` | U | `inject_sb.c` | `CONFIG_SB_REFLECT` |  |
 | `search_model` | U | `inject_search.m` | `CONFIG_SEARCH_MODEL` |  |
 | `sensor_dark` | U | `inject.c` | `CONFIG_SENSOR_DARK` |  |
+| `sleep_census` | K | `hakios.sleep_census.c` | `CONFIG_SLEEP_CENSUS` |  |
+| `sleep_census_apss` | K | `hakios.sleep_census.c` | `CONFIG_SLEEP_CENSUS_APSS` |  |
 | `sleep_wake_after` | K | `psci_smp.c` | `CONFIG_SLEEP_WAKE_AFTER` |  |
 | `sound_amp_strict` | K | `hakios.munch_amp.c` | `CONFIG_SOUND_AMP_STRICT` |  |
 | `sound_dump` | K | `hakios.munch_amp.c` | `CONFIG_SOUND_DUMP` |  |
