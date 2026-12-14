@@ -3951,7 +3951,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 index c94c0eb..ea731cb 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -187,13 +187,117 @@ gotit:
+@@ -187,13 +187,118 @@ gotit:
  	return arg_found;
  }
  
