@@ -464,7 +464,7 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	if [ "${GNSS:-0}" = 1 ]; then
 		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc \
 		    -install_name /redwood/lib/libhakios.munch-locationd.dylib \
-		    -o root/lib/libhakios.munch-locationd.dylib src/munch_locationd.m
+		    -o root/lib/libhakios.munch-locationd.dylib src/munch_locationd.m src/munch_locationd_mescal.c
 	fi
 	$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror \
 	    -o root/bin/munch_abm_log src/munch_abm_log.c
