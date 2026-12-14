@@ -168,6 +168,7 @@ dsu_boot	l
 dsu_data	klu
 dsu_newfs	l
 dt_buttons	lu
+dt_serial	l
 epoch	k
 exec_env	k
 fb_back	kl
@@ -487,6 +488,8 @@ munch_bt	k
 munch_bt_audio	u
 munch_bt_rfr	k
 munch_cam	k
+munch_cc_actrace	u
+munch_cc_ticket	u
 munch_cc_trace	u
 munch_cell	l
 munch_cell_page	u

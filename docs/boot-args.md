@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **882 arguments**: 664 read by the kernel, 42 by the loader, 247 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **885 arguments**: 664 read by the kernel, 43 by the loader, 249 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -719,7 +719,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ustacks_threads` | K | `user_exception_trace.c` | `CONFIG_USTACKS_THREADS` |  |
 | `ustacks_tname` | K | `user_exception_trace.c` | `CONFIG_USTACKS_TNAME` |  |
 
-## Loader (16)
+## Loader (17)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -730,6 +730,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `dsu_boot` | L | `loader.c` | `CONFIG_DSU_BOOT` |  |
 | `dsu_newfs` | L | `loader.c` | `CONFIG_DSU_NEWFS` |  |
 | `dt_buttons` | LU | `inject_prefs.c`, `loader.c` | `CONFIG_DT_BUTTONS` |  |
+| `dt_serial` | L | `loader.c` | `CONFIG_DT_SERIAL` |  |
 | `gamut` | L | `loader.c` | `CONFIG_GAMUT` |  |
 | `munch_bb_dt` | L | `loader.c` | `CONFIG_MUNCH_BB_DT` |  |
 | `munch_cell` | L | `loader.c` | `CONFIG_MUNCH_CELL` |  |
@@ -740,7 +741,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (287)
+## User space (289)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -889,6 +890,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_bt_audio` | U | `init.c` | `CONFIG_MUNCH_BT_AUDIO` |  |
 | `munch_bt_rfr` | K | `hakios.munch_bt.c` | `CONFIG_MUNCH_BT_RFR` |  |
 | `munch_cam` | K | `hakios.munch_camera.c` | `CONFIG_MUNCH_CAM` |  |
+| `munch_cc_actrace` | U | `munch_commcenter_actrace.c` | `CONFIG_MUNCH_CC_ACTRACE` |  |
+| `munch_cc_ticket` | U | `munch_commcenter_ticket.c` | `CONFIG_MUNCH_CC_TICKET` |  |
 | `munch_cc_trace` | U | `munch_commcenter_trace.m` | `CONFIG_MUNCH_CC_TRACE` |  |
 | `munch_cell_page` | U | `munch_cell_settings.m` | `CONFIG_MUNCH_CELL_PAGE` |  |
 | `munch_charge` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE` |  |
