@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **879 arguments**: 664 read by the kernel, 42 by the loader, 244 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **882 arguments**: 664 read by the kernel, 42 by the loader, 247 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -740,7 +740,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (284)
+## User space (287)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -1014,6 +1014,9 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `tu_debug` | U | `HakiosMetalCA.m` | `CONFIG_TU_DEBUG` |  |
 | `ui_lite` | U | `inject_sb.c` | `CONFIG_UI_LITE` |  |
 | `usb_trust_retry` | U | `usbmux.c` | `CONFIG_USB_TRUST_RETRY` |  |
+| `var_fix` | U | `init.c` | `CONFIG_VAR_FIX` |  |
+| `var_fix_clean` | U | `init.c` | `CONFIG_VAR_FIX_CLEAN` |  |
+| `var_hfs_mask` | U | `init.c` | `CONFIG_VAR_HFS_MASK` |  |
 | `voice_below` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_BELOW` |  |
 | `voice_codec_diag` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_CODEC_DIAG` |  |
 | `voice_cvp` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_CVP` |  |

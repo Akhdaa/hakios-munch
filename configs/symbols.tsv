@@ -763,7 +763,10 @@ USTACKS_COUNT	arg	ustacks_count	Debugging	k	user_exception_trace.c
 USTACKS_MS	arg	ustacks_ms	Debugging	k	user_exception_trace.c	
 USTACKS_THREADS	arg	ustacks_threads	Debugging	k	user_exception_trace.c	
 USTACKS_TNAME	arg	ustacks_tname	Debugging	k	user_exception_trace.c	
+VAR_FIX	arg	var_fix	User space	u	init.c	the ACL is put back in place, the data kept
+VAR_FIX_CLEAN	arg	var_fix_clean	User space	u	init.c	each directory named .broken-* directly in those two folders is removed with all it holds -- before var_fix, so that this boot's own moves stay to be
 VAR_HFS	arg	var_hfs	USB	klu	hakios.munch_x55.c,hakios.otg.c,init.c,inject_ui.c,loader.c,usbmount.c	
+VAR_HFS_MASK	arg	var_hfs_mask	User space	u	init.c	
 VAR_HFS_NEW	arg	var_hfs_new	Loader	lu	init.c,loader.c	1 permits DSU HFS+ formatting when the first block is empty. The loader injects 2 on a fresh claim. Default 0.
 VAR_SAVE_MS	arg	var_save_ms	Storage and APFS	k	hakios.ufs.c	
 VBLUR	arg	vblur	GPU and display	u	eagl.c,eagl_app.c	

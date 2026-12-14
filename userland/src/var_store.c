@@ -1,3 +1,5 @@
+/* var_store_guard=1 and var_store_acl=1: ported from xiongnemo/hakios-alioth b641cae and d950f00
+ * (devices/redmi-k40/overlays/userland/src/var_store.c), MIT. */
 /*
  * The data volume of Darwin between two boots: /private/var packed into the phone's flash and
  * unpacked out of it again.
@@ -43,8 +45,26 @@
  * What is left out: sockets and devices, which the daemons of a new boot make for themselves, and
  * the directories in SKIP below, which hold what only this boot can mean (its runtime sockets, its
  * swap, its logs) or what is grafted from a read-only image at every boot anyway.
+ *
+ * (2026-12-12) devices/redmi-k40's copy of userland/src/var_store.c: the same, and var_store_guard=1 (below, at
+ * kept_volume_in_the_way) -- no save over the kept HFS Plus data volume, which on the DSU's darwin holds the slots.
+ *
+ * (2026-12-12, TODO A7) And var_store_acl=1 (off): each file's and directory's extended ACL is saved as well. The ACL
+ * is no extended attribute listxattr shows (com.apple.system.Security is hidden and refused to every program), so a
+ * store never had it, and system containers restored from one lost what opens their 0000 directories (init.c, var_fix).
+ * It goes with the entry as one more attribute, its value the ACL as text (kacl.h, acl_to_text's form), under a name
+ * no extended attribute can have -- ACL_ATTR, which begins with a NUL -- so it never meets a real one, and an older
+ * var_store reading such a store fails its setxattr (EINVAL) instead of making an attribute of it. A file's goes with
+ * the file; a directory's with its ENT_DIRTIME, after its contents, so that the restore does not hand its inheritable
+ * entries down to what is made in it (each of those has its own, saved with it). `load` puts back every one it finds,
+ * whatever the switch says; a store without them loads as before.
  */
 #include "mini.h"
+#include "kacl.h"
+
+static const char ACL_ATTR[4] = { 0, 'a', 'c', 'l' };   /* the ACL's pseudo-attribute (4 bytes, no NUL after) */
+static int save_acl;                    /* var_store_acl=1, read at each save */
+static uint64_t acls_saved, acls_restored, acls_failed;
 
 #define BLOCK           4096
 #define BUFFER          (4u << 20)              /* the loader's own buffer: one request a write */
@@ -237,6 +257,95 @@ static off_t
 slot_at(int slot)
 {
 	return STORE_AT + (off_t)slot * SLOT_BYTES;
+}
+
+/*
+ * (2026-12-12, TODO A7) var_store_guard=1 (off by default): no write into the slots where the kept data volume is.
+ * That volume (var_hfs=ufs_darwin_data, HFS Plus) is darwin from the loader's first writable block to its end -- on the
+ * DSU's darwin from block 256 on, and the kernel takes no first block past UFS_WRITE_FIRST (2042368), so it always
+ * starts before STORE_AT -- and the slots, 8 to 12 GiB in, are inside it. In a run that has the volume open the kernel
+ * refuses the store already (bsd/dev/hakios.ufs.c, ufs_data_used). A run from memory does not open it (var_hfs= empty,
+ * or a volume that did not mount), and with var_store=1 its save would be written over the volume's own blocks. With
+ * the guard on, a save or an erase first reads the volume's header, 1024 bytes into /dev/rufs_darwin_data ("H+" or
+ * "HX", as init's has_hfs looks), and writes nothing if the volume reaches into the slots. Where it starts in darwin is
+ * the two devices' sizes apart (the data device is darwin's tail); its length is the header's block size times its
+ * blocks. A volume that cannot be looked at counts as one in the way.
+ */
+#define DATA_DEVICE             "/dev/rufs_darwin_data"
+#define DKIOCGETBLOCKSIZE_      0x40046418      /* _IOR('d', 24, uint32_t), sys/disk.h */
+#define DKIOCGETBLOCKCOUNT_     0x40086419      /* _IOR('d', 25, uint64_t) */
+
+static int
+device_bytes(int dev_fd, uint64_t *bytes)
+{
+	uint32_t size = 0;
+	uint64_t count = 0;
+
+	if (mini_syscall(SYS_ioctl, dev_fd, DKIOCGETBLOCKSIZE_, (long)&size, 0, 0, 0) < 0 ||
+	    mini_syscall(SYS_ioctl, dev_fd, DKIOCGETBLOCKCOUNT_, (long)&count, 0, 0, 0) < 0 || size == 0) {
+		return 0;
+	}
+	*bytes = count * size;
+	return 1;
+}
+
+static uint32_t
+big_endian32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* 1: a kept volume is over the slots, or could not be looked at -- nothing is to be written; 0: write */
+static int
+kept_volume_in_the_way(const char *what)
+{
+	static uint8_t vh[512];
+	const uint64_t slots_from = (uint64_t)STORE_AT, slots_to = (uint64_t)STORE_AT + SLOTS * (uint64_t)SLOT_BYTES;
+	uint64_t darwin_bytes = 0, data_bytes = 0, from, to;
+	int data_fd, sizes;
+
+	if (!boot_arg_is("var_store_guard", "1")) {
+		return 0;
+	}
+	data_fd = open(DATA_DEVICE, O_RDONLY, 0);
+	if (data_fd < 0) {
+		printf("var_store: var_store_guard=1: %s: %s -- whether a kept data volume is over the slots cannot be "
+		    "seen: nothing %s\n", DATA_DEVICE, strerror(errno), what);
+		return 1;
+	}
+	if (pread(data_fd, vh, sizeof(vh), 1024) != (ssize_t)sizeof(vh)) {
+		printf("var_store: var_store_guard=1: %s: its volume header does not read (%s): nothing %s\n", DATA_DEVICE,
+		    strerror(errno), what);
+		close(data_fd);
+		return 1;
+	}
+	if (!(vh[0] == 'H' && (vh[1] == '+' || vh[1] == 'X'))) {
+		close(data_fd);
+		printf("var_store: var_store_guard=1: no HFS Plus volume in darwin: the slots are free\n");
+		return 0;
+	}
+	sizes = device_bytes(fd, &darwin_bytes) && device_bytes(data_fd, &data_bytes) && data_bytes <= darwin_bytes;
+	close(data_fd);
+	if (!sizes) {
+		/* where it starts unknown: anywhere the kernel takes is before the slots, and the volume fills its device */
+		printf("var_store: var_store_guard=1: an HFS Plus volume (the kept data volume) is in darwin, its place "
+		    "unknown (the devices' sizes do not read): it would be written over -- nothing %s\n", what);
+		return 1;
+	}
+	from = darwin_bytes - data_bytes;
+	to = from + (uint64_t)big_endian32(vh + 40) * big_endian32(vh + 44);        /* blockSize, totalBlocks */
+	if (to <= from || to > darwin_bytes) {
+		to = darwin_bytes;      /* a header that does not say: as far as the device goes */
+	}
+	if (from < slots_to && to > slots_from) {
+		printf("var_store: var_store_guard=1: the kept data volume (HFS Plus, darwin bytes %llu to %llu) is over the "
+		    "slots (%llu to %llu): it would be written over -- nothing %s\n", (unsigned long long)from,
+		    (unsigned long long)to, (unsigned long long)slots_from, (unsigned long long)slots_to, what);
+		return 1;
+	}
+	printf("var_store: var_store_guard=1: the HFS Plus volume in darwin (bytes %llu to %llu) is clear of the slots\n",
+	    (unsigned long long)from, (unsigned long long)to);
+	return 0;
 }
 
 static int
@@ -562,6 +671,36 @@ pack_xattrs(uint32_t *count)
 	return used;
 }
 
+/*
+ * (var_store_acl=1) path's ACL as text, after the USED bytes of xpack, as one more attribute (ACL_ATTR). Returns
+ * the bytes of xpack used now. Nothing for a path without an ACL.
+ */
+static uint64_t
+pack_acl(uint64_t used, uint32_t *count, int isdir)
+{
+	static struct kacl acl;
+	static char text[KACL_MAX * 320];
+	uint32_t namelen = sizeof(ACL_ATTR), vlen;
+	size_t len;
+
+	if (!save_acl || kacl_get(path, &acl) <= 0) {
+		return used;
+	}
+	len = kacl_to_text(&acl, isdir, text, sizeof(text));
+	vlen = (uint32_t)len;
+	if (len == 0 || used + 8 + namelen + vlen > XPACK) {
+		skipped_big++;
+		return used;
+	}
+	memcpy(xpack + used, &namelen, sizeof(namelen));
+	memcpy(xpack + used + 4, &vlen, sizeof(vlen));
+	memcpy(xpack + used + 8, ACL_ATTR, namelen);
+	memcpy(xpack + used + 8 + namelen, text, vlen);
+	(*count)++;
+	acls_saved++;
+	return used + 8 + namelen + vlen;
+}
+
 /* One entry: its head, its name, its extended attributes, its contents. */
 static int
 pack_one(const char *relative, const struct stat *st)
@@ -628,6 +767,10 @@ pack_one(const char *relative, const struct stat *st)
 	{
 		uint64_t xlen = pack_xattrs(&e.nxattr);
 
+		/* (a directory's ACL goes with its ENT_DIRTIME, a hard link's is its first name's) */
+		if (kind == ENT_FILE) {
+			xlen = pack_acl(xlen, &e.nxattr, 0);
+		}
 		if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out(xpack, xlen)) {
 			if (in_fd >= 0) {
 				close(in_fd);
@@ -674,6 +817,7 @@ static int
 pack_dirtime(const char *relative, const struct stat *st)
 {
 	struct entry e;
+	uint64_t xlen;
 
 	memset(&e, 0, sizeof(e));
 	e.kind = ENT_DIRTIME;
@@ -681,7 +825,8 @@ pack_dirtime(const char *relative, const struct stat *st)
 	e.pathlen = (uint32_t)strlen(relative);
 	e.mtime_sec = st->st_mtimespec.tv_sec;
 	e.mtime_nsec = (uint32_t)st->st_mtimespec.tv_nsec;
-	if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out_pad()) {
+	xlen = pack_acl(0, &e.nxattr, 1);     /* (var_store_acl=1) the directory's ACL, after its contents */
+	if (!out(&e, sizeof(e)) || !out(relative, e.pathlen) || !out(xpack, xlen) || !out_pad()) {
 		return 0;
 	}
 	entries++;
@@ -822,6 +967,9 @@ save(void)
 	int slot, best;
 	static uint8_t block[BLOCK];
 
+	if (kept_volume_in_the_way("saved")) {
+		return 0;
+	}
 	memset(&old, 0, sizeof(old));
 	best = newest(&old);
 	slot = best < 0 ? 0 : (best + 1) % SLOTS;
@@ -842,6 +990,8 @@ save(void)
 	/* a watcher saves more than once: nothing of the save before is carried into this one */
 	memset(links, 0, LINKS * sizeof(*links));
 	skipped_kinds = skipped_big = 0;
+	save_acl = boot_arg_is("var_store_acl", "1");
+	acls_saved = 0;
 	strcpy(path, ROOT);
 	if (!pack_tree("") || !out_flush(1)) {
 		return 0;
@@ -875,6 +1025,10 @@ save(void)
 	    (unsigned long long)h.generation, (unsigned long long)h.entries, (unsigned long long)h.bytes,
 	    h.crc, skipped_kinds ? " (sockets and the like left out)" : "",
 	    skipped_big ? " (something too big left out)" : "");
+	if (save_acl) {
+		printf("var_store: var_store_acl=1: %llu ACLs saved with their files and directories\n",
+		    (unsigned long long)acls_saved);
+	}
 	if (last_saved_at != 0) {
 		printf("var_store: %llu entries and %llu bytes of it were written since the last save "
 		    "(%llu seconds ago)\n", (unsigned long long)changed_entries,
@@ -930,6 +1084,25 @@ set_times(const struct entry *e)
 	utimes(path, times);
 }
 
+/* (var_store_acl) an ACL saved as text put back on path: it replaces whatever the new file was given */
+static void
+put_acl(const char *text, size_t len)
+{
+	static struct kacl acl;
+
+	if (!kacl_from_text(text, len, &acl)) {
+		if (acls_failed++ < 8) {
+			printf("var_store: %s: its saved ACL cannot be read\n", path);
+		}
+	} else if (kacl_set(path, &acl) != 0) {
+		if (acls_failed++ < 8) {
+			printf("var_store: %s: its ACL not put back: %s\n", path, strerror(errno));
+		}
+	} else {
+		acls_restored++;
+	}
+}
+
 /*
  * One entry out of the archive and into /private/var. make: with 0, the entry is only read past
  * (the first pass, which proves the archive's checksum before anything is made).
@@ -941,7 +1114,9 @@ unpack_one(int make)
 	static char relative[MAX_PATH];
 	static uint8_t value[MAX_XATTR];
 	static char name[1024];
-	int out_fd = -1, ok = 1;
+	static char acl_text[KACL_MAX * 320];
+	size_t acl_len = 0;
+	int out_fd = -1, ok = 1, have_acl = 0;
 
 	if (!in(&e, sizeof(e))) {
 		return 0;
@@ -995,6 +1170,17 @@ unpack_one(int make)
 			break;
 		}
 		name[namelen] = 0;
+		if (namelen == sizeof(ACL_ATTR) && memcmp(name, ACL_ATTR, sizeof(ACL_ATTR)) == 0) {
+			/* (var_store_acl=1) the ACL as text: put back below, once the entry is made */
+			if (vlen < sizeof(acl_text)) {
+				memcpy(acl_text, value, vlen);
+				acl_len = vlen;
+				have_acl = 1;
+			} else if (make) {
+				acls_failed++;
+			}
+			continue;
+		}
 		if (make && e.kind != ENT_HARDLINK) {
 			setxattr(path, name, value, vlen, 0, XATTR_NOFOLLOW);
 		}
@@ -1103,6 +1289,10 @@ unpack_one(int make)
 		chmod(path, (int)e.mode);
 		break;
 	case ENT_DIRTIME:
+		/* (a directory's ACL after its contents: nothing made in it during the restore inherits from it) */
+		if (have_acl) {
+			put_acl(acl_text, acl_len);
+		}
 		set_times(&e);
 		if (e.flags != 0) {
 			chflags(path, (int)e.flags);
@@ -1116,6 +1306,9 @@ unpack_one(int make)
 	default:
 		chown(path, (int)e.uid, (int)e.gid);
 		chmod(path, (int)e.mode);
+		if (have_acl && e.kind == ENT_FILE) {
+			put_acl(acl_text, acl_len);
+		}
 		set_times(&e);
 		if (e.flags != 0) {
 			chflags(path, (int)e.flags);
@@ -1193,6 +1386,10 @@ load(void)
 		printf("var_store: %llu files did not fit: %llu bytes of them are not there\n",
 		    (unsigned long long)short_files, (unsigned long long)lost_bytes);
 	}
+	if (acls_restored != 0 || acls_failed != 0) {
+		printf("var_store: %llu ACLs put back, %llu not\n", (unsigned long long)acls_restored,
+		    (unsigned long long)acls_failed);
+	}
 	return 1;
 }
 
@@ -1222,6 +1419,10 @@ erase(void)
 {
 	static uint8_t block[BLOCK];
 
+	/* zeroing the slots' headers writes into the volume as much as a save does */
+	if (kept_volume_in_the_way("erased")) {
+		return 0;
+	}
 	memset(block, 0, sizeof(block));
 	for (int slot = 0; slot < SLOTS; slot++) {
 		if (!device_write(slot_at(slot), block, BLOCK)) {
