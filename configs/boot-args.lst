@@ -274,7 +274,7 @@ gltrace_shaders	u
 gltrace_uniforms	u
 glwait	u
 glyes	u
-gnss_seed_auth	ku
+gnss_seed_auth	k
 gnss_seed_for	u
 gnss_still	u
 gov_idle	k
@@ -491,7 +491,7 @@ munch_cam	k
 munch_cc_actrace	u
 munch_cc_ticket	u
 munch_cc_trace	u
-munch_cell	l
+munch_cell	lu
 munch_cell_page	u
 munch_charge	k
 munch_charge_limit	k
@@ -506,7 +506,7 @@ munch_loc_enable	u
 munch_mic_dual	k
 munch_modem	ku
 munch_modem_ap2mdm	k
-munch_modem_assist	ku
+munch_modem_assist	k
 munch_modem_ats	k
 munch_modem_cached	k
 munch_modem_cold	k
@@ -522,7 +522,7 @@ munch_modem_keep	k
 munch_modem_l23_abort	k
 munch_modem_l23_rounds	k
 munch_modem_live_handoff	k
-munch_modem_loc	ku
+munch_modem_loc	k
 munch_modem_m3_linux	k
 munch_modem_m3_ms	k
 munch_modem_m3_nowake	k
@@ -629,6 +629,7 @@ pcie_wait	k
 pmic	k
 pmic_list	k
 pointer_ctx	u
+power_hold	u
 press_power	k
 press_power_ms	k
 press_power_n	k

@@ -25,6 +25,11 @@ REFERENCE_DTB = os.path.join(ROOT, "devices", "redwood", "prebuilt", "device-tre
 REFERENCE_ARGS = os.path.join(ROOT, "devices", "redwood", "soc.args")
 failures = []
 
+# the reference phone (the POCO X5 Pro of the upstream tree) is not in this device's repository: nothing to test against
+if not (os.path.isfile(REFERENCE_DTB) and os.path.isfile(REFERENCE_ARGS)):
+    print("skip new-device-test: devices/redwood is not in this tree")
+    sys.exit(0)
+
 
 def run(*args, env=None):
     return subprocess.run([sys.executable, TOOL, *args], capture_output=True, text=True, env=env)

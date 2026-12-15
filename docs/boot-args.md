@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **885 arguments**: 664 read by the kernel, 43 by the loader, 249 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **886 arguments**: 664 read by the kernel, 43 by the loader, 248 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -733,7 +733,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `dt_serial` | L | `loader.c` | `CONFIG_DT_SERIAL` |  |
 | `gamut` | L | `loader.c` | `CONFIG_GAMUT` |  |
 | `munch_bb_dt` | L | `loader.c` | `CONFIG_MUNCH_BB_DT` |  |
-| `munch_cell` | L | `loader.c` | `CONFIG_MUNCH_CELL` |  |
+| `munch_cell` | LU | `gnss_bootargs.h`, `loader.c` | `CONFIG_MUNCH_CELL` |  |
 | `munch_modem_impl` | KLU | `hakios.munch_modem.c`, `loader.c`, `munch_commcenter_sms.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_MODEM_IMPL` |  |
 | `munch_torch` | KL | `hakios.munch_torch.c`, `loader.c` | `CONFIG_MUNCH_TORCH` |  |
 | `serial` | L | `loader.c` | `CONFIG_SERIAL` |  |
@@ -741,7 +741,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (289)
+## User space (290)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -800,7 +800,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `glno` | U | `inject.c` | `CONFIG_GLNO` |  |
 | `glsb3` | U | `inject.c` | `CONFIG_GLSB3` |  |
 | `glyes` | U | `inject.c` | `CONFIG_GLYES` |  |
-| `gnss_seed_auth` | KU | `gnss_feed.m`, `hakios.munch_x55.c` | `CONFIG_GNSS_SEED_AUTH` |  |
+| `gnss_seed_auth` | K | `hakios.munch_x55.c` | `CONFIG_GNSS_SEED_AUTH` |  |
 | `gnss_seed_for` | U | `gnss_feed.m` | `CONFIG_GNSS_SEED_FOR` |  |
 | `gnss_still` | U | `gnss_feed.m` | `CONFIG_GNSS_STILL` |  |
 | `idle_set` | K | `hakios.idle.h` | `CONFIG_IDLE_SET` |  |
@@ -904,7 +904,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_flip` | K | `hakios.munch_flip.c` | `CONFIG_MUNCH_FLIP` |  |
 | `munch_loc_enable` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_ENABLE` |  |
 | `munch_modem_ap2mdm` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_AP2MDM` |  |
-| `munch_modem_assist` | KU | `gnss_feed.m`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ASSIST` |  |
+| `munch_modem_assist` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ASSIST` |  |
 | `munch_modem_ats` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_ATS` |  |
 | `munch_modem_cached` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_CACHED` |  |
 | `munch_modem_cold` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_COLD` |  |
@@ -919,7 +919,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_modem_l23_abort` | K | `hakios.munch_pcie2.c` | `CONFIG_MUNCH_MODEM_L23_ABORT` |  |
 | `munch_modem_l23_rounds` | K | `hakios.munch_modem.c`, `hakios.munch_pcie2.c` | `CONFIG_MUNCH_MODEM_L23_ROUNDS` |  |
 | `munch_modem_live_handoff` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_LIVE_HANDOFF` |  |
-| `munch_modem_loc` | KU | `gnss_feed.m`, `hakios.munch_x55.c`, `loc_enable.m` | `CONFIG_MUNCH_MODEM_LOC` |  |
+| `munch_modem_loc` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_LOC` |  |
 | `munch_modem_m3_linux` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_LINUX` |  |
 | `munch_modem_m3_ms` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_MS` |  |
 | `munch_modem_m3_nowake` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_NOWAKE` |  |
@@ -990,6 +990,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `pcie_slow` | K | `hakios.munch_pcie.c` | `CONFIG_PCIE_SLOW` |  |
 | `pcie_wait` | K | `hakios.munch_pcie.c` | `CONFIG_PCIE_WAIT` |  |
 | `pointer_ctx` | U | `inject.c` | `CONFIG_POINTER_CTX` |  |
+| `power_hold` | U | `inject_sb.c` | `CONFIG_POWER_HOLD` |  |
 | `prof` | K | `hakios_prof.c` | `CONFIG_PROF` |  |
 | `prof_after` | K | `hakios_prof.c` | `CONFIG_PROF_AFTER` |  |
 | `prof_name` | K | `hakios_prof.c` | `CONFIG_PROF_NAME` |  |

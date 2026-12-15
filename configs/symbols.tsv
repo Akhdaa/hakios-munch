@@ -265,7 +265,7 @@ GLTRACE_SHADERS	arg	gltrace_shaders	GPU and display	u	eagl.c,eagl_app.c	the text
 GLTRACE_UNIFORMS	arg	gltrace_uniforms	GPU and display	u	eagl.c,eagl_app.c	what the program of a traced draw was given, by the names its shaders use (coord_arg, texmat0, ...)
 GLWAIT	arg	glwait	GPU and display	u	eagl.c,eagl_app.c	
 GLYES	arg	glyes	User space	u	inject.c	the renderer is made to answer that it has those functions after all
-GNSS_SEED_AUTH	arg	gnss_seed_auth	User space	ku	gnss_feed.m,hakios.munch_x55.c	Enables the RAM-only seed and waits up to S seconds for Location Services (default 0)
+GNSS_SEED_AUTH	arg	gnss_seed_auth	User space	k	hakios.munch_x55.c	
 GNSS_SEED_FOR	arg	gnss_seed_for	User space	u	gnss_feed.m	Caps Wi-Fi updates at N seconds (default 120), or 20 s after the first accepted seed
 GNSS_STILL	arg	gnss_still	User space	u	gnss_feed.m	Caps delivery to one fix every N seconds while stationary
 GOV_IDLE	arg	gov_idle	CPU, memory and boot	k	hakios.cpufreq.c	
@@ -473,7 +473,7 @@ MUNCH_CAM	arg	munch_cam	User space	k	hakios.munch_camera.c	read IDs from the thr
 MUNCH_CC_ACTRACE	arg	munch_cc_actrace	User space	u	munch_commcenter_actrace.c	
 MUNCH_CC_TICKET	arg	munch_cc_ticket	User space	u	munch_commcenter_ticket.c	
 MUNCH_CC_TRACE	arg	munch_cc_trace	User space	u	munch_commcenter_trace.m	1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0.
-MUNCH_CELL	arg	munch_cell	Loader	l	loader.c	1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0.
+MUNCH_CELL	arg	munch_cell	Loader	lu	gnss_bootargs.h,loader.c	1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0.
 MUNCH_CELL_PAGE	arg	munch_cell_page	User space	u	munch_cell_settings.m	Use the X55 Cellular Data page with kernel telephony
 MUNCH_CHARGE	arg	munch_charge	User space	k	hakios.munch_battery.c	
 MUNCH_CHARGE_LIMIT	arg	munch_charge_limit	User space	k	hakios.munch_battery.c	
@@ -488,7 +488,7 @@ MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	Leaves Location 
 MUNCH_MIC_DUAL	arg	munch_mic_dual	Audio and battery	k	hakios.mic.c	Selects the WCD938x two-channel handset route for mic=3/4 capture (default 0)
 MUNCH_MODEM	arg	munch_modem	CPU, memory and boot	ku	GenericARMPE.cpp,hakios.munch_modem.c,hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	exercise the eSoC status handshake without bringing up PCIe
 MUNCH_MODEM_AP2MDM	arg	munch_modem_ap2mdm	User space	k	hakios.munch_modem.c	
-MUNCH_MODEM_ASSIST	arg	munch_modem_assist	User space	ku	gnss_feed.m,hakios.munch_x55.c	Enables XTRA and UTC injection with munch_modem_loc
+MUNCH_MODEM_ASSIST	arg	munch_modem_assist	User space	k	hakios.munch_x55.c	Enables XTRA and UTC injection with munch_modem_loc
 MUNCH_MODEM_ATS	arg	munch_modem_ats	User space	k	hakios.munch_modem.c	
 MUNCH_MODEM_CACHED	arg	munch_modem_cached	User space	k	hakios.munch_modem.c	
 MUNCH_MODEM_COLD	arg	munch_modem_cold	User space	k	hakios.munch_modem.c	Skip the pre-link GPIO shutdown handshake (2: run91's plain 2 mA AP2MDM handshake)
@@ -504,7 +504,7 @@ MUNCH_MODEM_KEEP	arg	munch_modem_keep	User space	k	hakios.munch_modem.c
 MUNCH_MODEM_L23_ABORT	arg	munch_modem_l23_abort	User space	k	hakios.munch_pcie2.c	Abort mission PM, keeping the link, when PME_Turn_Off gets no L23 ready (0: old PERST cycle)
 MUNCH_MODEM_L23_ROUNDS	arg	munch_modem_l23_rounds	User space	k	hakios.munch_modem.c,hakios.munch_pcie2.c	Number of PME requests during mission PM (1..15)
 MUNCH_MODEM_LIVE_HANDOFF	arg	munch_modem_live_handoff	User space	k	hakios.munch_x55.c	Keep the live AMSS link with the legacy SIM profile L0 vote
-MUNCH_MODEM_LOC	arg	munch_modem_loc	User space	ku	gnss_feed.m,hakios.munch_x55.c,loc_enable.m	
+MUNCH_MODEM_LOC	arg	munch_modem_loc	User space	k	hakios.munch_x55.c	
 MUNCH_MODEM_M3_LINUX	arg	munch_modem_m3_linux	User space	k	hakios.munch_x55.c	
 MUNCH_MODEM_M3_MS	arg	munch_modem_m3_ms	User space	k	hakios.munch_x55.c	Delay M3 by this many milliseconds after AMSS (default 0)
 MUNCH_MODEM_M3_NOWAKE	arg	munch_modem_m3_nowake	User space	k	hakios.munch_pcie2.c,hakios.munch_x55.c	Release wake when requesting M3
@@ -608,6 +608,7 @@ PCIE_SLOW	arg	pcie_slow	User space	k	hakios.munch_pcie.c
 PCIE_WAIT	arg	pcie_wait	User space	k	hakios.munch_pcie.c	
 PMIC_LIST	arg	pmic_list	Chip, thermal and PMIC	k	hakios.pmic.c	only the clock, not the inventory of every block
 POINTER_CTX	arg	pointer_ctx	User space	u	inject.c	
+POWER_HOLD	arg	power_hold	User space	u	inject_sb.c	
 PRESS_POWER	arg	press_power	Touch and buttons	k	hakios.buttons.c	a short press of the power key that many seconds after boot, and another ten seconds later, given to Darwin as the key's own are (hakios_touch_post):
 PRESS_POWER_MS	arg	press_power_ms	Touch and buttons	k	hakios.buttons.c	
 PRESS_POWER_N	arg	press_power_n	Touch and buttons	k	hakios.buttons.c	

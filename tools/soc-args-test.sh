@@ -6,6 +6,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 dtb="$root/devices/redwood/prebuilt/device-tree.dtb"
 want="$root/devices/redwood/soc.args"
+# the reference phone (the POCO X5 Pro of the upstream tree) is not in this device's repository: nothing to check against
+if [ ! -f "$dtb" ] || [ ! -f "$want" ]; then echo "skip soc-args-test: devices/redwood is not in this tree"; exit 0; fi
 got=$(python3 "$root/tools/soc-args.py" "$dtb")
 
 # the values the kernel carries as defaults (drivers/modem/hakios.mpss.c, hakios.ipa.c): the generator

@@ -208,3 +208,5 @@ xnuloader/loader.c	abb4093dd72a3e4bd3c23c4f51dff59faae073d429510aee7e4e9e0724cf1
 xnuloader/loader.c	b3411652eeb9ff4c3a79efc1bc97eaaf5b643afd5645b11e98ecc8278691cff2	Source identifier, numeric literal or documented format name.
 xnuloader/loader.c	d547bf19e965288c15390891ad114e0353f1f08aa87305cab077fc8ec26e75bb	Documented argument syntax or example placeholder.
 xnuloader/loader.c	e4f4978bc7add3bb3d751a32b5c9f77a637f295d9edffd9719130391d409c1fa	Documented argument syntax or example placeholder.
+sysimage/fetch-from-ipsw.py	932a34f128af8016d63eb6af94d88381aa2ded4483bbd98c13b0991e305a079b	Apple's public CDN path of the iPhone10,3/10,6 iOS 16.5 (20F66) restore archive, as hakios-alioth uses it.
+tools/make-kit.sh	ab27425a11bce6fcc528747831ee30ea6adc21eb22f9bf6aa140b4021da98561	The scrub itself: the dtb keys whose values the packager overwrites with zeros.
