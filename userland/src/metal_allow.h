@@ -104,6 +104,14 @@ metal_installed_app(char path[PATH_MAX])
 	if (strncmp(path, "/Applications/SystemCheck.app/", sizeof("/Applications/SystemCheck.app/") - 1) == 0) {
 		return true;
 	}
+	/*
+	 * Weather's map card draws through CoreImage (WeatherMaps): without a Metal device there, it called a NULL
+	 * function and the app ended (SIGSEGV, pc 0) on munch. Based on printlndarling/hakios-thyme 1e65437, which puts
+	 * Weather in its Metal app scope for the same reason.
+	 */
+	if (strcmp(path, "/Applications/Weather.app/Weather") == 0) {
+		return true;
+	}
 	if (strncmp(path, containers, sizeof(containers) - 1) != 0 &&
 	    strncmp(path, legacy, sizeof(legacy) - 1) != 0) {
 		return false;
