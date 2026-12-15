@@ -10,6 +10,10 @@
 !/CONTRIBUTING.md
 !/CHANGELOG.md
 !/ci/
+# GitHub's issue forms (workflows stay in ci/: pushing .github/workflows needs a token with the workflow scope)
+!/.github/
+/.github/*
+!/.github/ISSUE_TEMPLATE/
 !/configs/
 !/README.uk.md
 !/README.zh.md

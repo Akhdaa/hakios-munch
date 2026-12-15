@@ -139,3 +139,11 @@ runs the maintainer's existing `tools/make-kit.sh` against that same worktree.
 The packager is intentionally untracked. If it lives elsewhere set
 `KIT_PACKAGER=/absolute/path/to/make-kit.sh`. Its usual input checks, file list
 and source archive apply. The zip stays in the new worktree under `build/kit/`.
+
+## Signed checksums
+
+A release's `SHA256SUMS` can carry an OpenSSH signature, `SHA256SUMS.sig` (`tools/sign-kit.sh KEY SHA256SUMS`,
+namespace `munch-kit`). Check a download with `tools/sign-kit.sh --verify SHA256SUMS`, or on Windows with the
+`ssh-keygen` it ships: `ssh-keygen -Y verify -f allowed_signers -I munch-kit -n munch-kit -s SHA256SUMS.sig < SHA256SUMS`.
+The maintainer's public key is the one line of `devices/munch/kit/allowed_signers`; the private key is never in the
+repository or a kit.

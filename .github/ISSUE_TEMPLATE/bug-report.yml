@@ -1,0 +1,56 @@
+name: Bug report (POCO F4 / munch)
+description: Something does not work on the phone with a kit or a build of this repository
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you attach anything: remove your phone's serial number, IMEI, IMSI, ICCID, phone number, MAC
+        addresses, Wi-Fi names and passwords, Apple ID and e-mail addresses. `tools/scrub-check.sh --tree DIR`
+        finds most of them. Never attach a dtb/fdt, EFS, modem or persist dump: they hold your phone's identity.
+  - type: input
+    id: kit
+    attributes:
+      label: Kit version or commit
+      description: e.g. munch-kit-1.4, or the commit you built from (git describe)
+    validations:
+      required: true
+  - type: dropdown
+    id: boot
+    attributes:
+      label: How it was booted
+      options:
+        - RAM boot (start.bat / boot-ios.ps1)
+        - DSU
+        - Other (say below)
+    validations:
+      required: true
+  - type: textarea
+    id: bootargs
+    attributes:
+      label: Boot arguments
+      description: The settings.txt lines you changed from the kit's defaults; leave out the dt_serial, wifi_mac and apps_token lines
+      render: text
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: fetch-phone-log.bat or get-log.bat output, scrubbed. Attach the file if it is long.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy
+      options:
+        - label: I removed serials, IMEI/IMSI/ICCID, phone numbers, MACs, Wi-Fi names, e-mails and Apple ID details
+          required: true
