@@ -10,7 +10,9 @@
 #
 # usage: assemble.sh [OUT_DIR]           (default: ios-munch beside the kit)
 #   ADB=...            the adb to use (on WSL the kit fetches Google's Windows platform tools and uses their adb.exe)
-#   IPSW=FILE          an iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw you already have
+#   IPSW=FILE          an iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw you already have (a Windows path works too;
+#                      on Windows, drop the file on assemble.bat; without it the script asks, and a file dragged
+#                      into the window is taken)
 #   SSID=... PSK=...   the Wi-Fi network, instead of being asked
 #   WIFI_SETUP=preconfigured (default) reuse or ask for a boot-time network. An empty name selects Settings.
 #   WIFI_SETUP=settings      choose the network in Settings and omit any saved password from this package.
@@ -92,6 +94,32 @@ for old in "${old_kits[@]}"; do
 		echo "Reusing the firmware of $old (groups it lacks are pulled from the phone)"
 	fi
 done
+
+# An IPSW the user already has: IPSW=FILE (a Windows path such as D:\Downloads\....ipsw works too, assemble.bat passes
+# a file dropped on it this way), or, asked here when none is beside this kit or an older one, dragged into the window.
+ipsw_path() {
+	local p=${1//\"/}; p=${p//\'/}
+	p=${p#"${p%%[![:space:]]*}"}; p=${p%"${p##*[![:space:]]}"}
+	case "$p" in [A-Za-z]:\\*|\\\\*) wslpath -u "$p" 2>/dev/null || printf '%s' "$p" ;; *) printf '%s' "$p" ;; esac
+}
+if [ -n "${IPSW:-}" ]; then
+	IPSW=$(ipsw_path "$IPSW")
+	[ -f "$IPSW" ] || die "IPSW=$IPSW: no such file"
+elif [ "$(stat -c %s "$KIT/$IPSW_NAME" 2>/dev/null)" != 6165698198 ] && [ -z "${SYSIMAGE_FROM:-}" ] &&
+     [ ! -f "$ROOT/sysimage/.done-rootfs" ] && [ -t 0 ]; then
+	printf '\n%s\n%s\n' "iOS 16.5 IPSW ($IPSW_NAME, 6.2 GB):" \
+		"  already have it? Drag the file into this window and press Enter. Or just press Enter to download it from Apple."
+	read -r -p "  > " answer || answer=
+	if [ -n "$answer" ]; then
+		IPSW=$(ipsw_path "$answer")
+		if [ "$(stat -c %s "$IPSW" 2>/dev/null)" = 6165698198 ]; then
+			echo "Using $IPSW"
+		else
+			echo "  $IPSW is not the 6 165 698 198-byte iOS 16.5 IPSW: downloading it instead."
+			IPSW=
+		fi
+	fi
+fi
 
 backup_warning="They hold this phone's identity (IMEI, addresses, calibration): keep them private."
 

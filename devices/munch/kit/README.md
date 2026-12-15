@@ -27,11 +27,13 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 Run `assemble.bat` on Windows or `bash assemble.sh` on Linux. Assembly asks about backup, sensors, cellular,
 System Check, Sileo, language, other boot arguments and Wi-Fi before any downloads. A kit unpacked beside an older `munch-kit-*`
 reuses that kit's IPSW, IPSW extraction and firmware (and its Wi-Fi network) instead of downloading or pulling them
-again. Connect the phone in Android and allow root if a backup or firmware pull is
+again. Already have the iOS 16.5 IPSW (`iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw`, 6.2 GB)? Drop it on
+`assemble.bat`, or drag it into the window when assembly asks for it (Enter alone downloads it from Apple); on Linux,
+`IPSW=FILE bash assemble.sh`. Connect the phone in Android and allow root if a backup or firmware pull is
 needed. Then assembly
 
 1. optionally backs up the firmware partitions as images, then pulls the missing firmware groups from Android over read-only adb
-2. downloads and unpacks the iOS 16.5 IPSW for the iPhone X (`iPhone10,3`, 20F66), or uses an existing `IPSW=FILE`
+2. downloads and unpacks the iOS 16.5 IPSW for the iPhone X (`iPhone10,3`, 20F66), or uses the one you gave (dropped, dragged in, or `IPSW=FILE`)
 3. builds the boot image from the IPSW's device tree, the loader and the kit's prebuilt Mu-Silicium UEFI. Nothing is compiled from EDK2.
 4. builds the system image, root disk and payload, and writes `ios-munch/` with `start.bat`, `get-log.bat`, adb and fastboot.
 
