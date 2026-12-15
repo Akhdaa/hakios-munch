@@ -17,6 +17,7 @@
 /.github/workflows/*
 !/.github/workflows/dev.yml
 !/.github/workflows/check.yml
+!/.github/workflows/kit.yml
 !/configs/
 !/README.uk.md
 !/README.zh.md
