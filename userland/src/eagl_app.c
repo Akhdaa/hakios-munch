@@ -5170,7 +5170,7 @@ gl_check(struct image *image)
 	uint32_t middle = 0;
 
 	if (wanted < 0) {
-		char args[1024] = "";
+		char args[4096] = "";
 		size_t len = sizeof(args) - 1;
 
 		wanted = sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && strstr(args, "glcheck=1") != NULL;
@@ -7171,7 +7171,7 @@ install(bool application)
 	};
 	Class class = objc_getClass("EAGLContext");
 	unsigned replaced = 0;
-	char arguments[1024] = "";
+	char arguments[4096] = "";
 	size_t size = sizeof(arguments) - 1;
 	const char *argument;
 

@@ -33,7 +33,7 @@
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
-static char args[1024];
+static char args[4096];        /* kern.bootargs reaches 1023 characters with munch_cell=1 */
 
 static const char *
 boot_arg(const char *name)

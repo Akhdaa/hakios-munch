@@ -115,7 +115,7 @@ plugin_driver(char *why, size_t why_size)
 static void
 plugin_decide(void)
 {
-	char args[1024] = "", value[1024] = "", file[4096] = "", bundle_id[256] = "", why[600] = "", more[600] = "";
+	char args[4096] = "", value[1024] = "", file[4096] = "", bundle_id[256] = "", why[600] = "", more[600] = "";
 	char said[1300];
 	size_t args_size = sizeof(args) - 1;
 	const char *name = getprogname();

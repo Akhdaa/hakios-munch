@@ -43,7 +43,7 @@ static id (*orig_context_with_eagl)(id, SEL, id, id);
 static atomic_bool app_gl;
 static bool app_ci_off, app_media, gl_lazy_wanted;
 
-static char arguments[1024];
+static char arguments[4096];   /* kern.bootargs reaches 1023 characters with munch_cell=1 */
 
 static const char *
 boot_arg(const char *name)
@@ -380,7 +380,11 @@ app_opengl_es(void)
 			break;
 		}
 	}
-	if (!eligible_path(path) || sysctlbyname("kern.bootargs", arguments, &length, NULL, 0) != 0) {
+	if (!eligible_path(path)) {
+		return;
+	}
+	if (sysctlbyname("kern.bootargs", arguments, &length, NULL, 0) != 0) {
+		report("kern.bootargs unreadable: app OpenGL ES not loaded");
 		return;
 	}
 	app_ci_off = arg_is(boot_arg("appci"), '0');
