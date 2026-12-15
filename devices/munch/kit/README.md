@@ -8,7 +8,7 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 |---|---|
 | `prebuilt/kernel-munch.bin` | The XNU kernel with this phone's drivers (no firmware in it) |
 | `prebuilt/userland/` | Our programs and libraries for iOS, Mesa's OSMesa, the Metal plug-in |
-| `prebuilt/apps/` | System Check, built from [xiongnemo/ios-system-check](https://github.com/xiongnemo/ios-system-check) 580e9ec (MIT, its licence beside it) |
+| `prebuilt/apps/` | System Check 1.5, built from [xiongnemo/ios-system-check](https://github.com/xiongnemo/ios-system-check) 00cee91 (MIT, its licence beside it) |
 | `prebuilt/silicium/` | Mu-Silicium's UEFI for munch (`SILICIUM_UEFI.fd`), its boot shim and device tree |
 | `prebuilt/BUILD`, `SHA256SUMS` | What it was built from |
 | `source/` | The repository at that commit: the scripts that assemble the package, and the source of everything above |
