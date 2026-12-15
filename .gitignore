@@ -10,10 +10,9 @@
 !/CONTRIBUTING.md
 !/CHANGELOG.md
 !/ci/
-# GitHub issue forms and the development kit workflow
+# GitHub Actions workflows: the repository check and the development kit
 !/.github/
 /.github/*
-!/.github/ISSUE_TEMPLATE/
 !/.github/workflows/
 /.github/workflows/*
 !/.github/workflows/dev.yml
