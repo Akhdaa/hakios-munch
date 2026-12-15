@@ -334,7 +334,7 @@ main(int argc, char **argv)
 		char boot[4096] = {0};
 		size_t boot_size = sizeof(boot) - 1;
 		if (sysctlbyname("kern.bootargs", boot, &boot_size, NULL, 0) != 0 ||
-		    boot_arg_number(boot, "munch_modem_loc=") == 0 ||
+		    munch_cell_number(boot, "munch_modem_loc=") == 0 ||
 		    boot_arg_number_default(boot, "munch_loc_enable=", 1) == 0) {
 			/* munch_loc_enable=0  Leaves Location Services' switch as iOS has it (default 1: on, as alioth). */
 			return 0;
