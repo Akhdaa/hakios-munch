@@ -10,10 +10,13 @@
 !/CONTRIBUTING.md
 !/CHANGELOG.md
 !/ci/
-# GitHub's issue forms (workflows stay in ci/: pushing .github/workflows needs a token with the workflow scope)
+# GitHub issue forms and the development kit workflow
 !/.github/
 /.github/*
 !/.github/ISSUE_TEMPLATE/
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/dev.yml
 !/configs/
 !/README.uk.md
 !/README.zh.md
@@ -83,6 +86,7 @@ __pycache__/
 
 /sysimage/*
 !/sysimage/unpack.sh
+!/sysimage/fetch.sh
 !/sysimage/*.py
 
 # of xnu-deps only what is ours; setup.sh fetches and builds the rest
@@ -147,8 +151,5 @@ __pycache__/
 /tools/macos-bin/platform-tools
 win-boot/
 /tools/ufs-boot/out/
-
-# the kit is made by the maintainer only
-/tools/make-kit.sh
 
 /munch-backups/

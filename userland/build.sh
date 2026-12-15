@@ -105,6 +105,7 @@
 #                    That root.apfs is for a flash boot; a RAM boot wants one built without FLASHBOOT=1,
 #                    or launchd will fail to start those few when something asks for them.
 #
+#   KIT_COMPILE_ONLY=1  stop after collecting the signed kit programs, before building disk images
 #   PREBUILT=1       do not compile anything: take our programs from ../prebuilt/userland (this is also
 #                    what happens when the cross toolchain is not set up, see ../xnu-deps/setup.sh);
 #                    the images are then made of them and of the Darwin files alone (python3). What the
@@ -1237,6 +1238,21 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], 'com.hakios.*.plist'))):
     open(path, 'w', encoding='utf-8').write(text)
     print('  %s: kept under memory pressure (EnablePressuredExit, EnableTransactions false)' % os.path.basename(path))
 PYEOF
+# The kit's copies of what $DYN compiled, signed as they are now (tools/make-kit.sh: prebuilt/userland-files)
+if [ -z "$PREBUILT" ] && [ -f obj/kit-files.list ]; then
+	rm -rf obj/kit-files
+	sort -u obj/kit-files.list | while read -r f; do
+		case "$f" in root/*|obj/*) ;; *) continue ;; esac
+		if [ -f "$f" ] && [ ! -L "$f" ]; then
+			mkdir -p "obj/kit-files/$(dirname "$f")"
+			cp -p "$f" "obj/kit-files/$f"
+		fi
+	done
+fi
+if [ "${KIT_COMPILE_ONLY:-0}" = 1 ]; then
+    [ -d obj/kit-files ] || { echo "build.sh: no compiled kit files" >&2; exit 1; }
+    exit 0
+fi
 # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
 # (it is the vendor's and never in the repository): the kernel's GPU bring-up, drivers/gpu/hakios.adreno.c, finds it in fw/
 if [ -d ../fw-gpu ]; then
@@ -1384,17 +1400,6 @@ if [ "${MUNCH_BT_AUDIO:-0}" = 1 ]; then
 		[ "${MUNCH_BT_AUDIO_OPTIONAL:-0}" = 1 ] || exit 1
 		echo "build.sh: continuing without Bluetooth audio" >&2
 	fi
-fi
-# The kit's copies of what $DYN compiled, signed as they are now (tools/make-kit.sh: prebuilt/userland-files)
-if [ -z "$PREBUILT" ] && [ -f obj/kit-files.list ]; then
-	rm -rf obj/kit-files
-	sort -u obj/kit-files.list | while read -r f; do
-		case "$f" in root/*|obj/*) ;; *) continue ;; esac
-		if [ -f "$f" ] && [ ! -L "$f" ]; then
-			mkdir -p "obj/kit-files/$(dirname "$f")"
-			cp -p "$f" "obj/kit-files/$f"
-		fi
-	done
 fi
 # Programs and libraries of more than 4 MB (Turnip, UniXNU's Metal on Vulkan: TURNIP=1, M2V=1) live in the system
 # image, in /usr/local/redwood, with a link in their place here: the small image is loaded with the kernel, in the

@@ -19,20 +19,13 @@ cd "$work"
 export XNU_SRC="$work/xnu-src/xnu-8796.121.2"
 export HAKIOS_VERSION_SUFFIX="-$version"
 "$prepare"
-make munch_defconfig DEVICE=munch
-make kernel DEVICE=munch
-source ./xnu-env.sh
-command -v ld64 >/dev/null || { echo "Missing kernel linker ld64" >&2; exit 1; }
-bash tools/mk-mesa-metal.sh --seed-tool
-env -u JOBS -u PREBUILT HAKIOS_DEVICE=munch MUNCH_BT_AUDIO=1 GL=1 METAL=1 REST=1 GNSS=1 WIFI_AUTOJOIN=1 WEATHER=1 \
-    MUNCH_COMMCENTER=1 MUNCH_DATA=1 MUNCH_SMS=1 MUNCH_VOICE=1 INCLUDE_WIFI_NETWORK=0 \
-    bash userland/build.sh
-[[ "$(git rev-parse HEAD)" == "$commit" ]] && git diff --quiet HEAD -- || {
-    echo "Selected source changed during setup or build" >&2
-    exit 1
-}
-# The maintainer-only script resolves its build inputs relative to its own location.
+# Older revisions get the packager from the invoking checkout.
 if [[ ! -e tools/make-kit.sh ]]; then
     install -m 755 "$packager" tools/make-kit.sh
+    if [[ ! -e tools/kit-efs-check.py && -f "$repo/tools/kit-efs-check.py" ]]; then
+        install -m 755 "$repo/tools/kit-efs-check.py" tools/kit-efs-check.py
+    fi
 fi
-bash tools/make-kit.sh "$version" "$work"
+builder=devices/munch/kit/build-kit.sh
+[[ -f "$builder" ]] || builder="$repo/$builder"
+KIT_PREPARED_REF="$commit" METAL=1 bash "$builder" build/kit "$version"

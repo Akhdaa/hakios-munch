@@ -13,7 +13,7 @@
 #   20F66__iPhone10,3_6/     the dyld shared cache (arm64)
 #   DeviceTree.d22ap.im4p    the device tree, for ../xnuloader/mkidentity.sh
 #
-# The project ships no file of Apple's and downloads none. The IPSW is yours: get
+# To unpack from a local archive, get
 # iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw yourself (6 165 698 198 bytes) and give its path:
 #
 #   sysimage/unpack.sh ~/Downloads/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
@@ -27,17 +27,21 @@
 set -e
 IPSW=${1:-${IPSW:-}}
 if [ -z "$IPSW" ]; then
-	sed -n '16,20p' "$0" | sed 's/^# \{0,1\}//' >&2
 	echo "unpack.sh: give the path of your Darwin userland 16.5 IPSW" >&2
 	exit 1
 fi
-[ -f "$IPSW" ] || { echo "unpack.sh: $IPSW: no such file" >&2; exit 1; }
-IPSW=$(cd "$(dirname "$IPSW")" && pwd)/$(basename "$IPSW")
-size=$(wc -c < "$IPSW" | tr -d ' ')
-# select-system.py and the checks below are made for this one build; another IPSW would unpack, then fail somewhere later
-if [ "$size" != 6165698198 ] && [ -z "${ANY_IPSW:-}" ]; then
-	echo "unpack.sh: $IPSW is $size bytes, not the 6165698198 of Darwin userland 16.5 20F66 for iPhone10,3/10,6 (ANY_IPSW=1 tries it anyway)" >&2
-	exit 1
+if [[ "$IPSW" == --apple-cdn ]]; then
+    read_member() { python3 fetch-from-ipsw.py "$@"; }
+else
+    [ -f "$IPSW" ] || { echo "unpack.sh: $IPSW: no such file" >&2; exit 1; }
+    IPSW=$(cd "$(dirname "$IPSW")" && pwd)/$(basename "$IPSW")
+    size=$(wc -c < "$IPSW" | tr -d ' ')
+    # select-system.py and the checks below are made for this one build; another IPSW would unpack, then fail somewhere later
+    if [ "$size" != 6165698198 ] && [ -z "${ANY_IPSW:-}" ]; then
+        echo "unpack.sh: $IPSW is $size bytes, not the 6165698198 of Darwin userland 16.5 20F66 for iPhone10,3/10,6 (ANY_IPSW=1 tries it anyway)" >&2
+        exit 1
+    fi
+    read_member() { python3 ipsw-member.py "$IPSW" "$@"; }
 fi
 cd "$(dirname "$0")"
 ROOTFS_DMG=096-04088-077.dmg                    # the root filesystem, APFS
@@ -62,12 +66,12 @@ unzbm_all() { # unzbm_all DIR: expand every LZBITMAP file below DIR
 }
 
 # --- the root filesystem --------------------------------------------------------------------------
+if [ ! -f rootfs.dmg ] && { [ -n "${KEEP:-}" ] || [ ! -f .done-rootfs ] || [ select-system.py -nt .done-rootfs ]; }; then
+    echo "unpack.sh: reading the root filesystem image out of the IPSW (4.7 GB)"
+    read_member "$ROOTFS_DMG" rootfs.dmg.part
+    mv rootfs.dmg.part rootfs.dmg
+fi
 if [ ! -f .done-rootfs ] || [ select-system.py -nt .done-rootfs ]; then
-	if [ ! -f rootfs.dmg ]; then
-		echo "unpack.sh: copying the root filesystem image out of the IPSW (4.7 GB)"
-		python3 ipsw-member.py "$IPSW" $ROOTFS_DMG rootfs.dmg.part
-		mv rootfs.dmg.part rootfs.dmg
-	fi
 	echo "unpack.sh: listing the image"
 	7z l -slt rootfs.dmg > rootfs.slt
 	python3 select-system.py rootfs.slt system.files system.manifest
@@ -87,8 +91,8 @@ fi
 # --- the OS cryptex -------------------------------------------------------------------------------
 if [ ! -f .done-cryptex ]; then
 	if [ ! -f cryptex-os.dmg ]; then
-		echo "unpack.sh: copying the OS cryptex image out of the IPSW (2.7 GB)"
-		python3 ipsw-member.py "$IPSW" $CRYPTEX_DMG cryptex-os.dmg.part
+		echo "unpack.sh: reading the OS cryptex image out of the IPSW (2.7 GB)"
+		read_member $CRYPTEX_DMG cryptex-os.dmg.part
 		mv cryptex-os.dmg.part cryptex-os.dmg
 	fi
 	echo "unpack.sh: extracting the cryptex"
@@ -111,8 +115,8 @@ fi
 # and unpacked (the system image has its files at /System/Cryptexes/App)
 if [ ! -f .done-cryptex-app ]; then
 	if [ ! -f cryptex-app.dmg ]; then
-		echo "unpack.sh: copying the App cryptex image out of the IPSW (10 MB)"
-		python3 ipsw-member.py "$IPSW" $APP_CRYPTEX_DMG cryptex-app.dmg.part
+		echo "unpack.sh: reading the App cryptex image out of the IPSW (10 MB)"
+		read_member $APP_CRYPTEX_DMG cryptex-app.dmg.part
 		mv cryptex-app.dmg.part cryptex-app.dmg
 	fi
 	echo "unpack.sh: extracting the App cryptex"
@@ -123,5 +127,8 @@ if [ ! -f .done-cryptex-app ]; then
 	touch .done-cryptex-app
 fi
 # --- the device tree, for xnuloader/mkidentity.sh -----------------------------------------------
-[ -f DeviceTree.d22ap.im4p ] || python3 ipsw-member.py "$IPSW" Firmware/all_flash/DeviceTree.d22ap.im4p DeviceTree.d22ap.im4p
+if [ ! -s DeviceTree.d22ap.im4p ]; then
+    read_member Firmware/all_flash/DeviceTree.d22ap.im4p DeviceTree.d22ap.im4p.part
+    mv DeviceTree.d22ap.im4p.part DeviceTree.d22ap.im4p
+fi
 echo "unpack.sh: done: $(du -sh rootfs | cut -f1) rootfs, $(du -sh cryptex | cut -f1) cryptex, $(du -sh cryptex-app | cut -f1) App cryptex, $(du -sh $CACHE | cut -f1) dyld shared cache"

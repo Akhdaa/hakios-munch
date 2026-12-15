@@ -7,7 +7,7 @@ Adreno 650, UFS. Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) with an
 It runs from RAM: the phone is started with `fastboot boot`, nothing is flashed, no partition is written, and a
 reboot gives the phone back to Android. This is a research bench with known defects, not a daily system.
 
-**Latest release: [munch kit 1.2](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.2)** (1 December 2026).
+**Latest release: [munch kit 1.3](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.3)**.
 How to use it: [The kit](#the-kit-the-easy-way).
 
 `main` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes the port needed in the
@@ -34,6 +34,22 @@ Keep both to yourself. Details: [devices/munch/kit/README.md](devices/munch/kit/
 Experimental and not tested, outside the kit: booting the system from storage instead of RAM,
 [tools/storage-boot](tools/storage-boot/README.md) (a file on `/data`) and [tools/ufs-boot](tools/ufs-boot/README.md)
 (HakiOS's base design, a `darwin` partition).
+
+### What you need
+
+Kit assembly needs Linux or Windows with WSL, about 20 GB of free space, and a rooted POCO F4 with an unlocked bootloader.
+The [kit guide](devices/munch/kit/README.md#what-you-need) lists the requirements and assembly steps.
+
+### From the repository, without a release
+
+1. **Download a dev build.** Sign in to GitHub, open the successful [dev run](https://github.com/Akhdaa/hakios-xiaomi-munch/actions/workflows/dev.yml)
+   for the commit you want, and download the artifact `munch-dev`. It holds `munch-kit-dev-<commit>.zip`, with the
+   seven-character commit ID in its name. Unpack both zips and follow the kit instructions above. Artifacts last 14 days.
+2. **Build a kit on your computer.** In a clean checkout on Linux or WSL, install the Linux build packages, ldid, 7-Zip
+   with APFS support, and Theos with its Linux toolchain and iPhoneOS16.5.sdk. The [dev workflow](.github/workflows/dev.yml)
+   has the setup commands. Run `METAL=1 bash devices/munch/kit/build-kit.sh ../kit-out`. The script fetches the public
+   build inputs and leaves `munch-kit-<version>.zip` in `../kit-out/`. A phone is needed only at assembly time.
+3. **Build each part by hand.** Follow the kernel, loader and userland steps in the [munch build guide](devices/munch/README.md#what-you-need).
 
 ## What works
 

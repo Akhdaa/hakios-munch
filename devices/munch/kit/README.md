@@ -135,8 +135,8 @@ call the selected revision's tools to prepare these dependencies.
 The wrapper uses `git describe --tags --always --long` for the zip name and
 kernel suffix. It configures munch, builds the kernel, Metal seed tool and
 userland, verifies the tracked source still matches the requested commit, then
-runs the maintainer's existing `tools/make-kit.sh` against that same worktree.
-The packager is intentionally untracked. If it lives elsewhere set
+runs `tools/make-kit.sh` against that same worktree. For an older revision
+without a packager, the wrapper uses the invoking checkout's copy or
 `KIT_PACKAGER=/absolute/path/to/make-kit.sh`. Its usual input checks, file list
 and source archive apply. The zip stays in the new worktree under `build/kit/`.
 
