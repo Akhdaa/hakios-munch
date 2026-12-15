@@ -639,7 +639,7 @@ cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
-for launcher in boot-ios.ps1 apps-push.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
+for launcher in boot-ios.ps1 apps-push.ps1 get-log.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
 	dsu-status.bat remove-dsu.bat \
 	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
 	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"

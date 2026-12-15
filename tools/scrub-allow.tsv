@@ -210,3 +210,6 @@ xnuloader/loader.c	d547bf19e965288c15390891ad114e0353f1f08aa87305cab077fc8ec26e7
 xnuloader/loader.c	e4f4978bc7add3bb3d751a32b5c9f77a637f295d9edffd9719130391d409c1fa	Documented argument syntax or example placeholder.
 sysimage/fetch-from-ipsw.py	932a34f128af8016d63eb6af94d88381aa2ded4483bbd98c13b0991e305a079b	Apple's public CDN path of the iPhone10,3/10,6 iOS 16.5 (20F66) restore archive, as hakios-alioth uses it.
 tools/make-kit.sh	ab27425a11bce6fcc528747831ee30ea6adc21eb22f9bf6aa140b4021da98561	The scrub itself: the dtb keys whose values the packager overwrites with zeros.
+devices/munch/kit/get-log.ps1	6d6656bcd52f25ad87c2047627bf1750145f56c6666606b4bd6807e1ac5025e7	The log's own blanking: the patterns it replaces with placeholders.
+devices/munch/kit/get-log.ps1	8485989602eb32ceca983d97bd8ed75ea23d3a5086e5c5da12ab8585d90c8ed8	The log's own blanking: the patterns it replaces with placeholders.
+devices/munch/kit/get-log.ps1	140fbcc657d833d15feb21abd0e7a013cf3adf2ed90f5b9f6e4a21b8c3f8c566	The log's own blanking: the patterns it replaces with placeholders.

@@ -6,17 +6,19 @@ iOS 16.5 on the POCO F4 (munch), in RAM
      kernel. iOS appears about 30-45 s later.
   3. A reboot (hold Power) brings Android back. Nothing is ever flashed or written to the phone's storage.
 
-Logs: get-log.bat saves the phone's log into logs\ (while iOS runs, or after it returned to the loader;
-not after a reboot to Android). The Wi-Fi address, serial number and app session token are blanked out in it.
-fetch-phone-log.bat fetches the phone's whole console log (kernel and programs) over Wi-Fi while iOS runs,
-as logs\phone-console-<time>.zip; the PC and the phone must be on the same network. It may hold your Wi-Fi
-network's name: look before you share it.
+Logs: get-log.bat saves the phone's log into logs\ by USB or by Wi-Fi, whichever is there (only one is needed):
+  - the phone in HakiOS's loader on USB (after iOS ended): the loader's copy of the log, with the Wi-Fi address,
+    serial number and app session token blanked out;
+  - iOS running, the PC on the same Wi-Fi: the whole console log (kernel and programs) of the newest boots, as
+    logs\phone-console-<time>.zip. It may hold your Wi-Fi network's name: look before you share it.
+If neither works it says why. Not after a reboot to Android: the log lives in RAM. fetch-phone-log.bat is the
+Wi-Fi way alone; the phone's last address is kept in phone-ip.txt.
 
 start.bat's menu, optional entries:
   2    boot with the system image from Android's DSU slot (seconds instead of the upload; data stays in RAM)
   4-7  DSU status, install (system image only), update, remove: needs Magisk root and the phone in Android.
        The DSU is Android's own "Dynamic System" files in /data; no partition is changed. See DSU.md.
-  8    fetch-phone-log, 9 settings (below). The same tools are also there as separate .bat files.
+  8    get-log, 9 settings (below). The same tools are also there as separate .bat files.
 
 Settings: settings.bat opens settings.txt, boot arguments start.bat adds at every start (lang=zh-Hans, ...);
 a key there replaces the package's own value. Storage and passcode modes are not taken from it.

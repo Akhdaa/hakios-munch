@@ -19,7 +19,7 @@ echo    4  DSU: status
 echo    5  DSU: install the system image (Magisk root, Android running; asks INSTALL)
 echo    6  DSU: update it with this package's system image (asks UPDATE)
 echo    7  DSU: remove it
-echo    8  Fetch the phone's console log over Wi-Fi (iOS running)
+echo    8  Fetch the phone's log (USB in the loader, or Wi-Fi while iOS runs)
 echo    9  Settings (settings.txt)
 echo    0  Exit
 echo.
@@ -92,7 +92,7 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\dsu.ps1" remo
 goto menu
 
 :phonelog
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\fetch-phone-log.ps1"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\get-log.ps1"
 goto menu
 
 :settings
