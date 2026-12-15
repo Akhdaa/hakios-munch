@@ -121,3 +121,21 @@ calibration. On a Windows drive under WSL, restrict access to your account with 
   Airplane Mode. The modem needs a cold start (power the phone
   fully off first) and its first start still fails now and then.
 - iOS runs from RAM: settings and data are gone after a reboot.
+
+## Maintainer build from a tag or commit
+
+From the maintainer checkout, run
+`tools/kit-from-ref.sh REF /absolute/path/to/new-worktree /absolute/path/to/prepare-inputs`.
+The executable input setup script runs in the new detached worktree. Use the
+same external inputs as the release build: the iOS 16.5 SDK and extracted IPSW,
+Mesa dependencies, System Check app and its license, and the kit's dummy
+ramdisk. Build project objects in this worktree. The input setup script can
+call the selected revision's tools to prepare these dependencies.
+
+The wrapper uses `git describe --tags --always --long` for the zip name and
+kernel suffix. It configures munch, builds the kernel, Metal seed tool and
+userland, verifies the tracked source still matches the requested commit, then
+runs the maintainer's existing `tools/make-kit.sh` against that same worktree.
+The packager is intentionally untracked. If it lives elsewhere set
+`KIT_PACKAGER=/absolute/path/to/make-kit.sh`. Its usual input checks, file list
+and source archive apply. The zip stays in the new worktree under `build/kit/`.

@@ -32,6 +32,7 @@ put)
 	mkdir -p "$TREE/bsd/hfs" "$TREE/bsd/hfs_encodings"
 	while read -r f; do cp "$SRC/core/$f" "$TREE/bsd/hfs/$f"; done < "$HERE/core.list"
 	while read -r f; do cp "$SRC/hfs_encodings/$f" "$TREE/bsd/hfs_encodings/$f"; done < "$HERE/encodings.list"
+	echo "Applying $HERE/hfs.patch"
 	git -C "$TREE" apply --whitespace=nowarn "$HERE/hfs.patch"
 	echo "hfs.sh: $TAG: $(wc -l < "$HERE/core.list") + $(wc -l < "$HERE/encodings.list") files, $(grep -c '^+++ ' "$HERE/hfs.patch") changed"
 	;;

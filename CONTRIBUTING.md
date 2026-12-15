@@ -42,3 +42,18 @@
 files or pictures in the tree, the kernel patch applies to Apple's tag). Enable it by copying it
 to `.github/workflows/check.yml`; a push that adds it needs a token with the `workflow` scope,
 or do it in the web editor.
+
+The kernel-patches job runs `make munch_defconfig DEVICE=munch` and
+`make kernel-sources DEVICE=munch FRESH_PATCH_CHECK=1` in a new checkout. The latter
+fetches pinned Apple sources and installs the common patch, overlays, HFS,
+optional USB file systems and the munch patch in build order. CI fetches both
+optional releases first. Git or patch reports the offending line or failed hunk
+under the printed patch name. This job ends before toolchain setup.
+
+Run `tools/install-hooks.sh` once to check staged additions before each commit.
+For review use `tools/scrub-check.sh --range BASE..HEAD` (each incoming commit)
+or `tools/scrub-check.sh --tree PATH` for a directory or kit zip. Findings show
+the path, line and category. Exit status 1 blocks the commit. Known source
+examples, upstream notices and distributed binaries have path-specific SHA-256
+exceptions in `tools/scrub-allow.tsv`. Review the actual change before updating
+an exception. The scrub job uses full history for push and pull-request ranges.
