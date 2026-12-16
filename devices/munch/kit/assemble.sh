@@ -552,6 +552,8 @@ done
 args="loader_return_after=86400 epoch=$(date +%s) wifi_mac=$mac ${panel_arg}fb_backlight=1${line} sb_delay=8"
 # run156's tested user-space set: smoother Metal completion, proximity, NFC reader
 args="$args metal_wait_qos=1 prox=1 nfc=2"
+# The userland below is always built with WEATHER=1; its Open-Meteo adapter only starts with weather_standin=1
+args="$args weather_standin=1"
 if [ "$CELLULAR" = 1 ]; then
 	# iOS's own CommCenter for the SIM, signal and Settings' Cellular page; the kernel keeps the LTE data bearer
 	# (stock CommCenter never starts it on the X55), as the maintainer's tested line runs
