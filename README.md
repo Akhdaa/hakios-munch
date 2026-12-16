@@ -7,7 +7,7 @@ Adreno 650, UFS. Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) with an
 It runs from RAM: the phone is started with `fastboot boot`, nothing is flashed, no partition is written, and a
 reboot gives the phone back to Android. This is a research bench with known defects, not a daily system.
 
-**Latest release: [munch kit 1.3](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.3)**.
+**Latest release: [munch kit 1.4.1](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.4.1)**.
 How to use it: [The kit](#the-kit-the-easy-way).
 
 `main` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes the port needed in the
@@ -20,9 +20,11 @@ Mu-Silicium build, half of a bootable package. The other half is made on your co
 Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
 
 1. Unzip the kit, connect the phone in Android with USB debugging on, and run `assemble.bat` (Windows with WSL) or
-   `bash assemble.sh` (Linux). It first asks about a partition backup, sensors, System Check, Sileo and Wi-Fi.
-2. Run `start.bat` in the `ios-munch` folder it makes.
-3. Hold Power to go back to Android.
+   `bash assemble.sh` (Linux). It first asks about a partition backup, sensors, cellular, System Check, Sileo and
+   Wi-Fi. Already have the iOS 16.5 IPSW? Drop it on `assemble.bat`, or drag it into the window when asked.
+2. Run `start.bat` in the `ios-munch` folder it makes. With Sileo in the package it asks at each boot whether to
+   use it.
+3. To go back to Android, slide to power off (hold the side button for two seconds) and start the phone again.
 
 | Folder | What it is |
 |---|---|
@@ -74,18 +76,21 @@ The [kit guide](devices/munch/kit/README.md#what-you-need) lists the requirement
 | Battery | works | level and charging (`munch_charge=1`); slow from a computer's port |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | the prime core and the GPU slow down when hot; the stop at 105 °C is not yet seen |
-| Cellular | partial | X55, one SIM: registers on LTE with signal bars, and mobile data works (the kernel runs the data session itself, `munch_commcenter=0`). Calls and SMS do not work yet; the Control Center cellular switch stays grey. Dual SIM (`munch_dsds=1`) is off by default and not tested with this data path. The modem needs a cold start (power the phone fully off first) and its first start still fails now and then |
+| Cellular | partial | X55, one SIM, with iOS's own CommCenter: the LTE icon and signal bars, Settings > Cellular, and mobile data (the kernel runs the data session beside CommCenter, `munch_cc_kernel_data=1`). Calls and SMS do not work yet. Dual SIM (`munch_dsds=1`) is off by default and not tested with this data path. The modem needs a cold start (power the phone fully off first) and its first start still fails now and then |
+| Location | works | the X55's GPS feeds Location Services (Maps, the compass's position) |
+| Weather | works | the forecast from Open-Meteo in the Weather app and its widget |
 | IPA Installer | works | installs an app from a file picked with Choose File |
-| Sileo | works | with the `JB=1` image (Procursus bootstrap) |
+| Sileo | works | with the `JB=1` image (Procursus bootstrap); `start.bat` asks at each boot whether to use it |
 | Deep sleep | no | idle cores wait; no system suspend |
 | Passcode | works | set, change and unlock with a passcode (`MUNCH_PASSCODE=1` image) |
 | NFC | partial | NXP SN100 answers and the reader comes up (`nfc=2`); Core NFC reader sessions for apps (`corenfc`); reading cards and tags not yet tried on this phone |
-| Tap to Wake | built | Settings > Accessibility > Touch > Tap to Wake (`touch_wake=3`); not yet tried |
+| Tap to Wake | works | on by default; Settings > Accessibility > Touch > Tap to Wake |
 | Apple ID, Face ID | no | no Apple services; there is no Secure Enclave |
 | Data across reboots | no, by design | everything lives in RAM |
 
 Known problems: the music panel on the lock screen flickers (MediaRemoteUI crashes and is started again); a tear
-line can show while things move fast.
+line can show while things move fast; about five minutes after the screen locks, iOS's background work keeps the
+small cores busy and the phone warm while the screen stays off.
 
 Early reset: a system before commit 23eb6c1 could reset to Android about 6 to 12 seconds after the kernel started, in
 some boots only. The likely cause is the camera giving back SMMU match registers that another driver (the sound or the
