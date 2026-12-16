@@ -1667,16 +1667,34 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 			ln -s "$bb_hash" "sysroot/private/preboot/$bb_hash_lower"
 		fi
 	fi
-	# CommCenter finds a SIM's carrier bundle by an MCC-MNC link beside the bundles (as alioth's 46015 -> CMCC_cn).
-	# The 20F66 image has none for Indonesia, so the APN came up empty or from the modem: link Telkomsel (510-10) to its
-	# own bundle, and XL (510-11), which has no bundle, to the same one for its "internet" APN.
+	# CommCenter finds a SIM's carrier bundle by an MCC-MNC link beside the bundles (as alioth's link for its own SIM).
+	# The 20F66 image ships the bundles but none of those links, so the APN came up empty or from the modem. Link every
+	# MCC-MNC a bundle lists in its own SupportedSIMs to that bundle, and nothing else: a SIM linked to another carrier's
+	# bundle is taken as roaming.
 	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && is_munch; then
-		cb="sysroot/System/Library/Carrier Bundles/iPhone"
-		for link in 51010:Telkomsel_id.bundle; do
-			if [ -d "$cb/${link#*:}" ] && [ ! -e "$cb/${link%%:*}" ]; then
-				ln -s "${link#*:}" "$cb/${link%%:*}"
-			fi
-		done
+		python3 - "sysroot/System/Library/Carrier Bundles/iPhone" <<'PY'
+import os, plistlib, sys
+root = sys.argv[1]
+claims = {}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    if not name.endswith(".bundle") or os.path.islink(path):
+        continue
+    try:
+        with open(os.path.join(path, "carrier.plist"), "rb") as f:
+            sims = plistlib.load(f).get("SupportedSIMs", [])
+    except (OSError, plistlib.InvalidFileException):
+        continue
+    for sim in map(str, sims):
+        if sim.isdigit():
+            claims.setdefault(sim, set()).add(name)
+made = 0
+for sim, names in claims.items():
+    if len(names) == 1 and not os.path.lexists(os.path.join(root, sim)):
+        os.symlink(names.pop(), os.path.join(root, sim))
+        made += 1
+print(f"build.sh: {made} carrier bundle links from the bundles' own SupportedSIMs")
+PY
 	fi
 	if [ "${#STAGED_JOBS[@]}" -ne 0 ]; then
 		mkdir -p "sysroot/${callservicesd%/*}"
