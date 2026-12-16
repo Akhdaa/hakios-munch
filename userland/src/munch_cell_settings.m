@@ -287,12 +287,19 @@ static void update_control(UIViewController *controller, __unused SEL cmd)
 
 static void tap_control(UIViewController *controller, __unused SEL cmd, __unused id sender)
 {
+    char message[160];
+    int status = munch_cell_read_int(MUNCH_DATA_STATUS);
     if (!data_profile || munch_airplane_mode() || [controller _isCellularDataRestricted] ||
-        munch_cell_read_int(MUNCH_DATA_STATUS) == MUNCH_DATA_UNAVAILABLE) return;
+        status == MUNCH_DATA_UNAVAILABLE) {
+        /* why a tap did nothing: the kit's switch has never been seen to work */
+        snprintf(message, sizeof(message), "Munch Cellular Control Center: tap ignored: data profile %d, airplane %d, "
+            "restricted %d, status %d\n", data_profile, munch_airplane_mode(), (int)[controller _isCellularDataRestricted], status);
+        diagnostic(message);
+        return;
+    }
     int value = munch_cell_read_int(MUNCH_DATA_REQUEST) == 0;
     int result = sysctlbyname(MUNCH_DATA_REQUEST, NULL, NULL, &value, sizeof(value));
     int error = result ? errno : 0;
-    char message[100];
     snprintf(message, sizeof(message), "Munch Cellular Control Center: switch=%d errno=%d\n", value, error);
     diagnostic(message);
     update_control(controller, NULL);
@@ -359,8 +366,10 @@ start_cellular_controls(void)
     bool native = munch_cell_read_int(MUNCH_COMMCENTER_ONLINE) == 1;
     if (!springboard) install_about_privacy(native);
     data_profile = boot_arg_number(args, "munch_modem_data=") == 1;
-    /* munch_cell_page=1  Use the X55 Cellular Data page with kernel telephony. */
-    if (!springboard && (!data_profile || boot_arg_number_default(args, "munch_cell_page=", native) != 1)) return;
+    /* munch_cell_page=1  Use the X55 Cellular Data page with kernel telephony. On by default: without
+     * CommCenter (munch_commcenter=0, the kit) Settings' own Cellular Data switch has nobody to ask, and the
+     * mobile data stayed on until Airplane Mode; munch_cell_page=0 shows Settings' own page. */
+    if (!springboard && (!data_profile || boot_arg_number_default(args, "munch_cell_page=", 1) != 1)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (springboard) {
             install_control_center();
