@@ -1134,6 +1134,81 @@ lock_button_held(void)
 	return notify_get_state(token, &state) != NOTIFY_STATUS_OK || state != 1;
 }
 
+/*
+ * Holding the side button alone for two seconds brings up the power-off slider, as the side button
+ * of an iPhone with a Home button does. The chord with volume down is no way to it on munch: that
+ * pair is KPDPWR_N and RESIN_N of the PM8150's power-on block, and holding both makes the PMIC
+ * reset the phone before SpringBoard shows anything. Siri, which the long press was for, does not
+ * run here. power_hold=0 gives the long press back to SpringBoard.
+ */
+#define POWER_HOLD_MS                   2000
+
+static bool boot_arg(const char *arguments, const char *name);
+static unsigned power_hold_press;
+
+static bool
+power_hold_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		char args[4096] = "";   /* kern.bootargs reaches 1023 characters with munch_cell=1 */
+		size_t size = sizeof(args) - 1;
+
+		wanted = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && boot_arg(args, "power_hold=0"));
+	}
+	return wanted;
+}
+
+/*
+ * The hold is timed from backboardd's own record of the button (inject.c posts com.hakios.button.lock at every
+ * press and release): on munch SpringBoard's long press recognizer never called -longPress: (run40), Siri being off.
+ */
+static void
+power_hold_begin(void)
+{
+	unsigned press = ++power_hold_press;
+
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)POWER_HOLD_MS * NSEC_PER_MSEC),
+	    dispatch_get_main_queue(), ^{
+		void (*present)(void);
+
+		if (press != power_hold_press || !lock_button_held()) {
+			return;
+		}
+		present = (void (*)(void))dlsym(RTLD_DEFAULT, "SBSPresentPowerDownUI");
+		if (present == NULL) {
+			say("hakios: SpringBoard: the side button held for 2 s, but SBSPresentPowerDownUI is not there\n");
+			return;
+		}
+		say("hakios: SpringBoard: the side button held for 2 s: the power-off slider\n");
+		/* a request to SpringBoard's own server, which answers on this (the main) thread: sent from another */
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ present(); });
+	});
+}
+
+static void
+power_hold_watch(void)
+{
+	static int token = NOTIFY_TOKEN_INVALID;
+
+	if (!power_hold_wanted() || token != NOTIFY_TOKEN_INVALID) {
+		return;
+	}
+	if (notify_register_dispatch("com.hakios.button.lock", &token, dispatch_get_main_queue(), ^(int t) {
+		uint64_t state = 0;
+
+		if (notify_get_state(t, &state) == NOTIFY_STATUS_OK && state == 2) {
+			power_hold_begin();
+		} else {
+			power_hold_press++;     /* let go before two seconds: no slider */
+		}
+	}) != NOTIFY_STATUS_OK) {
+		token = NOTIFY_TOKEN_INVALID;
+		say("hakios: SpringBoard: the side button's two-second hold is not watched\n");
+	}
+}
+
 static void
 lock_long_press(id self, SEL selector, id recognizer)
 {
@@ -1153,6 +1228,9 @@ lock_long_press(id self, SEL selector, id recognizer)
 			dropping = false;
 		}
 		return;
+	}
+	if (power_hold_wanted()) {
+		return;         /* the hold is power_hold_watch's; Siri does not run here */
 	}
 	original_lock_long_press(self, selector, recognizer);
 }
@@ -2625,6 +2703,7 @@ hakios_springboard_init(void)
 	wallpaper_freeze();
 	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
 	    (IMP)lock_long_press);
+	power_hold_watch();
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
 	    0x1c507e0fcUL, (IMP)poster_switcher_allowed);
 	original_switcher_wallpaper_overlay = (void (*)(id, SEL))replace_method("SBAppSwitcherPageView",

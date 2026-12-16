@@ -58,7 +58,7 @@ munch_dsds_level(void)
 {
 	static int cached = -1;
 	if (cached >= 0) return cached;
-	char args[1024] = "";
+	char args[4096] = "";
 	size_t len = sizeof(args) - 1;
 	cached = 0;
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
@@ -83,7 +83,7 @@ munch_dsds_enabled(void)
 static bool
 d22_hook_enabled(void)
 {
-	char args[1024] = "";
+	char args[4096] = "";
 	size_t len = sizeof(args) - 1;
 
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {

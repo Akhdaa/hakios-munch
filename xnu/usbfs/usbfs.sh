@@ -54,6 +54,7 @@ apple_fs() {
 
     if [[ "$command" == put ]]; then
         if [[ -s "$here/$fs.patch" ]]; then
+            echo "Applying $here/$fs.patch"
             patch -s -d "$work" -p1 --batch --forward < "$here/$fs.patch"
         fi
         if [[ -e "$dest" ]]; then

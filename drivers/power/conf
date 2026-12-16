@@ -10,7 +10,9 @@ driver BATTERY
 
 driver CPUFREQ
 	file    bsd/dev/hakios.cpufreq.c
-	help    the clock of the cores the kernel runs on (cpufreq=1), and the memory bus's votes (ddr=)
+	file    bsd/dev/hakios.sleep_census.c
+	help    the clock of the cores the kernel runs on (cpufreq=1), and the memory bus's votes (ddr=);
+	help    with it, the SoC's sleep census (sleep_census=1, read only; alioth fb23c36)
 
 driver THERMAL
 	file    bsd/dev/hakios.thermal.c

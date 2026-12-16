@@ -72,13 +72,19 @@ images:
 	@NO_GL="$(NO_GL)" sh tools/images-guard.sh "$(IMAGE_OPTS)"
 	$(IMAGE_OPTS) userland/build.sh
 
-kernel:
+.PHONY: kernel-sources
+kernel-sources:
 	[ -d xnu-src/xnu-8796.121.2 ] || xnu/apply.sh
-	[ -e xnu-deps/host/bin/ld64 ] || xnu-deps/setup.sh
 	@if [ "$(DEVICE)" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' .config 2>/dev/null; then \
 		cd xnu-src/xnu-8796.121.2 && { patch_file="$(CURDIR)/xnu/munch-files.patch"; \
-			git apply --reverse --check "$$patch_file" 2>/dev/null || git apply "$$patch_file"; }; \
+			echo "Checking $$patch_file"; \
+			if [ "$(FRESH_PATCH_CHECK)" = 1 ] || ! git apply --reverse --check "$$patch_file" 2>/dev/null; then \
+				git apply "$$patch_file"; \
+			fi; }; \
 	fi
+
+kernel: kernel-sources
+	[ -e xnu-deps/host/bin/ld64 ] || xnu-deps/setup.sh
 	tools/make-kernel.sh -j$(JOBS)
 
 loader:

@@ -10,7 +10,9 @@
 #
 # usage: assemble.sh [OUT_DIR]           (default: ios-munch beside the kit)
 #   ADB=...            the adb to use (on WSL the kit fetches Google's Windows platform tools and uses their adb.exe)
-#   IPSW=FILE          an iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw you already have
+#   IPSW=FILE          an iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw you already have (a Windows path works too;
+#                      on Windows, drop the file on assemble.bat; without it the script asks, and a file dragged
+#                      into the window is taken)
 #   SSID=... PSK=...   the Wi-Fi network, instead of being asked
 #   WIFI_SETUP=preconfigured (default) reuse or ask for a boot-time network. An empty name selects Settings.
 #   WIFI_SETUP=settings      choose the network in Settings and omit any saved password from this package.
@@ -23,7 +25,7 @@
 #   SYSTEM_CHECK=1/0   include the System Check IPA (default 1; asked when run in a terminal)
 #   SENSORS=1/0        include SLPI firmware and calibration for working sensors (default 1; asked in a terminal)
 #   PERSIST_IMG=FILE   with SENSORS=1, take calibration from an offline dump of your persist partition
-#   CELLULAR=1/0       SIM, signal, SMS and calls (munch_cell=1). Reads your phone's modem EFS partitions (read only)
+#   CELLULAR=1/0       SIM, signal, SMS and calls (munch_cell=1, iOS's own CommCenter, data in the kernel). Reads your phone's modem EFS partitions (read only)
 #                      into fw-efs: it holds your IMEI, so the package stays private (default 1; asked in a terminal)
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
 #   BT_AUDIO=0        leave out the stock Bluetooth audio plug-in
@@ -92,6 +94,32 @@ for old in "${old_kits[@]}"; do
 		echo "Reusing the firmware of $old (groups it lacks are pulled from the phone)"
 	fi
 done
+
+# An IPSW the user already has: IPSW=FILE (a Windows path such as D:\Downloads\....ipsw works too, assemble.bat passes
+# a file dropped on it this way), or, asked here when none is beside this kit or an older one, dragged into the window.
+ipsw_path() {
+	local p=${1//\"/}; p=${p//\'/}
+	p=${p#"${p%%[![:space:]]*}"}; p=${p%"${p##*[![:space:]]}"}
+	case "$p" in [A-Za-z]:\\*|\\\\*) wslpath -u "$p" 2>/dev/null || printf '%s' "$p" ;; *) printf '%s' "$p" ;; esac
+}
+if [ -n "${IPSW:-}" ]; then
+	IPSW=$(ipsw_path "$IPSW")
+	[ -f "$IPSW" ] || die "IPSW=$IPSW: no such file"
+elif [ "$(stat -c %s "$KIT/$IPSW_NAME" 2>/dev/null)" != 6165698198 ] && [ -z "${SYSIMAGE_FROM:-}" ] &&
+     [ ! -f "$ROOT/sysimage/.done-rootfs" ] && [ -t 0 ]; then
+	printf '\n%s\n%s\n' "iOS 16.5 IPSW ($IPSW_NAME, 6.2 GB):" \
+		"  already have it? Drag the file into this window and press Enter. Or just press Enter to download it from Apple."
+	read -r -p "  > " answer || answer=
+	if [ -n "$answer" ]; then
+		IPSW=$(ipsw_path "$answer")
+		if [ "$(stat -c %s "$IPSW" 2>/dev/null)" = 6165698198 ]; then
+			echo "Using $IPSW"
+		else
+			echo "  $IPSW is not the 6 165 698 198-byte iOS 16.5 IPSW: downloading it instead."
+			IPSW=
+		fi
+	fi
+fi
 
 backup_warning="They hold this phone's identity (IMEI, addresses, calibration): keep them private."
 
@@ -524,8 +552,12 @@ done
 args="loader_return_after=86400 epoch=$(date +%s) wifi_mac=$mac ${panel_arg}fb_backlight=1${line} sb_delay=8"
 # run156's tested user-space set: smoother Metal completion, proximity, NFC reader
 args="$args metal_wait_qos=1 prox=1 nfc=2"
+# The userland below is always built with WEATHER=1; its Open-Meteo adapter only starts with weather_standin=1
+args="$args weather_standin=1"
 if [ "$CELLULAR" = 1 ]; then
-	args="$args munch_cell=1"
+	# iOS's own CommCenter for the SIM, signal and Settings' Cellular page; the kernel keeps the LTE data bearer
+	# (stock CommCenter never starts it on the X55), as the maintainer's tested line runs
+	args="$args munch_cell=1 munch_commcenter=1 munch_cc_kernel_data=1"
 fi
 sensors_status=off
 if [ "$SENSORS" = 1 ]; then
@@ -639,7 +671,7 @@ cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
-for launcher in boot-ios.ps1 apps-push.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
+for launcher in boot-ios.ps1 apps-push.ps1 get-log.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
 	dsu-status.bat remove-dsu.bat \
 	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
 	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"

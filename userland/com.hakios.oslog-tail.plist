@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- MUNCH_OSLOG_APPS=1 (build.sh): the os_log of Safari, WebKit and the media daemons on the console
+     (src/munch_oslog_tail.m; boot-args munch_oslog=0, munch_oslog_procs=, munch_oslog_rate=) -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.hakios.oslog-tail</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/munch_oslog_tail</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+</dict>
+</plist>

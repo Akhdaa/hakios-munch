@@ -2602,7 +2602,7 @@ index e26a1d70f470..f91095c98d26 100644
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs();
 diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
-index 18ef2f02122f..d18e1a950cdc 100644
+index 18ef2f0..5214123 100644
 --- a/osfmk/arm/io_map.c
 +++ b/osfmk/arm/io_map.c
 @@ -62,7 +62,13 @@
@@ -2620,6 +2620,24 @@ index 18ef2f02122f..d18e1a950cdc 100644
  
  __startup_data static struct mach_vm_range io_range;
  static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
+@@ -80,6 +86,17 @@ io_map_init(void)
+ }
+ STARTUP(KMEM, STARTUP_RANK_LAST, io_map_init);
+ 
++/*
++ * (ported from xiongnemo/hakios-alioth, devices/redmi-k40/xnu-device.patch) the room left in the window above: a driver
++ * that maps many blocks only to read them (bsd/dev/hakios.sleep_census.c) asks first, as a full window is a panic.
++ */
++uint64_t umi_camera_iomap_free(void);
++uint64_t
++umi_camera_iomap_free(void)
++{
++	return io_submap && io_submap->size < IO_MAP_SIZE ? IO_MAP_SIZE - io_submap->size : 0;
++}
++
+ /*
+  * Allocate and map memory for devices that may need to be mapped before
+  * Mach VM is running. Allows caller to specify mapping protection
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
 index 39daaf8..d0a8bd7 100644
 --- a/osfmk/arm/model_dep.c
@@ -3933,7 +3951,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 index c94c0eb..ea731cb 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -187,13 +187,117 @@ gotit:
+@@ -187,13 +187,118 @@ gotit:
  	return arg_found;
  }
  

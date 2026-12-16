@@ -38,7 +38,6 @@ on the Adreno 642L, at 100 to 104 frames a second in page swipes on a 120 Hz pan
 | [Metal plan](metal-plan.md) | how it got here, step by step |
 | [The shader compiler](air.md), [its report](air-report.md) | Apple's shader bitcode into the Adreno's code |
 | [Metal, why and where the wall is](ru/metal.md) | the first analysis, in Russian |
-| [Development notes](ru/notes.md) | the old README, whole: the history of the work, in Russian |
 | [Devices](devices/index.md) | how far each part works, device by device: [redwood](devices/redwood.md), [QEMU](devices/qemu.md) |
 | [Cellular](cellular.md) | the modem's bring-up ([in Russian](ru/cellular.md)) |
 | [Driver reviews](driver-review/README.md) | each driver read for what it does and what was and was not verified |

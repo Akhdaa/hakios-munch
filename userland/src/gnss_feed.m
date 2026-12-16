@@ -497,17 +497,17 @@ main(int argc, char **argv)
 			return 64;
 		}
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-		    boot_arg_number(args, "munch_modem_loc=") == 0) {
+		    munch_cell_number(args, "munch_modem_loc=") == 0) {
 			return 0;
 		}
 		/* gnss_seed_auth=S  Enables the RAM-only seed and waits up to S seconds for Location Services (default 0). */
-		unsigned seed_wait = boot_arg_number(args, "gnss_seed_auth=");
+		unsigned seed_wait = munch_cell_number(args, "gnss_seed_auth=");
 		seed_wait = seed_wait > 120 ? 120 : seed_wait;
 		/* gnss_seed_for=N  Caps Wi-Fi updates at N seconds (default 120), or 20 s after the first accepted seed. */
 		unsigned seed_for = boot_arg_number_default(args, "gnss_seed_for=", 120);
 		/* gnss_still=N  Caps delivery to one fix every N seconds while stationary. */
 		unsigned still = boot_arg_number(args, "gnss_still=");
-		BOOL assist = boot_arg_number(args, "munch_modem_assist=") != 0;
+		BOOL assist = munch_cell_number(args, "munch_modem_assist=") != 0;
 		signal(SIGTERM, stop_signal);
 		signal(SIGINT, stop_signal);
 		Class cls = NSClassFromString(@"CLSimulationManager");

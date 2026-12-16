@@ -4552,13 +4552,105 @@ publishDisplayNode(void)
  * service of this class to appear before it looks for a GPU at all (once per process). An
  * accelerator without the properties that name its Metal and OpenGL ES drivers is passed
  * over by both, which leaves CoreAnimation with its software renderer, as before.
+ *
+ * (2026-12-13, ported from xiongnemo/hakios-alioth 678f84d) Boot-arg metal_plugin=1 (off by default): the accelerator
+ * names the port's Metal plug-in, so that Apple's own Metal finds the port's driver by itself
+ * (MTLCreateSystemDefaultDevice -> MTLRegisterDevices -> getMetalPluginClassForService, 20F66): MetalPluginName
+ * "AliothMetal" is /System/Library/Extensions/AliothMetal.bundle (a link to /redwood/lib/AliothMetal.bundle),
+ * MetalPluginClassName "AliothMetalPlugin" its class, which decides in each process whether it is given the device
+ * (userland src/alioth_metal_plugin.m). Both are strings -- Metal drops anything else -- and set before
+ * registerService(): a process asks once, at its first call, and keeps the answer. Never the OpenGL ES keys, and only
+ * this one service names a plug-in (two devices would abort MTLCreateSystemDefaultDevice). munch: metal_driver=hakios
+ * (HakiosMetal) wins when both are asked for.
+ * backboardd is never told: a read of either name by backboardd finds nothing (copyProperty below -- every read of one
+ * property from user space comes through it), so its CoreAnimation finds no Metal device and composites with OpenGL
+ * ES, as before. A read of the whole table (ioreg) still shows the names; Metal does not read it that way.
+ * Nor SpringBoard, unless the boot-arg metal_procs= names it.
  */
+static TUNABLE(uint32_t, gMetalPlugin, "metal_plugin", 0);
+static bool gMetalPluginSpringBoard;    /* metal_procs= names SpringBoard: its reads are answered (publishAccelerator) */
+static bool gMetalPluginNamed;          /* this boot's accelerator names AliothMetal (not HakiosMetal) */
+
+#define kAliothMetalPluginName          "AliothMetal"
+#define kAliothMetalPluginClassName     "AliothMetalPlugin"
+
 class IOAcceleratorES : public IOService
 {
 	OSDeclareDefaultStructors(IOAcceleratorES);
+
+public:
+	using IOService::copyProperty;
+	virtual OSPtr<OSObject> copyProperty(const char * aKey) const APPLE_KEXT_OVERRIDE;
+	virtual OSPtr<OSObject> copyProperty(const OSString * aKey) const APPLE_KEXT_OVERRIDE;
+	virtual OSPtr<OSObject> copyProperty(const OSSymbol * aKey) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+
+/* whether `key` is one of the plug-in's two names and the process asking is backboardd (or SpringBoard, not named) */
+static bool
+acceleratorHidesKey(const char * key)
+{
+	char procname[32] = "";
+
+	if (!gMetalPluginNamed || key == NULL ||
+	    (strcmp(key, "MetalPluginName") != 0 && strcmp(key, "MetalPluginClassName") != 0)) {
+		return false;
+	}
+	proc_selfname(procname, sizeof(procname));
+	return strcmp(procname, "backboardd") == 0 || (strcmp(procname, "SpringBoard") == 0 && !gMetalPluginSpringBoard);
+}
+
+/* whether `name` is one of the comma-separated entries of `list` */
+static bool
+acceleratorNameListed(const char * list, const char * name)
+{
+	size_t n = strlen(name);
+	const char * p = list;
+
+	while (*p != '\0') {
+		size_t len = 0;
+
+		while (p[len] != '\0' && p[len] != ',') {
+			len++;
+		}
+		if (len == n && strncmp(p, name, n) == 0) {
+			return true;
+		}
+		p += len;
+		if (*p == ',') {
+			p++;
+		}
+	}
+	return false;
+}
+
+OSPtr<OSObject>
+IOAcceleratorES::copyProperty(const char * aKey) const
+{
+	if (acceleratorHidesKey(aKey)) {
+		return nullptr;
+	}
+	return IOService::copyProperty(aKey);
+}
+
+OSPtr<OSObject>
+IOAcceleratorES::copyProperty(const OSString * aKey) const
+{
+	if (aKey != NULL && acceleratorHidesKey(aKey->getCStringNoCopy())) {
+		return nullptr;
+	}
+	return IOService::copyProperty(aKey);
+}
+
+OSPtr<OSObject>
+IOAcceleratorES::copyProperty(const OSSymbol * aKey) const
+{
+	if (aKey != NULL && acceleratorHidesKey(aKey->getCStringNoCopy())) {
+		return nullptr;
+	}
+	return IOService::copyProperty(aKey);
+}
 
 static void
 publishAccelerator(IOService * provider)
@@ -4580,6 +4672,18 @@ publishAccelerator(IOService * provider)
 			accelerator->setProperty("MetalPluginName", "HakiosMetal");
 			accelerator->setProperty("MetalPluginClassName", "HakiosMetalDevice");
 			IOLog("MiniIOMobileFramebuffer: metal=%u: the accelerator names HakiosMetal as its Metal plug-in\n", metal);
+		} else if (gMetalPlugin == 1) {
+			char procs[256] = "";
+
+			if (PE_parse_boot_argn("metal_procs", procs, sizeof(procs))) {
+				gMetalPluginSpringBoard = acceleratorNameListed(procs, "SpringBoard");
+			}
+			accelerator->setProperty("MetalPluginName", kAliothMetalPluginName);
+			accelerator->setProperty("MetalPluginClassName", kAliothMetalPluginClassName);
+			gMetalPluginNamed = true;
+			IOLog("MiniIOMobileFramebuffer: metal_plugin=1: the accelerator names the Metal plug-in %s (class %s), "
+			    "not to backboardd%s\n", kAliothMetalPluginName, kAliothMetalPluginClassName,
+			    gMetalPluginSpringBoard ? "" : " nor SpringBoard");
 		}
 		accelerator->registerService();
 	}

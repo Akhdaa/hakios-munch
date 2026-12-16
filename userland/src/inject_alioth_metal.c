@@ -27,13 +27,13 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "metal_allow.h"
+
 #define METAL_FRAMEWORK "/System/Library/Frameworks/Metal.framework/Metal"
-#define METAL_DRIVER "/redwood/lib/libhakios.metal.dylib"
-#define METAL_APPS_FILE "/redwood/etc/metal-apps"
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
-static char args[1024];
+static char args[4096];        /* kern.bootargs reaches 1023 characters with munch_cell=1 */
 
 static const char *
 boot_arg(const char *name)
@@ -78,116 +78,8 @@ alioth_enabled(void)
 	return errno == 0 && value != 0 && end != level && (*end == '\0' || *end == ' ' || *end == '\t');
 }
 
-static bool
-metal_listed(const char *want, const char *list, char separator)
-{
-	size_t n = strlen(want);
-
-	for (const char *p = list; *p != '\0';) {
-		const char *end = strchr(p, separator);
-		size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
-
-		while (len != 0 && (*p == ' ' || *p == '\t')) {
-			p++;
-			len--;
-		}
-		while (len != 0 && strchr(" \t\r\n", p[len - 1]) != NULL) {
-			len--;
-		}
-		if (len == n && strncmp(p, want, n) == 0) {
-			return true;
-		}
-		if (end == NULL) {
-			break;
-		}
-		p = end + 1;
-	}
-	return false;
-}
-
-static bool
-installed_app(char path[PATH_MAX])
-{
-	static const char containers[] = "/private/var/containers/Bundle/Application/";
-	static const char legacy[] = "/private/var/mobile/Containers/Bundle/Application/";
-	char executable[PATH_MAX];
-	uint32_t size = sizeof(executable);
-	const char *slash;
-
-	if (_NSGetExecutablePath(executable, &size) != 0 || realpath(executable, path) == NULL) {
-		return false;
-	}
-	/*
-	 * System Check is the one app the image puts under /Applications (alioth installs it as an IPA, into a container):
-	 * its Metal tab only means something with the device apps get. metal.device failed and metal.compute was skipped.
-	 */
-	if (strncmp(path, "/Applications/SystemCheck.app/", sizeof("/Applications/SystemCheck.app/") - 1) == 0) {
-		return true;
-	}
-	if (strncmp(path, containers, sizeof(containers) - 1) != 0 &&
-	    strncmp(path, legacy, sizeof(legacy) - 1) != 0) {
-		return false;
-	}
-	slash = strrchr(path, '/');
-	return slash != NULL && slash - path >= 4 && strncmp(slash - 4, ".app", 4) == 0 &&
-	    strstr(path, ".appex/") == NULL;
-}
-
-static bool
-metal_allowed(const char *path, const char *bundle_id)
-{
-	char apps[sizeof(args)] = "*";
-	char file[4096] = "";
-	char refused[257];
-	const char *value = boot_arg("metal_apps");
-	int fd = open(METAL_APPS_FILE, O_RDONLY | O_CLOEXEC);
-
-	if (value != NULL) {
-		size_t length = strcspn(value, " \t");
-
-		memcpy(apps, value, length);
-		apps[length] = '\0';
-	}
-	if (fd >= 0) {
-		ssize_t got = read(fd, file, sizeof(file) - 1);
-
-		if (got > 0) {
-			file[got] = '\0';
-		}
-		close(fd);
-	}
-	snprintf(refused, sizeof(refused), "-%s", bundle_id);
-	if (metal_listed(refused, apps, ',') || metal_listed(refused, file, '\n')) {
-		return false;
-	}
-	if (metal_listed("*", apps, ',') || metal_listed("*", file, '\n') ||
-	    metal_listed(bundle_id, apps, ',') || metal_listed(bundle_id, file, '\n')) {
-		return true;
-	}
-	if (arg_equals(boot_arg("metal_flutter"), "1")) {
-		char framework[PATH_MAX];
-		const char *slash = strrchr(path, '/');
-		int n = snprintf(framework, sizeof(framework), "%.*s/Frameworks/Flutter.framework/Flutter",
-		    (int)(slash - path), path);
-
-		return n > 0 && (size_t)n < sizeof(framework) && access(framework, F_OK) == 0;
-	}
-	return false;
-}
-
-static bool
-application_id(char *bundle_id, CFIndex length)
-{
-	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW);
-	CFBundleRef (*main_bundle)(void) = cf ? dlsym(cf, "CFBundleGetMainBundle") : NULL;
-	CFStringRef (*identifier)(CFBundleRef) = cf ? dlsym(cf, "CFBundleGetIdentifier") : NULL;
-	Boolean (*get_string)(CFStringRef, char *, CFIndex, CFStringEncoding) = cf ? dlsym(cf, "CFStringGetCString") : NULL;
-	CFBundleRef bundle = main_bundle ? main_bundle() : NULL;
-	CFStringRef value = bundle && identifier ? identifier(bundle) : NULL;
-
-	return value != NULL && get_string != NULL && get_string(value, bundle_id, length, kCFStringEncodingUTF8);
-}
-
+/* (2026-12-13, alioth 678f84d) metal_listed, installed_app, metal_allowed and application_id moved, unchanged, into
+ * metal_allow.h, which the Metal plug-in (src/alioth_metal_plugin.m, boot-arg metal_plugin=1) shares */
 typedef id (*default_device_fn)(void);
 typedef void (*add_device_fn)(id);
 
@@ -263,17 +155,17 @@ register_alioth_metal(void)
 	}
 	bool mrui = getprogname() != NULL && strcmp(getprogname(), "MediaRemoteUI") == 0;
 
-	if (mrui ? !arg_equals(boot_arg("mrui_metal"), "1") : !installed_app(path)) {
+	if (mrui ? !arg_equals(boot_arg("mrui_metal"), "1") : !metal_installed_app(path)) {
 		return;
 	}
 	release_selector = sel_registerName("release");
-	if (!application_id(bundle_id, sizeof(bundle_id))) {
+	if (!metal_application_id(bundle_id, sizeof(bundle_id))) {
 		say(getprogname(), "no bundle identifier", "");
 		return;
 	}
 	if (mrui) {
 		say(bundle_id, "mrui_metal=1, enabling MediaRemoteUI Metal experiment", "");
-	} else if (!metal_allowed(path, bundle_id)) {
+	} else if (!metal_allowed(args, path, bundle_id)) {
 		say(bundle_id, "excluded by the app allow-list", "");
 		return;
 	}

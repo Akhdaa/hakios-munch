@@ -1002,4 +1002,8 @@ hakios_input_init(void)
 		hakios_slpi_init();     /* (slpi=1: the POCO F4's sensor DSP, devices/munch/drivers/sensors) */
 	}
 	hakios_mpss_init();
+	{
+		extern void hakios_sleep_census_init(void);
+		hakios_sleep_census_init();     /* (sleep_census=1: the SoC's sleep counters, read only, hakios.sleep_census.c) */
+	}
 }

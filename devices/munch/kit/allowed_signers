@@ -1,0 +1,2 @@
+# The public key that signs the kit's SHA256SUMS (tools/sign-kit.sh): one line "munch-kit ssh-ed25519 AAAA...".
+# Empty until the maintainer adds theirs.

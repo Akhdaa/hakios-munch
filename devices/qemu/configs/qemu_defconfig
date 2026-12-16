@@ -28,3 +28,16 @@ CONFIG_DEVICE="qemu"
 # CONFIG_HAKIOS_BT is not set
 # CONFIG_HAKIOS_QMI is not set
 # CONFIG_HAKIOS_MODEM is not set
+# munch's own drivers (devices/munch/drivers): a phone's, left out of the virtual machine's kernel
+# CONFIG_HAKIOS_MUNCH_AMP is not set
+# CONFIG_HAKIOS_MUNCH_BATTERY is not set
+# CONFIG_HAKIOS_MUNCH_BT is not set
+# CONFIG_HAKIOS_MUNCH_CAMERA is not set
+# CONFIG_HAKIOS_MUNCH_MODEM is not set
+# CONFIG_HAKIOS_MUNCH_PANEL is not set
+# CONFIG_HAKIOS_MUNCH_RPMH is not set
+# CONFIG_HAKIOS_MUNCH_SLPI is not set
+# CONFIG_HAKIOS_MUNCH_SPEAKER is not set
+# CONFIG_HAKIOS_MUNCH_TORCH is not set
+# CONFIG_HAKIOS_MUNCH_TOUCH is not set
+# CONFIG_HAKIOS_MUNCH_WIFI is not set

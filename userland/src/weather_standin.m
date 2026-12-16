@@ -6,7 +6,29 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "gnss_bootargs.h"
+
+/* One console line per event; coordinates are never printed. */
+static void
+report(const char *format, ...)
+{
+	char line[256];
+	va_list ap;
+	int console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	dprintf(console >= 0 ? console : STDERR_FILENO, "hakios-weather: %s: %s\n", getprogname(), line);
+	if (console >= 0) {
+		close(console);
+	}
+}
 
 static NSString *
 condition(NSInteger wmo)
@@ -26,6 +48,40 @@ condition(NSInteger wmo)
 	case 95: case 96: case 99: return @"Thunderstorms";
 	default: return @"Cloudy";
 	}
+}
+
+/* WeatherKit's precipitation type for a WMO code; every hour and day must carry one (the mapping of
+ * printlndarling/hakios-thyme tools/weather-sample.py). */
+static NSString *
+precipitation_type(NSInteger wmo)
+{
+	switch (wmo) {
+	case 71: case 73: case 75: case 77: case 85: case 86: return @"snow";
+	case 56: case 57: case 66: case 67: return @"sleet";
+	case 96: case 99: return @"hail";
+	case 51: case 53: case 55: case 61: case 63: case 65: case 80: case 81: case 82: case 95: return @"rain";
+	default: return @"clear";
+	}
+}
+
+/*
+ * The day's moon phase, which the app requires: the age in the mean synodic
+ * month counted from the new moon of 2000-01-06 18:14 UTC, rounded to the
+ * nearest of WeatherKit's eight phases.
+ */
+static NSString *
+moon_phase(double when)
+{
+	static NSString *const phases[] = {
+		@"new", @"waxingCrescent", @"firstQuarter", @"waxingGibbous",
+		@"full", @"waningGibbous", @"thirdQuarter", @"waningCrescent"
+	};
+	const double month = 29.530588853;
+	double age = fmod((when - 947182440.0) / 86400.0, month);
+	if (age < 0) {
+		age += month;
+	}
+	return phases[(NSUInteger)floor(age / month * 8 + 0.5) % 8];
 }
 
 static NSNumber *
@@ -56,6 +112,7 @@ weather_hour(NSDictionary *hour, NSUInteger i, NSString *start)
 		@"humidity": @(value(hour, @"relative_humidity_2m", i) / 100),
 		@"precipitationAmount": @(value(hour, @"precipitation", i)),
 		@"precipitationChance": @(value(hour, @"precipitation_probability", i) / 100),
+		@"precipitationType": precipitation_type([sample(hour, @"weather_code", i) integerValue]),
 		@"temperature": sample(hour, @"temperature_2m", i),
 		@"temperatureApparent": @(value(hour, @"apparent_temperature", i)),
 		@"uvIndex": @((NSInteger)lround(value(hour, @"uv_index", i))),
@@ -117,7 +174,9 @@ weather_model(NSDictionary *forecast, double lat, double lon)
 			continue;
 		}
 		NSString *start = [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:time.doubleValue]];
-		NSString *code = condition([sample(daily, @"weather_code", i) integerValue]);
+		NSInteger wmo = [sample(daily, @"weather_code", i) integerValue];
+		NSString *code = condition(wmo), *type = precipitation_type(wmo);
+		NSNumber *direction = @([sample(daily, @"wind_direction_10m_dominant", i) integerValue]);
 		NSNumber *chance = @(value(daily, @"precipitation_probability_max", i) / 100);
 		double cloud = 0, humidity = 0;
 		unsigned samples = 0;
@@ -134,16 +193,31 @@ weather_model(NSDictionary *forecast, double lat, double lon)
 			}
 		}
 		NSDictionary *dayPart = @{
+			@"forecastStart": [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:time.doubleValue + 7 * 3600]],
+			@"forecastEnd": [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:time.doubleValue + 19 * 3600]],
 			@"cloudCover": @(samples != 0 ? cloud / samples / 100 : 0), @"conditionCode": code,
 			@"humidity": @(samples != 0 ? humidity / samples / 100 : 0), @"precipitationChance": chance,
-			@"windSpeed": @(value(daily, @"wind_speed_10m_max", i))
+			@"precipitationType": type, @"precipitationAmount": @(value(daily, @"precipitation_sum", i)),
+			@"snowfallAmount": @(value(daily, @"snowfall_sum", i) * 10),
+			@"windSpeed": @(value(daily, @"wind_speed_10m_max", i)), @"windDirection": direction
 		};
-		[days addObject:@{
+		NSMutableDictionary *day = [@{
 			@"forecastStart": start, @"temperatureMax": max, @"temperatureMin": min, @"conditionCode": code,
 			@"maxUvIndex": @((NSInteger)lround(value(daily, @"uv_index_max", i))),
 			@"precipitationAmount": @(value(daily, @"precipitation_sum", i)), @"precipitationChance": chance,
-			@"snowfallAmount": @(value(daily, @"snowfall_sum", i) * 10), @"daytimeForecast": dayPart
-		}];
+			@"precipitationType": type, @"moonPhase": moon_phase(time.doubleValue + 43200),
+			@"snowfallAmount": @(value(daily, @"snowfall_sum", i) * 10), @"daytimeForecast": dayPart,
+			@"windSpeedMax": @(value(daily, @"wind_speed_10m_max", i)),
+			@"windGustSpeedMax": @(value(daily, @"wind_gusts_10m_max", i)), @"windDirection": direction
+		} mutableCopy];
+		/* Open-Meteo has no sunrise or sunset on polar days and nights. */
+		for (NSString *event in @[@"sunrise", @"sunset"]) {
+			NSNumber *moment = sample(daily, event, i);
+			if (moment != nil && moment.doubleValue > 0) {
+				day[event] = [iso stringFromDate:[NSDate dateWithTimeIntervalSince1970:moment.doubleValue]];
+			}
+		}
+		[days addObject:day];
 	}
 	if (days.count == 0) {
 		return nil;
@@ -151,7 +225,7 @@ weather_model(NSDictionary *forecast, double lat, double lon)
 	NSMutableDictionary *current = [hours[0] mutableCopy];
 	current[@"metadata"] = metadata;
 	current[@"asOf"] = current[@"forecastStart"];
-	[current removeObjectsForKeys:@[@"forecastStart", @"precipitationAmount", @"precipitationChance"]];
+	[current removeObjectsForKeys:@[@"forecastStart", @"precipitationAmount", @"precipitationChance", @"precipitationType"]];
 	current[@"precipitationIntensity"] = @(value(hour, @"precipitation", first));
 	for (NSNumber *window in @[@1, @6, @24]) {
 		NSString *period = [NSString stringWithFormat:@"%@h", window];
@@ -161,7 +235,7 @@ weather_model(NSDictionary *forecast, double lat, double lon)
 	}
 	current[@"temperatureTodayMax"] = days[0][@"temperatureMax"];
 	current[@"temperatureTodayMin"] = days[0][@"temperatureMin"];
-	NSString *date = [iso stringFromDate:now];
+	NSString *date = [iso stringFromDate:now], *hour_end = [iso stringFromDate:[now dateByAddingTimeInterval:3600]];
 	NSString *precipitation = value(hour, @"snowfall", first) > 0 ? @"snow" :
 	    value(hour, @"precipitation", first) > 0 ? @"rain" : @"clear";
 	return @{
@@ -172,10 +246,15 @@ weather_model(NSDictionary *forecast, double lat, double lon)
 		@"weatherAlerts": @{@"metadata": metadata, @"alerts": @[]},
 		@"weatherChange": @{@"metadata": metadata, @"changes": @[]},
 		@"airQuality": @{@"metadata": metadata},
-		@"appLocationConfig": @{@"metadata": metadata},
+		/* WeatherDaemon's AppLocationConfig: the report-an-issue tip is placed afterDailyForecast, beforeFooter or hidden. */
+		@"appLocationConfig": @{@"metadata": metadata, @"expireTime": metadata[@"expireTime"],
+		    @"reportAnIssue": @{@"position": @"hidden", @"minDaysSinceInteraction": @0}},
+		/* The next-hour summary is an array of periods. */
 		@"forecastNextHour": @{@"metadata": metadata, @"condition": @[], @"minutes": @[],
-		    @"summary": @{@"startTime": date, @"endTime": [iso stringFromDate:[now dateByAddingTimeInterval:3600]],
-		                  @"condition": precipitation}},
+		    @"forecastStart": date, @"forecastEnd": hour_end,
+		    @"summary": @[@{@"startTime": date, @"endTime": hour_end, @"condition": precipitation,
+		                    @"precipitationChance": hours[0][@"precipitationChance"],
+		                    @"precipitationIntensity": current[@"precipitationIntensity"]}]},
 	};
 }
 
@@ -214,7 +293,8 @@ forecast_url(double lat, double lon)
 	     "&hourly=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,precipitation_probability,"
 	     "snowfall,weather_code,cloud_cover,visibility,wind_speed_10m,wind_direction_10m,uv_index,is_day"
 	     "&daily=temperature_2m_max,temperature_2m_min,weather_code,uv_index_max,precipitation_sum,"
-	     "precipitation_probability_max,snowfall_sum,wind_speed_10m_max", lat, lon];
+	     "precipitation_probability_max,snowfall_sum,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant,"
+	     "sunrise,sunset", lat, lon];
 	return [NSURL URLWithString:request];
 }
 
@@ -283,10 +363,17 @@ local_token(void)
 	double lat, lon;
 
 	if (weather_host(url.host.lowercaseString) && [url.path isEqualToString:@"/v3/token"]) {
+		report("token served locally");
 		[self reply:local_token() status:200];
 	} else if (weather_host(url.host.lowercaseString) && [url.path hasPrefix:@"/v3/availability/"]) {
+		report("availability served locally");
 		[self reply:@{@"availability": @[@"currentWeather", @"forecastDaily", @"forecastHourly"]} status:200];
 	} else if (weather_host(url.host.lowercaseString) && coordinates(url, &lat, &lon)) {
+		NSString *sets = @"?";
+		for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+			if ([item.name isEqualToString:@"dataSets"]) sets = item.value ?: @"";
+		}
+		report("weather request sent to Open-Meteo (dataSets %s)", sets.UTF8String);
 		NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
 		config.timeoutIntervalForRequest = 15;
 		config.timeoutIntervalForResource = 20;
@@ -308,6 +395,8 @@ local_token(void)
 						model = weather_model(json, lat, lon);
 					}
 				}
+				report("Open-Meteo: HTTP %ld, error %ld, %lu bytes, %s", (long)[(NSHTTPURLResponse *)response statusCode],
+				    (long)error.code, (unsigned long)data.length, model != nil ? "model built" : "no model (502)");
 				[self reply:model ?: @{} status:model != nil ? 200 : 502];
 				@synchronized (self) {
 					[self.upstream finishTasksAndInvalidate];
@@ -318,6 +407,9 @@ local_token(void)
 			[self.task resume];
 		}
 	} else {
+		NSArray *parts = [url.path componentsSeparatedByString:@"/"];
+		report("unhandled request %s /%s/%s: 404", url.host.UTF8String ?: "?",
+		    parts.count > 1 ? [parts[1] UTF8String] : "", parts.count > 2 ? [parts[2] UTF8String] : "");
 		[self reply:@{} status:404];
 	}
 }
@@ -396,6 +488,7 @@ weather_init(void)
 		    sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || boot_arg_number(args, "weather_standin=") != 1) {
 			return;
 		}
+		report("Open-Meteo adapter active");
 		[NSURLProtocol registerClass:HKWeatherProtocol.class];
 		Method create = class_getClassMethod(NSURLSession.class, @selector(sessionWithConfiguration:));
 		Method with_delegate = class_getClassMethod(NSURLSession.class, @selector(sessionWithConfiguration:delegate:delegateQueue:));

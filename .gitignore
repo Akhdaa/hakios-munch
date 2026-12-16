@@ -10,6 +10,14 @@
 !/CONTRIBUTING.md
 !/CHANGELOG.md
 !/ci/
+# GitHub Actions workflows: the repository check and the development kit
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/dev.yml
+!/.github/workflows/check.yml
+!/.github/workflows/kit.yml
 !/configs/
 !/README.uk.md
 !/README.zh.md
@@ -69,6 +77,7 @@ __pycache__/
 !/userland/rc.*
 !/userland/com.hakios.*.plist
 !/userland/org.munch.*.plist
+!/userland/HakiosGNSS.Info.plist
 !/userland/src/
 !/userland/libmini/
 !/userland/var/
@@ -78,6 +87,7 @@ __pycache__/
 
 /sysimage/*
 !/sysimage/unpack.sh
+!/sysimage/fetch.sh
 !/sysimage/*.py
 
 # of xnu-deps only what is ours; setup.sh fetches and builds the rest
@@ -142,8 +152,5 @@ __pycache__/
 /tools/macos-bin/platform-tools
 win-boot/
 /tools/ufs-boot/out/
-
-# the kit is made by the maintainer only
-/tools/make-kit.sh
 
 /munch-backups/

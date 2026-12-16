@@ -11,6 +11,9 @@
 # The log holds things such as your Wi-Fi network's name: look before you share it.
 #
 # usage: fetch-phone-log.bat [-Boots N] [-Phone IP]   (N: the newest N boots, default 2; -Phone: skip the /24 search)
+# The address the phone was last found at is kept in phone-ip.txt and tried first. When the phone is not found it
+# says why: the PC on another network than the phone was, the phone answering but refusing the token (it rebooted
+# since start.bat), or nothing answering.
 param([int]$Boots = 2, [string]$Phone = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'apps-push.ps1')
@@ -34,27 +37,80 @@ if (!(Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
 $token = (Get-Content -LiteralPath $tokenFile -TotalCount 1).Trim()
 if ($token -cnotmatch '^[0-9a-f]{32}$') { Write-Host 'session-token.txt is not a session token.' -ForegroundColor Yellow; exit 1 }
 
+# Which of HOSTS answer as the phone's apps service at all (its greeting), whatever the token: to tell a phone that
+# rebooted (it answers, the token is old) from one that is not there.
+function Find-AppsGreeting($Hosts, [int]$TimeoutMs = 2500) {
+    $tries = @(foreach ($address in $Hosts) {
+        $client = [Net.Sockets.TcpClient]::new()
+        try { @{ Address = $address; Client = $client; Task = $client.ConnectAsync($address, 48620) } } catch { $client.Dispose() }
+    })
+    try {
+        if ($tries.Count) { try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($tries | ForEach-Object { $_.Task }), $TimeoutMs) } catch { } }
+        foreach ($t in $tries) {
+            if ($t.Task.Status -ne 'RanToCompletion') { continue }
+            try {
+                $t.Client.ReceiveTimeout = 1500
+                $r = [IO.StreamReader]::new($t.Client.GetStream(), [Text.Encoding]::UTF8, $false, 256, $true)
+                if ($r.ReadLine() -eq 'hakios-apps 1') { $t.Address }
+            } catch { }
+        }
+    } finally { foreach ($t in $tries) { $t.Client.Dispose() } }
+}
+
+$ipFile = Join-Path $PSScriptRoot 'phone-ip.txt'
+$last = ''
+if (Test-Path -LiteralPath $ipFile -PathType Leaf) {
+    $last = "$(Get-Content -LiteralPath $ipFile -TotalCount 1)".Trim()
+    if ($last -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $last = '' }
+}
+$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+    Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
+$addr = if ($route) {
+    Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1
+}
+$prefix = if ($addr) { $addr.IPAddress.Substring(0, $addr.IPAddress.LastIndexOf('.') + 1) } else { '' }
+
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$found = $null
 if ($Phone) {
     $hosts = @($Phone)
     Write-Host "Connecting to $Phone"
+    $found = Find-AppsPhone $hosts $token $clock 5000
 } else {
-    $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
-    $addr = if ($route) {
-        Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1
+    if (!$addr) {
+        Write-Host 'This PC has no local network address: connect it to the same Wi-Fi as the phone (or give the phone''s with -Phone IP).' -ForegroundColor Yellow
+        exit 1
     }
-    if (!$addr) { Write-Host "No local network address on this PC (give the phone's with -Phone IP)." -ForegroundColor Yellow; exit 1 }
-    $prefix = $addr.IPAddress.Substring(0, $addr.IPAddress.LastIndexOf('.') + 1)
     $hosts = @(1..254 | ForEach-Object { "$prefix$_" } | Where-Object { $_ -ne $addr.IPAddress })
-    Write-Host "Looking for the phone in ${prefix}0/24..."
+    if ($last -and $last.StartsWith($prefix)) {
+        Write-Host "Trying the phone's last address, $last..."
+        $found = Find-AppsPhone @($last) $token $clock 3000
+    }
+    if (!$found) {
+        Write-Host "Looking for the phone in ${prefix}0/24..."
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $found = Find-AppsPhone $hosts $token $clock 5000
+    }
 }
-$clock = [Diagnostics.Stopwatch]::StartNew()
-$found = Find-AppsPhone $hosts $token $clock 5000
 if (!$found) {
-    Write-Host 'The phone was not found or refused the token. Is iOS running and on the same Wi-Fi? Did the phone reboot since start.bat?' -ForegroundColor Yellow
+    $answered = @(Find-AppsGreeting $hosts)
+    if ($answered.Count) {
+        Write-Host ("The phone answered at {0} but refused the session token: it rebooted since start.bat. Boot it again with start.bat;" -f ($answered -join ', ')) -ForegroundColor Yellow
+        Write-Host 'or, if iOS ended and it is back in the loader, connect it by USB and use get-log.bat.' -ForegroundColor Yellow
+    } elseif (!$Phone -and $last -and !$last.StartsWith($prefix)) {
+        Write-Host ("Nothing answered in {0}0/24. The phone was last at {1}: this PC is on another network now. Connect the PC to the phone's Wi-Fi." -f $prefix, $last) -ForegroundColor Yellow
+    } else {
+        Write-Host 'Nothing answered. Is iOS running (not in the loader, not rebooted to Android), on Wi-Fi and not in Airplane Mode,' -ForegroundColor Yellow
+        Write-Host 'and is the PC on the same Wi-Fi? (Some routers keep devices apart: "AP isolation" or a guest network.)' -ForegroundColor Yellow
+    }
     exit 1
 }
+try {
+    $seen = $found.Client.Client.RemoteEndPoint.Address.ToString()
+    if ($seen -ne $last) { Set-Content -LiteralPath $ipFile -Value $seen -Encoding ascii }
+    Write-Host "Found the phone at $seen"
+} catch { }
 $found.Reader.Dispose()       # nothing follows OK until LOGS: the raw stream from here on
 $client = $found.Client
 $stream = $found.Stream

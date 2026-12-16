@@ -18,8 +18,9 @@
 #                      RC=<file>    etc/rc: rc.launchd (default) hands process 1 to the Darwin launchd
 #                                   after init's checks; rc.darwin runs a few Darwin programs and halts
 #                      GNSS=1        stage the X55 GNSS feeder, Location Services helper and locationd job
-#                                    (on by default for munch RAM builds; GNSS=0 leaves it out)
+#                                    (on by default on munch; GNSS=0 leaves them out)
 #                      WIFI_AUTOJOIN=1 build the opt-in saved-network association helper
+#                      MUNCH_OSLOG_APPS=1 Safari's, WebKit's and the media daemons' os_log on the console (munch_oslog_tail)
 #                      INCLUDE_WIFI_NETWORK=0 leave the saved Wi-Fi network out of this RAM image
 #                      WEATHER=1    build the opt-in local WeatherDaemon adapter
 #                      MUNCH_DATA=1 include the Munch mobile data clients
@@ -104,6 +105,7 @@
 #                    That root.apfs is for a flash boot; a RAM boot wants one built without FLASHBOOT=1,
 #                    or launchd will fail to start those few when something asks for them.
 #
+#   KIT_COMPILE_ONLY=1  stop after collecting the signed kit programs, before building disk images
 #   PREBUILT=1       do not compile anything: take our programs from ../prebuilt/userland (this is also
 #                    what happens when the cross toolchain is not set up, see ../xnu-deps/setup.sh);
 #                    the images are then made of them and of the Darwin files alone (python3). What the
@@ -185,7 +187,8 @@ DARWIN_JOBS=${JOBS-"
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
 # The device the image is for: the configuration's, or HAKIOS_DEVICE (a kit has no .config).
 is_munch() { [ "${HAKIOS_DEVICE:-}" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; }
-# munch: GNSS (Location Services on, the X55's GPS) is in every RAM build unless GNSS=0 is given
+# munch: GNSS (Location Services on, the X55's GPS) is on by default: locationd's Mescal signer no longer waits on
+# fairplayd (src/munch_locationd_mescal.c), and the phone got a fix on 2026-12-14. GNSS=0 leaves it out.
 if [ -z "${GNSS+x}" ] && [ -z "$FLASHBOOT" ] && is_munch; then GNSS=1; fi
 if [ "${GNSS:-0}" = 1 ] && [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.locationd[[:space:]]* ]]; then
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.locationd"
@@ -458,12 +461,14 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	    -install_name /redwood/lib/libhakios.munch-commcenter.dylib \
 	    src/munch_commcenter_boot.c src/munch_commcenter_state.m src/munch_commcenter_dsds.c src/munch_commcenter_labels.c \
 	    src/munch_commcenter_trace.m \
+	    src/munch_commcenter_actrace.c \
+	    src/munch_commcenter_ticket.c \
 	    -lMobileGestalt \
 	    -o root/lib/libhakios.munch-commcenter.dylib
 	if [ "${GNSS:-0}" = 1 ]; then
 		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc \
 		    -install_name /redwood/lib/libhakios.munch-locationd.dylib \
-		    -o root/lib/libhakios.munch-locationd.dylib src/munch_locationd.m
+		    -o root/lib/libhakios.munch-locationd.dylib src/munch_locationd.m src/munch_locationd_mescal.c
 	fi
 	$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror \
 	    -o root/bin/munch_abm_log src/munch_abm_log.c
@@ -529,7 +534,9 @@ if [ "$USB_IPHONE" = 1 ]; then
 fi
 # APPLEID=1: Apple ID, iCloud and App Store sign-in without a Secure Enclave (src/appleid/: buhuo666/xiaomi-pad5-nabu-ipad-os's
 # common mainline, MIT), with the on-device anisette service src/munch_anisetted.mm (nx789j-hakios-ios26's redwood_anisetted,
-# MPL-2.0) over apple-auth and mbedTLS (tools/mk-appleid-deps.sh; FairPlay left out: MUNCH_FAIRPLAY=0)
+# MPL-2.0) over apple-auth and mbedTLS (tools/mk-appleid-deps.sh). The service's FairPlay endpoints and decrypt worker are
+# built in by default (MUNCH_FAIRPLAY=1; MUNCH_FAIRPLAY=0 leaves them out). The fairplayd stand-in is always built here,
+# and sapd is staged when SAPD_DIR (or $HOME/hakios-build/sapd) holds it.
 if [ "${APPLEID:-0}" = 1 ]; then
 	if [ -z "${SAPD_DIR+set}" ] && [ -x "$HOME/hakios-build/sapd/sapd-ios" ] && [ -d "$HOME/hakios-build/sapd/sap-cache/apple-assets-v2" ]; then
 		SAPD_DIR="$HOME/hakios-build/sapd"
@@ -664,6 +671,8 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -o obj/shm_test src/shm_test.c
 		$DYN -o obj/apfs_mmap_test src/apfs_mmap_test.c
 		$DYN -o obj/vol_ls src/vol_ls.c
+		# mode, owner, flags and extended ACL of paths: the system containers' (src/aclinfo.c, alioth d950f00)
+		$DYN -o obj/aclinfo src/aclinfo.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o obj/snap_test src/snap_test.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
 		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
@@ -702,6 +711,23 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			    -framework IOSurface -framework ImageIO -framework IOKit -o obj/ca_metal_probe src/ca_metal_probe.m
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.alioth-app.dylib -lobjc \
 				-o obj/libhakios.alioth-app.dylib src/inject_alioth_metal.c
+			# (2026-12-13, ported from xiongnemo/hakios-alioth 678f84d) the Metal plug-in AliothMetal.bundle's executable
+			# (src/alioth_metal_plugin.m): the small class Metal's own discovery loads in every process that asks for a
+			# device once the kernel names it (boot-arg metal_plugin=1); it decides per process (src/metal_allow.h) and
+			# hands Metal this driver's AliothMetalDevice, or nothing. A bundle (MH_BUNDLE), no ARC as the driver; ad hoc
+			# signed when ldid is here, without entitlements. The root takes it into lib/AliothMetal.bundle below.
+			$DYN -bundle -framework Foundation -framework IOKit -framework Metal -lobjc -o obj/AliothMetal \
+				src/alioth_metal_plugin.m
+			# (what discovery needs of it: the class, a subclass of Metal's _MTLDevice; no +load of its own)
+			plugin_nm=$(llvm-nm obj/AliothMetal 2> /dev/null || true)
+			if [ -n "$plugin_nm" ]; then
+				grep -q '_OBJC_CLASS_\$_AliothMetalPlugin$' <<< "$plugin_nm" &&
+					grep -q ' U _OBJC_CLASS_\$__MTLDevice$' <<< "$plugin_nm" ||
+					{ echo "build.sh: obj/AliothMetal has no AliothMetalPlugin, or it is not a _MTLDevice" >&2; exit 1; }
+				echo "build.sh: the Metal plug-in AliothMetal: class AliothMetalPlugin, a subclass of _MTLDevice"
+			fi
+			{ ${LDID:-ldid} -S obj/AliothMetal 2>/dev/null && echo "build.sh: the Metal plug-in AliothMetal, ad hoc signed"; } ||
+			  echo "build.sh: no ldid: the Metal plug-in AliothMetal is unsigned"
 		fi
 		if is_munch; then
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.ui.dylib -framework CoreFoundation \
@@ -872,7 +898,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		fi
 		# PREBUILT=1 (a kit): dyn takes the kit's signed gnss_feed and loc_enable; ldid re-signs them the same way
 		for tool in gnss_feed loc_enable; do
-			$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "obj/$tool" "src/$tool.m"
+			# (loc_enable, alioth's whole: sqlite3 for --all's Photos rows)
+			$DYN -fobjc-arc -framework Foundation -framework CoreLocation $([ "$tool" = loc_enable ] && echo -lsqlite3) \
+			    -o "obj/$tool" "src/$tool.m"
 			"${LDID:-ldid}" "-Ssrc/$tool.entitlements" "obj/$tool"
 			install -m 0755 "obj/$tool" root/bin/
 		done
@@ -887,6 +915,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		install -m 0755 obj/hk_wifijoin root/bin/
 		install -m 0644 com.hakios.wifijoin.plist root/LaunchDaemons/
 	fi
+	# MUNCH_OSLOG_APPS=1: the os_log of Safari, WebKit's services and the media daemons on the console
+	# (src/munch_oslog_tail.m, logd's live stream; rate-limited, munch_oslog_rate=), for applications OSLOG= cannot reach
+	if [ "${MUNCH_OSLOG_APPS:-0}" = 1 ]; then
+		$DYN -fobjc-arc -framework Foundation -o obj/munch_oslog_tail src/munch_oslog_tail.m
+		"${LDID:-ldid}" -Ssrc/munch_oslog_tail.entitlements obj/munch_oslog_tail
+		install -m 0755 obj/munch_oslog_tail root/bin/
+		install -m 0644 com.hakios.oslog-tail.plist root/LaunchDaemons/
+	fi
 	if [ "${WEATHER:-0}" = 1 ]; then
 		mkdir -p root/lib
 		$DYN -dynamiclib -fobjc-arc -framework Foundation -install_name /redwood/lib/libhakios.weather.dylib 		    -o root/lib/libhakios.weather.dylib src/weather_standin.m
@@ -900,6 +936,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/shm_test ] && cp obj/shm_test root/bin/
 	[ -f obj/apfs_mmap_test ] && cp obj/apfs_mmap_test root/bin/
 	[ -f obj/vol_ls ] && cp obj/vol_ls root/bin/
+	[ -f obj/aclinfo ] && cp obj/aclinfo root/bin/
 	[ -f obj/snap_test ] && cp obj/snap_test root/bin/
 	[ -f obj/font_test ] && cp obj/font_test root/bin/
 	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
@@ -957,6 +994,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		mkdir -p root/lib/HakiosMetal.bundle
 		cp obj/HakiosMetal root/lib/HakiosMetal.bundle/
 		cp src/HakiosMetal.plist root/lib/HakiosMetal.bundle/Info.plist
+	fi
+	# (2026-12-13, alioth 678f84d) the Metal plug-in, which the system image's /System/Library/Extensions/AliothMetal.bundle
+	# links to (below); Metal opens it only where the kernel names it (boot-arg metal_plugin=1)
+	if [ "${METAL:-0}" = 1 ] && [ -f obj/AliothMetal ]; then
+		mkdir -p root/lib/AliothMetal.bundle
+		cp obj/AliothMetal root/lib/AliothMetal.bundle/
+		cp src/alioth_metal_plugin.plist root/lib/AliothMetal.bundle/Info.plist
 	fi
 	if [ -n "${TURNIP:-}" ]; then
 		cp obj/libvulkan_freedreno.dylib root/lib/
@@ -1194,6 +1238,21 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], 'com.hakios.*.plist'))):
     open(path, 'w', encoding='utf-8').write(text)
     print('  %s: kept under memory pressure (EnablePressuredExit, EnableTransactions false)' % os.path.basename(path))
 PYEOF
+# The kit's copies of what $DYN compiled, signed as they are now (tools/make-kit.sh: prebuilt/userland-files)
+if [ -z "$PREBUILT" ] && [ -f obj/kit-files.list ]; then
+	rm -rf obj/kit-files
+	sort -u obj/kit-files.list | while read -r f; do
+		case "$f" in root/*|obj/*) ;; *) continue ;; esac
+		if [ -f "$f" ] && [ ! -L "$f" ]; then
+			mkdir -p "obj/kit-files/$(dirname "$f")"
+			cp -p "$f" "obj/kit-files/$f"
+		fi
+	done
+fi
+if [ "${KIT_COMPILE_ONLY:-0}" = 1 ]; then
+    [ -d obj/kit-files ] || { echo "build.sh: no compiled kit files" >&2; exit 1; }
+    exit 0
+fi
 # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
 # (it is the vendor's and never in the repository): the kernel's GPU bring-up, drivers/gpu/hakios.adreno.c, finds it in fw/
 if [ -d ../fw-gpu ]; then
@@ -1341,17 +1400,6 @@ if [ "${MUNCH_BT_AUDIO:-0}" = 1 ]; then
 		[ "${MUNCH_BT_AUDIO_OPTIONAL:-0}" = 1 ] || exit 1
 		echo "build.sh: continuing without Bluetooth audio" >&2
 	fi
-fi
-# The kit's copies of what $DYN compiled, signed as they are now (tools/make-kit.sh: prebuilt/userland-files)
-if [ -z "$PREBUILT" ] && [ -f obj/kit-files.list ]; then
-	rm -rf obj/kit-files
-	sort -u obj/kit-files.list | while read -r f; do
-		case "$f" in root/*|obj/*) ;; *) continue ;; esac
-		if [ -f "$f" ] && [ ! -L "$f" ]; then
-			mkdir -p "obj/kit-files/$(dirname "$f")"
-			cp -p "$f" "obj/kit-files/$f"
-		fi
-	done
 fi
 # Programs and libraries of more than 4 MB (Turnip, UniXNU's Metal on Vulkan: TURNIP=1, M2V=1) live in the system
 # image, in /usr/local/redwood, with a link in their place here: the small image is loaded with the kernel, in the
@@ -1619,16 +1667,34 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 			ln -s "$bb_hash" "sysroot/private/preboot/$bb_hash_lower"
 		fi
 	fi
-	# CommCenter finds a SIM's carrier bundle by an MCC-MNC link beside the bundles (as alioth's 46015 -> CMCC_cn).
-	# The 20F66 image has none for Indonesia, so the APN came up empty or from the modem: link Telkomsel (510-10) to its
-	# own bundle, and XL (510-11), which has no bundle, to the same one for its "internet" APN.
+	# CommCenter finds a SIM's carrier bundle by an MCC-MNC link beside the bundles (as alioth's link for its own SIM).
+	# The 20F66 image ships the bundles but none of those links, so the APN came up empty or from the modem. Link every
+	# MCC-MNC a bundle lists in its own SupportedSIMs to that bundle, and nothing else: a SIM linked to another carrier's
+	# bundle is taken as roaming.
 	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && is_munch; then
-		cb="sysroot/System/Library/Carrier Bundles/iPhone"
-		for link in 51010:Telkomsel_id.bundle; do
-			if [ -d "$cb/${link#*:}" ] && [ ! -e "$cb/${link%%:*}" ]; then
-				ln -s "${link#*:}" "$cb/${link%%:*}"
-			fi
-		done
+		python3 - "sysroot/System/Library/Carrier Bundles/iPhone" <<'PY'
+import os, plistlib, sys
+root = sys.argv[1]
+claims = {}
+for name in sorted(os.listdir(root)):
+    path = os.path.join(root, name)
+    if not name.endswith(".bundle") or os.path.islink(path):
+        continue
+    try:
+        with open(os.path.join(path, "carrier.plist"), "rb") as f:
+            sims = plistlib.load(f).get("SupportedSIMs", [])
+    except (OSError, plistlib.InvalidFileException):
+        continue
+    for sim in map(str, sims):
+        if sim.isdigit():
+            claims.setdefault(sim, set()).add(name)
+made = 0
+for sim, names in claims.items():
+    if len(names) == 1 and not os.path.lexists(os.path.join(root, sim)):
+        os.symlink(names.pop(), os.path.join(root, sim))
+        made += 1
+print(f"build.sh: {made} carrier bundle links from the bundles' own SupportedSIMs")
+PY
 	fi
 	if [ "${#STAGED_JOBS[@]}" -ne 0 ]; then
 		mkdir -p "sysroot/${callservicesd%/*}"
@@ -1771,6 +1837,11 @@ PYTHON
 	fi
 	mkdir -p sysroot/System/Library/Extensions
 	[ -d root/lib/HakiosMetal.bundle ] && ln -sfn /redwood/lib/HakiosMetal.bundle sysroot/System/Library/Extensions/HakiosMetal.bundle
+	# (2026-12-13, alioth 678f84d) the port's Metal plug-in where Metal's own discovery looks (the only folder it takes):
+	# with the boot-arg metal_plugin=1 the kernel's accelerator names "AliothMetal" (src/alioth_metal_plugin.m). A link
+	# into the root disk, as the audio device's; a root without the Metal driver leaves it dangling, and Metal then finds
+	# no bundle and no device -- as without the boot-arg.
+	ln -sfn /redwood/lib/AliothMetal.bundle sysroot/System/Library/Extensions/AliothMetal.bundle
 	# the OS cryptex: on a device a separate volume grafted at /System/Cryptexes/OS. It holds the dyld
 	# shared cache (dyld looks there first) and a few libraries and resources outside the cache.
 	mkdir -p sysroot/System/Cryptexes

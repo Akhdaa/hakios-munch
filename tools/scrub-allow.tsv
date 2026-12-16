@@ -1,0 +1,215 @@
+# Exact repository path, SHA-256 of a reviewed line (whole file for binaries), reason.
+README.md	ee4bf5165cfe35870acfbbfbf69f72846ef0b6a07351df6651907b664c93e23d	Public device model designation.
+devices/munch/drivers/display/munch_dsi.c	e78f8bb08d3844af4ecc6312de2e894a5827fd7629f092330794ee8ccb4330d9	Source identifier, numeric literal or documented format name.
+devices/munch/drivers/display/munch_dsi.c	fe678be346aeeff49a2fc50d60647af3001402181750ce9a3e5665c4f5c31501	Source identifier, numeric literal or documented format name.
+devices/munch/drivers/modem/hakios.munch_x55.c	ba920e9eb2720fbdcc287c5990652ef4a3b9a90cf15163b782581f4cc9a80ea1	Numeric constant, test vector or encoded format identifier.
+devices/munch/drivers/modem/hakios.munch_x55.c	de57d2d1321e6c664def2aa094c1914bb62413fd407678e51927e257fd4a5d9d	Numeric constant, test vector or encoded format identifier.
+devices/munch/hosttests/charge_cp_test.c	dfbda14010cc76fbb03a748b8e0c4ac7215ad1d792c56b0b79ff695ce6e0b301	Numeric constant, test vector or encoded format identifier.
+devices/munch/hosttests/gic_v3_irq_test.c	9b4f31049b7bc2e4c81b869640fc28db0356fcf45fd774b06890d3d6dcea7a55	Source identifier, numeric literal or documented format name.
+devices/munch/kit/README.md	b2b0a7ff279c6ea051e6571c55ece3d329923698a5de89ce9994dcc883aeee0c	Documented argument syntax or example placeholder.
+devices/munch/kit/README.md	b77f27a054be51188ea45fac0fb973b9f833c231946843d73f7da470ef299b7f	Source identifier, numeric literal or documented format name.
+devices/munch/kit/README.md	bd06f1662e2afe625fc54622868956826e3dcf325e1d8d04b7a4c811f1db97c2	Documented argument syntax or example placeholder.
+devices/munch/kit/apps-push.ps1	0baee59765c159f42d55b00d41d0dc783bb37ae383480af62f8bb6567fa21929	Source expression, command template or runtime variable.
+devices/munch/kit/assemble.sh	3207e0f58b07bf842e78faac757ad1e8c93f7f3ec65b412830c2d3566a1f7a12	Source expression, command template or runtime variable.
+devices/munch/kit/assemble.sh	41bb94e14b914b594388bf9200fb232acf89afcd197b7a4bc6bff48092b6bba1	Source expression, command template or runtime variable.
+devices/munch/kit/assemble.sh	6b86ee531fa66a950b9c04ec3b30b6249ec683c7e706d3741316362b63716757	Source expression, command template or runtime variable.
+devices/munch/kit/assemble.sh	cd58a03750e2a31672da5541e026cb528fa9b5f82f883c67cb9d89803dc64419	Documented argument syntax or example placeholder.
+devices/munch/kit/boot-ios.ps1	9ca4d4a06f88f58f08cfdca55d119cfc9f911116ca99d99a07b5fbe3f2883bea	Source expression, command template or runtime variable.
+devices/munch/kit/dsu.ps1	428ef568a76e75f0ad796aee16fe294ec416368791407569befedbcf8ffe8598	Source expression, command template or runtime variable.
+devices/munch/kit/get-log.bat	704237c51e4a9170c3429997a5349db9de658a22940baedb986cc7a19c3d6917	Redaction expression and replacement text.
+devices/munch/prebuilt/device-tree.dtb	5a517d2d6329a504009e4ab745676aeac2b4ffb9c4fca706b92dda9d04c42b28	Published board tree; Android serial and chip ID boot arguments are zero-filled.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	05574493b819ed9c45196f3113c0fdda7bc6cc9125520527c7789ff888b2dca4	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	0560196f9f464fd48b92798abeadcd520c9e50aa0bf7e97c7c8c52220a77e753	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	08ed1ab0bfdd86877a308dc7c36d7a7496d8a5d1d4f6266678c65cd625368f89	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	10f5e0cd56d3ba0a224ba6964899189d37f759e1cbb18775c9a957b92baa8506	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	124ace05ffb2de7b6c19d15883ba2769babfa2761cc817479298cbd3965a8be4	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	1b7c30063a7d600263ac9041eb79877b01834acb684dd3a833c803fa67b1acc9	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	2572bb0628111f7d607b1dcf14694eb36adc8efc5edda580b86c56a0a9f03a0f	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	26630e73efbdae506a945f58c9303eece470cabfb63c478ae632b2e3c17ee111	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	286c6338222c9c0230ea025dc68b087b72eed3a369275b961ccdb781a7d5b640	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	2989599b8cfc5623aa84d193e9c611c8587bff4df5d7af721a74f9888c602b49	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	320ac6c71930a0538992766eff19acf51f72fbd34174031afb17c6a0eea2c472	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	3b7fda4d2be7ad947f4d274dd32de60508c2ac2b2ed642eabb88626c937b9b2b	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	3bda6557099fa6f3ccd3e5feecd7ce3f3d41de45c7d58d42f13b692868cb3048	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	46dde1d2518053de577c4a2802ad20fb7bf2d312dc1ed6c8fd6ae011c9d06b62	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	5854d4e0dc3991938ccfaf72a90dab758c7fc6ddffcd2ff5bc5a62dc8012c900	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	596899df95ebee6181cb724f543a7eac7f68c3fa60455d616ed4964338297ea7	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	5abe7729666f3cda91136393d7334f0eac4b8375a42c0a3b182e7505eeff063b	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	66df3e3e450a353ce01c8a680ba6eda880743935290e7b429be78b81b9e06213	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	6d4d05aa6752bc5505606040a4b77e1866722c2cf562740a92d173cecdc1f7e1	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	74257d88d5d3f9a4edbd2386ea5b0637c9c2631caae82e3e429ad7eef6b2f6ee	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	752147d4816625ec6d745b987e8143988b495be80c2cbe1e37d29295990863b6	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	76c14e75f9e17dc56f7118e59ebb4552a9a201968c9173402ae099b8e787cac4	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	79ad97dff208430962faed00cb277949da47b826374514ad3deb3d93b0c079ba	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	7c265ad9b0dad7255041dc58522d01ca7e2c14812af2ac73482843a5f7196024	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	7fc1a057e427b40e3d7373ae89ee5950058c38bf941314d1010d224b97db7fb9	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	840256dee5ea6d00e4a83778bfe16378a4c3bef775639feac7bed5b8ff9b5d9c	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	87236dcfbe6446544f838dfb56d019eb49267a7fb3bbd9bd3eb6587ba10d3ec2	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	8edeae6f74fc2dd207b6b25d3063b19a7829e55facc371454581018226683468	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	95b9af8f1e7f4ad4523ea90835a431a9c0cd7e3c693c52a6a0b3f7407bb0b129	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	972dd74291bb663f3f3e2664e996322bd46306c12baedb8e45becba2835c168c	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	97535cf764f7ef80d78f43b24114341f0c8e03d91649969bb748edcc571d425b	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	9784897bc7d4dd8033647680c9ea522114068f8f31dbb474934a336d1445aa9d	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	9d2870e9c7bf7182fc0aea466160af705685bc021306f2e0d7f97f2a2a8d24b3	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	9f0cbf48b8eb261ae228218c903406bdc5570885b717dbe40e101da3d657f103	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	9fb8e9855fc9ea1ff6bf8c3652154ac3213e9d549185ae26a9dde6b0ebd7a905	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	a033a1ad139f487a09657d9852a87ff5633f3eb6d2c2303940a1a5b51eda7c47	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	a6a5844e9a6251574e6095e3ec2246fa376c9a1d559dff4c7bd86d932d0c95c9	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	aaa5003411f793809267eb70a51f5e610a0049af94063633bf2694295ee45c7e	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	aba11dd41a622e49217010542ff3f17ced20e7241568c016c6f73473dcb18d1d	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	ad2606c80d4f7a607a220fe85eccdb7611b882eddbab7505430d8715cfc4d015	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	b62e181a9e92c81495dc09b286b44571e893531fab2ee4fdc4cd1dab28ba6747	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	b81138b8af9dace12aa51c291157a5e634b8b965e385f5c159dc258f3ba9c91a	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	bb0f6d967f03986ee639bfb57b940dc561a396b38a0f02bd6176d40054e35754	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	bc19b8beef5f4ba60a3963a8686e9ab6342b42bc368131c86d26088321255ae9	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	bcc3f07aa457ed6fc73a469252ca2ae2f608e0719152a5f6838fab055951041b	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	d168e7796d7e679931bb83470fec65494164f3a4469bcb7549778818a95430a4	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	d596b902dc2e1131917c50c0cda3669b46b10b96a1c901074c2b20525b67b026	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	dc2877b1baeeb04eb23a7a03353890ef47208b294b766423c23fe114f951afc3	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	e2024b679ce039c7cb93ac2673cf5c294bdbe062d4c42ddcb8027a93d2eaf593	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	ec745046f246d1e24c91d1ee64743510ca6f20eb136c5223a1b34ca9d84dca77	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	f5fa2633dde055c65dc1838cba6a278eea0d3ee5ce4ba2fb72ffd9815dbc7916	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	fa81c13147978dcdc3ef2f8aebabd54c398b5c7c8327063800d5e3ad6b1e0e67	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf	27ec8bfe55f8cb73e0feff9757fe959eef98de9095e0fdc491da6b88be7ccf9c	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Library/MemoryMapLib/MemoryMapLib.inf	e924e7018646b1057192d9d6fde9bb189169493be5d68ff427bd791ec5e37225	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/munch.dsc	d141835141db66e17886e84aad3cef6e347ff7b6987b22c7a4559942c3502fc9	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/munch.dsc	d172bae8940a32bbe1b1cda8fb059683f98ce3127c025bd25e88ff0832cba811	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/munch.fdf	0abecd53bcc6855924bfdc64cf04f98118760fc2ad8f54c89929b5325d93b11b	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/munch.fdf	5f9438470b28eaf5a8997671d6bd9a6433af65c722572ea0e802429991497c2c	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/munch.fdf	748d224e1c444a652ce349cf0947a9a6853ccc29c2170b0b0bc3c6941ed882b6	UEFI module identifier or file GUID.
+devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/munch.fdf	9e3962b79b8891ef2f7035b5e1518864d6a77fdb437ad9830ecdaa05c5a5778c	UEFI module identifier or file GUID.
+docs/driver-review/loader.md	d4c159a0d1d7b0b1bc05e2fdba198cc38cd037fb76972ecdf81cb0116ca56bcf	Source identifier, numeric literal or documented format name.
+docs/legal-review.md	070dc0dd448f72d0458f278a1254f2887d40e5621ad09853e909b2beab56bf00	Source identifier, numeric literal or documented format name.
+drivers/core/hakios.socinfo.c	ad9c42a211b803dae92d2bda1a8c73db53a0ae7ff9ed96419c7cb58412add976	Source expression, command template or runtime variable.
+drivers/power/hakios.cpufreq.c	1eaffec069e283fdf30a3adab073209ada90afa44ac00a689dd03214a5aad489	Source identifier, numeric literal or documented format name.
+drivers/storage/hakios.exfat_core.c	38f36f94b02b6d39c1fdfc207ec7735b1a1ca5fcd8d7fc99cc451039aaf19a4a	Source expression, command template or runtime variable.
+drivers/storage/hakios.ufs.c	428e9a4ccebc14c341473f43f10a1118c16eec0e146b443a8579fa1226d1cb41	Source identifier, numeric literal or documented format name.
+drivers/storage/hakios.ufs.c	941a038fcc98fd015abb7e0516ccd53486d0dede06c5da20f7603d3b6ee2313e	Numeric constant, test vector or encoded format identifier.
+drivers/storage/hakios.ufs.c	b2406dcf3047a31ad78b9121addbf85e50e79f33c369153d0708391b032769af	Numeric constant, test vector or encoded format identifier.
+drivers/storage/hakios.ufs.c	c3c6bff292bbba017c0cc5b6ae34d4e0e4a21c53b38084a1fa62850be35c918c	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.lp.usb.c	c35b1ac7b2df1c3fa6308a183ad4e93a60fb868b6c51f6a2d9c1d68385696fb4	Existing upstream notice or public project contact.
+drivers/usb/hakios.otg.c	1973a04abf8e4c5daefb1e448d08f06c74880e3c6c35a988f277c30415731890	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.otg.c	21a241e41a9a67fc04ef92c3151ec6b1292a54bfef857d5c12bd313a3c488348	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.otg.c	5fc40413362df7d8f3fe511d948b68aec70b5d434ce78a5787a676f5d8ba9cf3	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.otg.c	849e38fe0294e59b95610cc7d0fc34497c80ada273cd83a9e29552869221660b	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.otg.c	c9b6d01707a130d342242f5b74821a0bb7224e31c434e6307cc3dda48536e701	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.usb.c	5aeaa5fe7e354fcc79748fb3738438c6b880a88e5beb141665986908227e1103	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.usb.c	693ad7c020a7802470739c95746dbb547323610393e0890cf72c8dfc1e6248b4	Source expression, command template or runtime variable.
+drivers/usb/hakios.usb.c	b0ef6df54835379794385ca007259acb93c09594d4cd36ae7877b185c23fe0ec	Source expression, command template or runtime variable.
+drivers/usb/hakios.usb.c	d89fc5b90850161f4ac686a00f2b9abc9ea9524f4fe41e25c675767ea6e654a7	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.usb.c	f07259496f2617c0aca318b8ddbe76888994a620b1b9cbb98d12bad1ef0799e7	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.usbhost.c	5b9298f3132807203eacf8c246ff409533d69d1481d9331bc07b0fc463d2befb	Source identifier, numeric literal or documented format name.
+drivers/usb/hakios.usbhost.c	a2ccdffe4937fcde34afb8ba7b08426b4bea3787c6b4751c634d9ade778d65d2	Source identifier, numeric literal or documented format name.
+drivers/wifi/hakios.apple80211.c	0c4b93d3ff5518f750b7e16fd7a090cd3a9f9bed4b75701a9e55c785fc17e7d9	Source identifier, numeric literal or documented format name.
+drivers/wifi/hakios.apple80211.c	263bb42d69f03a449d0ef3a3370086f00ed3419d61c875c1e065c54e1f4ca50c	Source identifier, numeric literal or documented format name.
+drivers/wifi/hakios.apple80211.c	31fe33fd5fb0314f52bc2f17a9ccd7476ef21ae4098a089d30be0739b17fea0b	Source identifier, numeric literal or documented format name.
+drivers/wifi/hakios.apple80211.c	b91c4fcdd33b3da9816865c8ab1e4a7fab1e1f25662b19ada655ea9b8ccbadd1	Source identifier, numeric literal or documented format name.
+drivers/wifi/hakios.apple80211.c	c127fdec1d12f9bd11767c6ca252c044518897ebc34677d285a8b4806fb71a9d	Source identifier, numeric literal or documented format name.
+drivers/wifi/hakios.wifi.c	b1ead56894780685efef5d5c1af7a131f41600ebc137253e87396b8fa969abd5	Documented argument syntax or example placeholder.
+hakios-metal/NOTICE	73258c0f52d2bf367cb8188a9438181cab1ae9d6e70ad2122287e4a3c2dfe0b4	Existing upstream notice or public project contact.
+hakios-metal/include/hakios-metal/a6xx.hpp	f63ecff194c84a29d751febd61f005b1d26312adcedf53156fc10f3685368878	Source identifier, numeric literal or documented format name.
+hakios-metal/include/hakios-metal/render.hpp	035ec49a2a8ff464fd4b4b6f6fb4918ce49c9068a6e65aeff6799bae154fd8bf	Source identifier, numeric literal or documented format name.
+hakios-metal/tests/render_test.cpp	b2d3717c76dd748c653aac7aa6237afa9551974bc0257084352bf081e2019180	Numeric constant, test vector or encoded format identifier.
+hakios-metal/tools/mesa/ir3-dump.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Existing upstream notice or public project contact.
+prebuilt/SHA256SUMS	d09a97856f33cb1ea642ee579504c16f4b8d82c0591a3c762a182d5a64acae44	Numeric constant, test vector or encoded format identifier.
+prebuilt/hakios-kernel	03e794e8e1d389a6abb9bcd2431eaccf9747271ff8c1234922225718c70441e9	Distributed kernel; compiled constants, format names and instruction bytes.
+prebuilt/loader.efi	6a3c19abc1db01a367bf78863fea288f621683edf31059731a78a77040ffe034	Distributed loader; volume labels and synthetic reference-board identity.
+prebuilt/silicium/device-tree.dtb	5a517d2d6329a504009e4ab745676aeac2b4ffb9c4fca706b92dda9d04c42b28	Published board tree; Android serial and chip ID boot arguments are zero-filled.
+tools/android/munch-storage-map.c	57ff012edef42165b101af06c94362b1a4c4d8783892da78cc1bc10a5d2f8373	Source identifier, numeric literal or documented format name.
+tools/apfs/dmg.py	4bde0eeba60c9aad749e8f2301c4a890732403ff30995f1d24e1eca0d00903a0	Source identifier, numeric literal or documented format name.
+tools/darwin-write.py	4347b709d2d185d83f88842ed2277ec77a31afd7188a5f2601fcadf0fcd41f1a	Source identifier, numeric literal or documented format name.
+tools/darwin-write.py	c0b5d38218dade312fd1822915eab656a1466c2be5db5e5dc00a84cea082e92b	Source identifier, numeric literal or documented format name.
+tools/hakios-device-test.py	1de21ad59c0475283c22e945764d86fda0d18bb7089c85acd7cba45e27074ee8	Synthetic Git author in test fixture.
+tools/hakios-device-test.py	bd40c3d98ac6928a5da67397fe5de09148660c24030baa33c35872b2f291a411	Synthetic Git author in test fixture.
+tools/mesa/air/air_intrinsics.c	1af41e3d4b19236a6c00774154c069a890758490df34d1b892828f84a63e4c28	Numeric constant, test vector or encoded format identifier.
+tools/mesa/alioth-base/fd-nodefer.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Existing upstream notice or public project contact.
+tools/mesa/fd-nodefer.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Existing upstream notice or public project contact.
+tools/mesa/metal/air/air_intrinsics.c	1af41e3d4b19236a6c00774154c069a890758490df34d1b892828f84a63e4c28	Numeric constant, test vector or encoded format identifier.
+tools/mesa/metal/air/air_metal.c	4704fb40c48ea1d84a37811fa92b08c65844125947359ed2147121ea6bb7ae42	Numeric constant, test vector or encoded format identifier.
+tools/mesa/metal/air/air_metal.c	64e32cc68e15fae99771fcadca5814406724db6cfd95c9ec49dbfe6a569ee6ca	Source identifier, numeric literal or documented format name.
+tools/mesa/metal/air/air_metal.c	b24eae812fdd0fb057a9481c09a04ff574f72ddfd4b6f810ceecc655f94f3a48	Source identifier, numeric literal or documented format name.
+tools/mk-winboot.sh	3b4f6e099b12af10497f37bc208df2ca80f62ce711dccfabc1be9d9a5c30dcb3	Source expression, command template or runtime variable.
+tools/munch-bt-test-image.sh	e524ff2f4b2a2b66a4b374dd1bb7f22de95813ba19fa7372f61f22aa3ae5c102	Test fixture or test harness expression.
+tools/qmi-test/test-x55-sahara.py	48c4828cfa2bf3535101875416d8f2b183ce9c9b26be5cc1ad5e6b415bf7b864	Synthetic address in Sahara log-redaction regression test.
+tools/qmi-test/test-x55-sahara.py	6b40031e49987f7cdde8385af73006e69d358272ec95bc8e07b74c948a55a0f4	Synthetic address in Sahara log-redaction regression test.
+tools/qmi-test/test-x55-sahara.py	fde6dc5904fddd5f16f336ebab0f35f6d3f63fe667aeccaccc551801266c89aa	Test fixture or test harness expression.
+tools/storage-boot/storage-map-probe.c	878291e35b186570ec10fe657eac6ca9a844dc3f708c4ebe5d02dfc39e9cbc05	Source identifier, numeric literal or documented format name.
+tools/tests/test-wifi-settings.py	24a1c643c38626b06001a2f500ba5f5ed857385dd07f4eef15bf82bbdadb9ca5	Test fixture or test harness expression.
+tools/tests/test-wifi-settings.py	5457d198fcfebf51063d5daf11c3ed0f7ff227d12f4d7e6969b93d36f33041c0	Test fixture or test harness expression.
+tools/tests/test-wifi-settings.py	66fbe5a99b7e2671f8ee1c092f5a8d29ddbe128f15e7c6e8f87bde5a0cf27097	Test fixture or test harness expression.
+tools/tests/test-wifi-settings.py	747f6ec07cf69c1b14f48f3448ff546e2db277b661ef5d9f4040c75e8786e026	Source identifier, numeric literal or documented format name.
+tools/tests/test-wifi-settings.py	7628b3cc168956703938d7339f0158390958cc1743876e1a19571d0f3ef732a4	Test fixture or test harness expression.
+tools/tests/test-wifi-settings.py	d7a5dd0de1eaa1840a863ed1a675d69f7f1de7632020bc3ed4bdd2172f3f615d	Test fixture or test harness expression.
+tools/tests/usbmux-amds-test.c	6e8911940a1a0014a4f3065d0cb52bc188791b96f8e52901b2393e0f3b2c7181	Test fixture or test harness expression.
+tools/ufs-boot/make-ufs-boot.sh	197069d5a04db48cb24e188ec2475ca2cbaedc82125596c7845ccfeeb16c458f	Source expression, command template or runtime variable.
+tools/ufs-boot/make-ufs-boot.sh	1b8786d9eec5046120654c37d17d47c32ab25b59e3c5e3e34e6d2197f4294255	Documented argument syntax or example placeholder.
+tools/update-prebuilt.sh	dcdbcaa2e278e4f7cab678a013cd112b959ad51e019f9e7e938ab200b70bf8b4	Source identifier, numeric literal or documented format name.
+tools/var-store-read-test.py	0f451ea4ed737dff55f8abc3d7461b004b85ab08325a4e7448813ef95ad9e40d	Test fixture or test harness expression.
+tools/wpa-test/test_wpa.c	08ef9ca01074f43a85a934668dde65252424ee7ccd26d79a07fb678ecf7f139d	Numeric constant, test vector or encoded format identifier.
+tools/wpa-test/test_wpa.c	4a957750412670d563ed18faff516d01502124fc7cc50960231c50fe191d9234	Numeric constant, test vector or encoded format identifier.
+tools/wpa-test/test_wpa.c	eff1204ae07c47668494af74d847cc5b83f08c5efbb5063e2209cf738a1086db	Numeric constant, test vector or encoded format identifier.
+userland/src/aclinfo.c	68296eef3d8f0b52e9f116687b5eefd57c24d20b49d761484ee5ad1705a97ea8	Source identifier, numeric literal or documented format name.
+userland/src/aclinfo.c	9fd125cae8c20b208128669fe0b107c9688da85d2ed842253bec312492a1f847	Source identifier, numeric literal or documented format name.
+userland/src/audio_plugin.plist	00f1713790279b33bc98d6c9a4b2881ef4bfdbd43783c4f0626a4e953ff91eec	Source identifier, numeric literal or documented format name.
+userland/src/audio_plugin.plist	9ded1ec9a3cc887bf52b33c4f8e576ae03d69645a530bb5f74530f9b71dad6cc	Source identifier, numeric literal or documented format name.
+userland/src/audio_plugin.plist	c26c646208028ab89be15acc5a609bf21fb7ebf352b8e790f19ed090095ba920	Source identifier, numeric literal or documented format name.
+userland/src/corenfc_probe-Info.plist	2abf1f420290217d91a3906960865661c77c5e037a7f7fdb2b583bda4d33d31c	Numeric constant, test vector or encoded format identifier.
+userland/src/corenfc_probe-Info.plist	76d95cf34b16eac23c0b9ab4c053d6150d24d954f64ab1e1abfa5cafd400b08f	Numeric constant, test vector or encoded format identifier.
+userland/src/cpu_test.c	aee478928b2e47b88f79d4073beeae04b3d4e87e77ea5c9b63a34533abf02f2c	Source identifier, numeric literal or documented format name.
+userland/src/gl_osmesa.c	2327161c324c25a34bfbef5cd1f7317c3b2f329c55b1be95527c331f940a8b4c	Source expression, command template or runtime variable.
+userland/src/gl_osmesa_app.c	2327161c324c25a34bfbef5cd1f7317c3b2f329c55b1be95527c331f940a8b4c	Source expression, command template or runtime variable.
+userland/src/ipainstall.m	2c3e3056a4d02c6556431ec992d7faa2bf85ccb1ef1065cfdd5e722b481020b9	Source expression, command template or runtime variable.
+userland/src/ipainstall.m	5f90225855b10368dfdac070d7b81277ba762130a4f6cabe73015fe41ef26a02	Documented argument syntax or example placeholder.
+userland/src/ipainstall.m	d4c418c249b78cb38bb1f055bf2fb44151e7ef31fe4206f2bbc9d21ccd72c7b3	Documented argument syntax or example placeholder.
+userland/src/munch_commcenter_ticket.c	a41dd53eedb7621c7a6a48bb3e52ec5832b83c3b2557e367081fdcd4c44d718f	Source identifier, numeric literal or documented format name.
+userland/src/net_test.m	2d7ef48edc740c4c6e9a38c0af650f032b3753ba5619136dfc9fa5abf02eb48a	Source identifier, numeric literal or documented format name.
+userland/src/net_test.m	3acb8872837b733f5bdd21547db8b2131a39fbed71183ce6bbfbb3aed12b6be1	Source identifier, numeric literal or documented format name.
+userland/src/net_test.m	af6a8c907d5885368d4694e163fe5a73c0d5ff3dfde415bd71833bc32b13c00e	Source identifier, numeric literal or documented format name.
+userland/src/net_test.m	e539ce527dc8978bff7934cc05f30fc1b63a0f7549bc8287abc7ac869cc1c4af	Source identifier, numeric literal or documented format name.
+userland/src/net_test.m	fa15da7ba75d20f6f9d4ab33ba86eb8cf2350951b1a726ef6c77e960dde30600	Source identifier, numeric literal or documented format name.
+userland/src/redwood_anisette_util.h	acbb88c231c20718996aadf08f3aeb88400a9971631a31120a00f6705672a37a	Source identifier, numeric literal or documented format name.
+userland/src/var_store.c	caed5010bcc8b8981e09f1dcbb93d5396e0348f2198fce640e644970a976af6a	Source identifier, numeric literal or documented format name.
+userland/src/volte_rtp.c	9deff40d2bbee292d856a80049f40f850eb0b149645df305f18649a9a39f8fec	Source identifier, numeric literal or documented format name.
+userland/src/volte_rtp.c	f05d8c9571dc50f535d5d97d687ae731e4b3a86dfdcfeb9bd87668e1095f9455	Source identifier, numeric literal or documented format name.
+xl	88bd78664ff2d5622f159c5100504231225070529120e7761f4b7b4447986152	Source expression, command template or runtime variable.
+xl	8b69572c51c2e0f246f1ba8ca93362f59f4161f8f6b618452748bdf91691495d	Documented argument syntax or example placeholder.
+xnu-deps/build/lzbitmap/libzbitmap.c	577d7c69325eeac8529b23f34433adbd14e0719763acd930421413e3b114efe7	Existing upstream notice or public project contact.
+xnu-deps/build/lzbitmap/libzbitmap.h	577d7c69325eeac8529b23f34433adbd14e0719763acd930421413e3b114efe7	Existing upstream notice or public project contact.
+xnu/files/bsd/dev/munch_alt_ims.inc	7403f8dc64842c748175b361a974d0761fe03e9188cc7ff396a92c993e632c86	Numeric constant, test vector or encoded format identifier.
+xnu/files/bsd/miscfs/apfs/apfs_format.h	002193a3128bbf9b6418a0b6cf616ae572d6f52c452254e357c7afbf6e2a90e5	Numeric constant, test vector or encoded format identifier.
+xnu/files/bsd/miscfs/apfs/apfs_format.h	5a7cb8fe12a3b3d89b88cd66d34482cade7987742fce1edfadb4614549760726	Numeric constant, test vector or encoded format identifier.
+xnu/files/bsd/miscfs/apfs/libzbitmap/libzbitmap.c	577d7c69325eeac8529b23f34433adbd14e0719763acd930421413e3b114efe7	Existing upstream notice or public project contact.
+xnu/files/bsd/miscfs/apfs/libzbitmap/libzbitmap.h	577d7c69325eeac8529b23f34433adbd14e0719763acd930421413e3b114efe7	Existing upstream notice or public project contact.
+xnu/files/bsd/sys/hakios.net.h	620c160d299c796df389292e658b0f533dd072a6272067dda2bcf3500956fa10	Source identifier, numeric literal or documented format name.
+xnu/files/iokit/Kernel/GenericARMPE.cpp	f95eaa49892713d6598a2c07a5ebb6618bf7522918ea2274c749af85630b8dc0	Source identifier, numeric literal or documented format name.
+xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp	371af3d51d6f47324400c54e296d23bccd076702b482b9da135023bf0f466655	Source expression, command template or runtime variable.
+xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp	5493c542bfd3be0028e6de89efbcd31943baa82c8fc4f61426e071c1e8fcb5b0	Source identifier, numeric literal or documented format name.
+xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp	dea92802c91a7018838175d9872f554ab5896f1517171dfd74ebed3e938e9d97	Source expression, command template or runtime variable.
+xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp	ee02843182b0ac3fa316afd958b6cc312e88d98c71870205d89fdb10ecc2fdf7	Source identifier, numeric literal or documented format name.
+xnu/files/iokit/Kernel/MiniIOSurface.cpp	4e3d16ba580a41bd215351c0197c10ef6d007473c0a5bcfc9016695cf6936d9d	Source identifier, numeric literal or documented format name.
+xnu/files/iokit/Kernel/PasscodeAES.h	f0386396d10005a8778e3f02d588e4fd72999b3eb7a896163ec1145f22866acb	Existing upstream notice or public project contact.
+xnu/hakios.patch	841298d05e156b81c1575454d836cfa871185f2b2458ed84e0f935f7e3677632	Source identifier, numeric literal or documented format name.
+xnuloader/dsu_data.c	01d20f23b08eb69dafc99c2f382c72831d4b6eb01d8a0aa369e8fdf6c66d0520	Numeric constant, test vector or encoded format identifier.
+xnuloader/dsu_data.c	a1427cac6d4538c0a49e7927b4448c1e2d8122c1f8658842ee0b50f0fda6b019	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	05acd5d0cfc90b482a81ef2dd30b89a226ca2b05a495e3210d03e28002e15f4e	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	21c2575f38b6798260c0b06acf48881e0669ae7d1cdcc817f22c9403981ebf2d	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	22491f1b18ed9f1898fbe0334184682cfa83e698d38854aaee5e78e64112a340	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	2dd6b5dba261889b326c18b3085cfb053e7ce169dfc7d9e7e5988dc4c66748ce	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	30240531ae67ea85aaf0533348bb2ac5a713049dcabe93a3aa827c41711ca22f	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	3f37e0ce726b5e747f8b5667ae58982ccd848448322bec17fbb4e42c5a2b1518	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	505093383ddab25fdf0be897ffdf933a29dbce643011654e2f8d6efaaf87fea2	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	571afea92bd32fe4c8d00b06d2c2ffe445495dc9f5b3eae0f4e262b7ea4415d8	Source expression, command template or runtime variable.
+xnuloader/loader.c	581662821aa937bd2c1452420574bd7887f7e22e6576d67231e4cbe5cca2427d	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	76d03936799729eba5162a1fdf094e44ef7c09d490778dae1fab1ef40ea01cf0	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	81fd5ee4780675b6a714bf8af2f5ae8b80189c8d43dd9439e3e49b45604036e0	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	8977a973169dac3a46ef37f5756d2012ae85f4ddfce7de2274d2d73a99796f6d	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	933774dbcbebf8511887bf41e9a58e447581ce778db083e8c458670cefa076ce	Documented argument syntax or example placeholder.
+xnuloader/loader.c	abb4093dd72a3e4bd3c23c4f51dff59faae073d429510aee7e4e9e0724cf1f4a	Numeric constant, test vector or encoded format identifier.
+xnuloader/loader.c	b3411652eeb9ff4c3a79efc1bc97eaaf5b643afd5645b11e98ecc8278691cff2	Source identifier, numeric literal or documented format name.
+xnuloader/loader.c	d547bf19e965288c15390891ad114e0353f1f08aa87305cab077fc8ec26e75bb	Documented argument syntax or example placeholder.
+xnuloader/loader.c	e4f4978bc7add3bb3d751a32b5c9f77a637f295d9edffd9719130391d409c1fa	Documented argument syntax or example placeholder.
+sysimage/fetch-from-ipsw.py	932a34f128af8016d63eb6af94d88381aa2ded4483bbd98c13b0991e305a079b	Apple's public CDN path of the iPhone10,3/10,6 iOS 16.5 (20F66) restore archive, as hakios-alioth uses it.
+tools/make-kit.sh	ab27425a11bce6fcc528747831ee30ea6adc21eb22f9bf6aa140b4021da98561	The scrub itself: the dtb keys whose values the packager overwrites with zeros.
+devices/munch/kit/get-log.ps1	6d6656bcd52f25ad87c2047627bf1750145f56c6666606b4bd6807e1ac5025e7	The log's own blanking: the patterns it replaces with placeholders.
+devices/munch/kit/get-log.ps1	8485989602eb32ceca983d97bd8ed75ea23d3a5086e5c5da12ab8585d90c8ed8	The log's own blanking: the patterns it replaces with placeholders.
+devices/munch/kit/get-log.ps1	140fbcc657d833d15feb21abd0e7a013cf3adf2ed90f5b9f6e4a21b8c3f8c566	The log's own blanking: the patterns it replaces with placeholders.

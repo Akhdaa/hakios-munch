@@ -40,6 +40,21 @@ boot_arg_number(const char *args, const char *key)
 	return boot_arg_number_default(args, key, 0);
 }
 
+/*
+ * munch_cell=1 is a profile the kernel expands (pexpert/gen/bootargs.c, munch_cell_profile). kern.bootargs
+ * carries that profile only while the line has room, and its GNSS arguments come last, so on a full line
+ * (1023 characters) user space does not see them although the kernel runs the modem's GNSS. These are
+ * their profile values; an argument the line gives keeps the line's value.
+ */
+static inline unsigned
+munch_cell_number(const char *args, const char *key)
+{
+	static const char profile[] = "munch_modem_loc=1 munch_modem_assist=1 gnss_seed_auth=30";
+	unsigned otherwise = boot_arg_number(args, "munch_cell=") == 1 ? boot_arg_number(profile, key) : 0;
+
+	return boot_arg_number_default(args, key, otherwise);
+}
+
 /* Location Services preferences may only be changed on a volatile /private/var. */
 static inline int
 gnss_ram_var(const char *args)

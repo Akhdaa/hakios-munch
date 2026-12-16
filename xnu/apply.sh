@@ -26,6 +26,7 @@ git fetch -q --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"      # that one re
 git checkout -q -b hakios "$TAG"
 [ "$(git rev-parse HEAD)" = "$BASE" ] || { echo "apply.sh: $TAG is $(git rev-parse HEAD), expected $BASE" >&2; false; }
 echo 'BUILD/' >> .git/info/exclude
+echo "Applying $HERE/hakios.patch"
 git apply --whitespace=nowarn "$HERE/hakios.patch"
 cp -a "$HERE/files/." .
 # HFS Plus (the data volume): Apple's release, fetched like XNU, and this port's changes over it

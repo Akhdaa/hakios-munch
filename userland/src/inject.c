@@ -1565,6 +1565,8 @@ publish_lock_button(bool down)
 		return;
 	}
 	notify_set_state(token, down ? 2 : 1);
+	/* SpringBoard's two-second hold (inject_sb.c, power_hold_watch) starts and stops on this */
+	notify_post("com.hakios.button.lock");
 }
 
 static void

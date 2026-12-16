@@ -8,7 +8,7 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 |---|---|
 | `prebuilt/kernel-munch.bin` | The XNU kernel with this phone's drivers (no firmware in it) |
 | `prebuilt/userland/` | Our programs and libraries for iOS, Mesa's OSMesa, the Metal plug-in |
-| `prebuilt/apps/` | System Check, built from [xiongnemo/ios-system-check](https://github.com/xiongnemo/ios-system-check) 580e9ec (MIT, its licence beside it) |
+| `prebuilt/apps/` | System Check 1.5, built from [xiongnemo/ios-system-check](https://github.com/xiongnemo/ios-system-check) 00cee91 (MIT, its licence beside it) |
 | `prebuilt/silicium/` | Mu-Silicium's UEFI for munch (`SILICIUM_UEFI.fd`), its boot shim and device tree |
 | `prebuilt/BUILD`, `SHA256SUMS` | What it was built from |
 | `source/` | The repository at that commit: the scripts that assemble the package, and the source of everything above |
@@ -27,11 +27,13 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 Run `assemble.bat` on Windows or `bash assemble.sh` on Linux. Assembly asks about backup, sensors, cellular,
 System Check, Sileo, language, other boot arguments and Wi-Fi before any downloads. A kit unpacked beside an older `munch-kit-*`
 reuses that kit's IPSW, IPSW extraction and firmware (and its Wi-Fi network) instead of downloading or pulling them
-again. Connect the phone in Android and allow root if a backup or firmware pull is
+again. Already have the iOS 16.5 IPSW (`iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw`, 6.2 GB)? Drop it on
+`assemble.bat`, or drag it into the window when assembly asks for it (Enter alone downloads it from Apple); on Linux,
+`IPSW=FILE bash assemble.sh`. Connect the phone in Android and allow root if a backup or firmware pull is
 needed. Then assembly
 
 1. optionally backs up the firmware partitions as images, then pulls the missing firmware groups from Android over read-only adb
-2. downloads and unpacks the iOS 16.5 IPSW for the iPhone X (`iPhone10,3`, 20F66), or uses an existing `IPSW=FILE`
+2. downloads and unpacks the iOS 16.5 IPSW for the iPhone X (`iPhone10,3`, 20F66), or uses the one you gave (dropped, dragged in, or `IPSW=FILE`)
 3. builds the boot image from the IPSW's device tree, the loader and the kit's prebuilt Mu-Silicium UEFI. Nothing is compiled from EDK2.
 4. builds the system image, root disk and payload, and writes `ios-munch/` with `start.bat`, `get-log.bat`, adb and fastboot.
 
@@ -64,8 +66,12 @@ Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delive
   fixed settings (CPU governor, touch, sound, GPU, panel, Bluetooth, charging and alioth's daily set) are the munch
   kernel's own defaults, as alioth's are. A `KEY=0` in `settings.txt` still turns one off.
 - `CELLULAR=1` boots with `munch_cell=1`: one SIM (as on alioth; `munch_dsds=1` in settings.txt asks for both, not tested with
-  the kernel's data path), signal and mobile data through the X55. The kernel runs the data session itself
-  (`munch_commcenter=0`); calls and SMS do not work yet, and the Control Center cellular switch stays grey. The X55 restarts before it registers without its own
+  the kernel's data path), signal and mobile data through the X55. iOS's own CommCenter handles the SIM, the signal, the status bar and
+  Settings > Cellular (`munch_commcenter=1`), and the kernel runs the LTE data session beside it
+  (`munch_cc_kernel_data=1`), as the maintainer's tested line does; calls and SMS do not work yet. Settings' Cellular Data
+  switch is handed to the kernel's session (not yet checked on the phone in the kit). Without your carrier's bundle in the
+  system, Settings may show no APN page (not checked). `munch_commcenter=0` in settings.txt goes back to the kit 1.3 line. The X55's GPS feeds
+  Location Services (Maps, the compass's position) from the same modem. The X55 restarts before it registers without its own
   EFS, so assembly reads the phone's `mdm1m9kefs1`-`3` partitions with root, read only, into `source/fw-efs`; the
   RAM boot hands that copy to the modem and drops the modem's writes to it. The copy holds your IMEI: it never
   leaves your computer, and the package that holds it is private. The baseband firmware CommCenter expects (Mav17)
@@ -115,6 +121,33 @@ calibration. On a Windows drive under WSL, restrict access to your account with 
   kernel stops early on another version, say which one in an issue.
 - A boot that resets back to Android in its first seconds has not been seen since kit 1.2 (the likely cause, in the camera's SMMU code, is
   fixed). If it happens, say so in an issue with what you were doing.
-- Cellular (`CELLULAR=1`) carries mobile data only: no calls or SMS yet. The modem needs a cold start (power the phone
+- Cellular (`CELLULAR=1`) carries mobile data and GPS only: no calls or SMS yet, and mobile data stays on until
+  Airplane Mode. The modem needs a cold start (power the phone
   fully off first) and its first start still fails now and then.
 - iOS runs from RAM: settings and data are gone after a reboot.
+
+## Maintainer build from a tag or commit
+
+From the maintainer checkout, run
+`tools/kit-from-ref.sh REF /absolute/path/to/new-worktree /absolute/path/to/prepare-inputs`.
+The executable input setup script runs in the new detached worktree. Use the
+same external inputs as the release build: the iOS 16.5 SDK and extracted IPSW,
+Mesa dependencies, System Check app and its license, and the kit's dummy
+ramdisk. Build project objects in this worktree. The input setup script can
+call the selected revision's tools to prepare these dependencies.
+
+The wrapper uses `git describe --tags --always --long` for the zip name and
+kernel suffix. It configures munch, builds the kernel, Metal seed tool and
+userland, verifies the tracked source still matches the requested commit, then
+runs `tools/make-kit.sh` against that same worktree. For an older revision
+without a packager, the wrapper uses the invoking checkout's copy or
+`KIT_PACKAGER=/absolute/path/to/make-kit.sh`. Its usual input checks, file list
+and source archive apply. The zip stays in the new worktree under `build/kit/`.
+
+## Signed checksums
+
+A release's `SHA256SUMS` can carry an OpenSSH signature, `SHA256SUMS.sig` (`tools/sign-kit.sh KEY SHA256SUMS`,
+namespace `munch-kit`). Check a download with `tools/sign-kit.sh --verify SHA256SUMS`, or on Windows with the
+`ssh-keygen` it ships: `ssh-keygen -Y verify -f allowed_signers -I munch-kit -n munch-kit -s SHA256SUMS.sig < SHA256SUMS`.
+The maintainer's public key is the one line of `devices/munch/kit/allowed_signers`; the private key is never in the
+repository or a kit.

@@ -1281,6 +1281,13 @@ hakios_screen_ddr_off(void)
 	tell("power: display off DDR vote %u (error %d)\n", off_vote, error);
 }
 
+/*
+ * (alioth fb23c36) Told of every display power request, before anything here: bsd/dev/hakios.sleep_census.c
+ * (sleep_census=1) sets it to schedule a look at the SoC's sleep counters; NULL otherwise. It must not block.
+ */
+extern void (*hakios_screen_power_hook)(bool on);
+void (*hakios_screen_power_hook)(bool on);
+
 /* Called with the framebuffer's display-power lock held. */
 bool
 hakios_screen_power(bool on)
@@ -1290,6 +1297,9 @@ hakios_screen_power(bool on)
 	uint32_t khz[EPSS_DOMAINS] = { 0 };
 	bool changed;
 
+	if (hakios_screen_power_hook != NULL) {
+		hakios_screen_power_hook(on);
+	}
 	if (on && !hakios_screen_restore_ddr()) {
 		return false;
 	}

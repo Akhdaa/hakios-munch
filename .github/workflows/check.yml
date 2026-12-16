@@ -40,7 +40,7 @@ jobs:
           # (This replaces two lines of the form `! git ls-files | grep ...`: bash -e does not stop on
           # a negated pipeline, so the first of them could never fail, and a committed screenshot passed.)
           python3 tools/provenance-check.py
-      - name: The provenance check itself: what it lets through and what it stops
+      - name: "The provenance check itself: what it lets through and what it stops"
         run: python3 tools/provenance-test.py
       - name: A run sends only the soc_* values that differ from the kernel's defaults
         run: bash tools/soc-only-changes-test.sh
@@ -68,10 +68,6 @@ jobs:
           python3 tools/docs-check.py
       - name: The Metal plug-in's reading of a .metallib refuses every file cut short or bent (sanitizers)
         run: sh tools/metallib-test.sh
-      - name: The kernel patch applies to Apple's tree
-        run: |
-          git clone -q --depth 1 --branch xnu-8796.121.2 https://github.com/apple-oss-distributions/xnu.git /tmp/xnu
-          git -C /tmp/xnu apply --check "$PWD/xnu/hakios.patch"
       - name: APFS tools self-test
         run: |
           [ -x tools/apfs/run-tests.sh ] && tools/apfs/run-tests.sh || echo "no self-test on this runner"
@@ -82,3 +78,39 @@ jobs:
           python3 tools/soc-args-test-aoss.py
           # ... and tools/new-device.py makes a port's directory from a phone's tree, and refuses what it should
           python3 tools/new-device-test.py
+  kernel-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch optional Apple file systems so their patches run too
+        run: |
+          mkdir -p xnu-src
+          for tag in msdosfs-788.100.31 ntfs-168; do
+            git clone --quiet --depth 1 --branch "$tag" "https://github.com/apple-oss-distributions/${tag%-*}.git" "xnu-src/$tag"
+          done
+      - run: make munch_defconfig DEVICE=munch
+      - run: make kernel-sources DEVICE=munch FRESH_PATCH_CHECK=1
+  scrub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan each incoming commit
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            # a new branch: its own commits, the ones the default branch does not have (the whole history only for
+            # the default branch's first push)
+            base=${{ github.event.repository.default_branch }}
+            if [ "$GITHUB_REF_NAME" != "$base" ] && git fetch --no-tags origin "$base" 2>/dev/null; then
+              tools/scrub-check.sh --range "FETCH_HEAD..$AFTER"
+            else
+              tools/scrub-check.sh --range "$AFTER"
+            fi
+          else
+            git cat-file -e "$BEFORE^{commit}" || git fetch --no-tags origin "$BEFORE"
+            tools/scrub-check.sh --range "$BEFORE..$AFTER"
+          fi
