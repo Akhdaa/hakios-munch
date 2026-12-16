@@ -25,7 +25,7 @@
 #   SYSTEM_CHECK=1/0   include the System Check IPA (default 1; asked when run in a terminal)
 #   SENSORS=1/0        include SLPI firmware and calibration for working sensors (default 1; asked in a terminal)
 #   PERSIST_IMG=FILE   with SENSORS=1, take calibration from an offline dump of your persist partition
-#   CELLULAR=1/0       SIM, signal, SMS and calls (munch_cell=1). Reads your phone's modem EFS partitions (read only)
+#   CELLULAR=1/0       SIM, signal, SMS and calls (munch_cell=1, iOS's own CommCenter, data in the kernel). Reads your phone's modem EFS partitions (read only)
 #                      into fw-efs: it holds your IMEI, so the package stays private (default 1; asked in a terminal)
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
 #   BT_AUDIO=0        leave out the stock Bluetooth audio plug-in
@@ -553,7 +553,9 @@ args="loader_return_after=86400 epoch=$(date +%s) wifi_mac=$mac ${panel_arg}fb_b
 # run156's tested user-space set: smoother Metal completion, proximity, NFC reader
 args="$args metal_wait_qos=1 prox=1 nfc=2"
 if [ "$CELLULAR" = 1 ]; then
-	args="$args munch_cell=1"
+	# iOS's own CommCenter for the SIM, signal and Settings' Cellular page; the kernel keeps the LTE data bearer
+	# (stock CommCenter never starts it on the X55), as the maintainer's tested line runs
+	args="$args munch_cell=1 munch_commcenter=1 munch_cc_kernel_data=1"
 fi
 sensors_status=off
 if [ "$SENSORS" = 1 ]; then

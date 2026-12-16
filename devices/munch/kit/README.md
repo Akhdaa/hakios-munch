@@ -66,9 +66,11 @@ Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delive
   fixed settings (CPU governor, touch, sound, GPU, panel, Bluetooth, charging and alioth's daily set) are the munch
   kernel's own defaults, as alioth's are. A `KEY=0` in `settings.txt` still turns one off.
 - `CELLULAR=1` boots with `munch_cell=1`: one SIM (as on alioth; `munch_dsds=1` in settings.txt asks for both, not tested with
-  the kernel's data path), signal and mobile data through the X55. The kernel runs the data session itself
-  (`munch_commcenter=0`); calls and SMS do not work yet. Mobile data cannot be turned off from Control Center or
-  Settings > Cellular: those switches do not reach the kernel's session (Airplane Mode does). The X55's GPS feeds
+  the kernel's data path), signal and mobile data through the X55. iOS's own CommCenter handles the SIM, the signal, the status bar and
+  Settings > Cellular (`munch_commcenter=1`), and the kernel runs the LTE data session beside it
+  (`munch_cc_kernel_data=1`), as the maintainer's tested line does; calls and SMS do not work yet. Settings' Cellular Data
+  switch is handed to the kernel's session (not yet checked on the phone in the kit). Without your carrier's bundle in the
+  system, Settings may show no APN page (not checked). `munch_commcenter=0` in settings.txt goes back to the kit 1.3 line. The X55's GPS feeds
   Location Services (Maps, the compass's position) from the same modem. The X55 restarts before it registers without its own
   EFS, so assembly reads the phone's `mdm1m9kefs1`-`3` partitions with root, read only, into `source/fw-efs`; the
   RAM boot hands that copy to the modem and drops the modem's writes to it. The copy holds your IMEI: it never
