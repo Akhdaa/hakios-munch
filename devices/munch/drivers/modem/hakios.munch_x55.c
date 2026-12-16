@@ -7899,7 +7899,7 @@ x55_data_request(__unused struct sysctl_oid *oid, __unused void *arg1, __unused 
 
 		if (identity == NULL || !csproc_get_platform_binary(req->p) ||
 		    (strcmp(identity, "com.apple.Preferences") != 0 && strcmp(identity, "com.apple.springboard") != 0 &&
-		    strcmp(identity, "com.apple.coretelephony") != 0)) {
+		    strcmp(identity, "com.apple.coretelephony") != 0 && strcmp(identity, "com.apple.CommCenter") != 0)) {
 			return EPERM;
 		}
 	}
@@ -7930,10 +7930,13 @@ x55_data_status_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __u
  * waiting for munch_commcenter_online, and munch_commcenter_state.m answers stock CommCenter's
  * Cellular Data switch from munch_data_request. */
 static int x55_cc_mode = -1;
+static bool x55_cc_kernel_data;	/* munch_cc_kernel_data=1: the kernel's bearer beside native CommCenter */
 static int
 x55_data_owner_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	int owner = __atomic_load_n(&x55_cc_mode, __ATOMIC_ACQUIRE) == 0;
+	int owner = __atomic_load_n(&x55_cc_mode, __ATOMIC_ACQUIRE) == 0 ||
+	    (__atomic_load_n(&x55_cc_kernel_data, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&x55_commcenter_online, __ATOMIC_ACQUIRE));	/* (CommCenter's start still waits for online) */
 
 	return SYSCTL_OUT(req, &owner, sizeof(owner));
 }
@@ -10096,7 +10099,19 @@ munch_alt_clients_online(bool published)
 	alt_clients.ipv6 = ipv6 == 1;
 	/* Native CommCenter owns all WDS contexts on IP_HW0. Keep the
 	 * independent SMS, voice and LOC clients available on this profile. */
-	const bool kernel_data = x55_data_enabled == 1 && !alt_clients.native;
+	/*
+	 * (2026-12-13) munch_cc_kernel_data=1: the kernel runs the internet bearer itself even beside native
+	 * CommCenter, as the kit's munch_commcenter=0 line (which carries LTE data) and as the OnePlus 8 Pro and
+	 * JopangJovan/hackios-xnu-kernel-umi 924a0a0 do (data in the kernel, CommCenter for SIM, calls and SMS):
+	 * stock CommCenter on this X55 never sends WDS Start Network (run16, run17).
+	 */
+	uint32_t cc_kernel_data = 0;
+	PE_parse_boot_argn("munch_cc_kernel_data", &cc_kernel_data, sizeof(cc_kernel_data));
+	const bool kernel_data = x55_data_enabled == 1 && (!alt_clients.native || cc_kernel_data == 1);
+	__atomic_store_n(&x55_cc_kernel_data, kernel_data && alt_clients.native, __ATOMIC_RELEASE);
+	if (kernel_data && alt_clients.native) {
+		x55_say("munch-x55: data: the kernel runs the internet bearer beside native CommCenter (munch_cc_kernel_data=1)\n");
+	}
 	if (!kernel_data && !alt_clients.sms) return;
 	x55_rpc.client = x55_qrtr_open(x55_rpc_receive, x55_rpc_server, NULL);
 	x55_rpc.voice_details = alt_clients.voice;
@@ -10255,7 +10270,7 @@ munch_alt_clients_tick(void)
 			x55_voice_tick(now, UINT64_MAX, cellular_registered && voice_subscription == sub);
 		}
 	}
-	if (!alt_clients.native) munch_alt_clients_data(now);
+	if (!alt_clients.native || __atomic_load_n(&x55_cc_kernel_data, __ATOMIC_ACQUIRE)) munch_alt_clients_data(now);
 }
 
 static uint8_t *sfr;

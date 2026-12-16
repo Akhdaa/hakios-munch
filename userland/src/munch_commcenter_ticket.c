@@ -124,7 +124,7 @@ ticket_image_added(const struct mach_header *header, intptr_t slide)
 __attribute__((constructor)) static void
 ticket_init(void)
 {
-	char args[2048] = "";
+	char args[4096] = "";
 	size_t size = sizeof(args) - 1;
 	const char *name = getprogname();
 

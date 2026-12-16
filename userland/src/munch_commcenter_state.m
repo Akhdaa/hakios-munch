@@ -197,9 +197,13 @@ static int read_int_sysctl(const char *name, int fallback)
     return sysctlbyname(name, &value, &size, NULL, 0) || size != sizeof(value) ? fallback : value;
 }
 
+/* (run31) The kernel's bearer runs whenever munch_data_status is not UNAVAILABLE: with munch_commcenter=0, and beside
+ * native CommCenter with munch_cc_kernel_data=1. munch_data_owner alone said 0 in the second case (it also waits for
+ * munch_commcenter_online), so Settings' switch reached this file and went no further: the session stayed up. */
 static bool kernel_owns_data(void)
 {
-    return read_int_sysctl(MUNCH_DATA_OWNER, 0) == 1;
+    return read_int_sysctl(MUNCH_DATA_OWNER, 0) == 1 ||
+        read_int_sysctl(MUNCH_DATA_STATUS, MUNCH_DATA_UNAVAILABLE) != MUNCH_DATA_UNAVAILABLE;
 }
 
 /* 0 when done, else the errno for the legacy reply's kError. */
@@ -249,8 +253,10 @@ static bool take_packet_marker(MunchXPC reply)
 static const char *track_request_name(MunchXPC message, const char *key)
 {
     const char *value = xpc_dictionary_get_string(message, key);
-    if (value && key && !strcmp(key, "kRequest") && !strcmp(value, "kPacketSetProperty") && kernel_owns_data())
-        (void)apply_data_setting(message);
+    if (value && key && !strcmp(key, "kRequest") && !strcmp(value, "kPacketSetProperty")) {
+        if (kernel_owns_data()) (void)apply_data_setting(message);
+        else cc_log("Munch CC state: kPacketSetProperty not handed on: the kernel runs no bearer\n");
+    }
     return value;
 }
 
@@ -286,9 +292,13 @@ static MunchXPC track_firmware_reply(MunchXPC request)
         }
         if (!strcmp(request_name, "kPacketGetProperty") && kernel_owns_data()) {
             xpc_dictionary_set_bool(reply, packet_reply_key, true);
-        } else if (!strcmp(request_name, "kPacketSetPropertyWithReply") && kernel_owns_data()) {
-            xpc_dictionary_set_uint64(reply, packet_error_key, (uint64_t)apply_data_setting(request));
-            xpc_dictionary_set_bool(reply, packet_reply_key, true);
+        } else if (!strcmp(request_name, "kPacketSetPropertyWithReply")) {
+            if (kernel_owns_data()) {
+                xpc_dictionary_set_uint64(reply, packet_error_key, (uint64_t)apply_data_setting(request));
+                xpc_dictionary_set_bool(reply, packet_reply_key, true);
+            } else {
+                cc_log("Munch CC state: kPacketSetPropertyWithReply not handed on: the kernel runs no bearer\n");
+            }
         }
     }
     if (reply && xpc_dictionary_get_value(request, firmware_key)) {
@@ -998,6 +1008,48 @@ static void report_signal(id self, SEL name, id context, Result result)
 }
 
 static void (*original_server_start)(id, SEL);
+/* (2026-12-13) munch_cc_kernel_data=1: Settings' and Control Center's Cellular Data switch reach CommCenter by the
+ * modern CoreTelephony path, not the legacy kPacketSetProperty above; CommCenter then builds a CTDataSettings with its new
+ * state for every client (run19: "dataSettingsChanged: cellularDataEnabled=0"). While the kernel runs the bearer, each
+ * change of that state is handed to munch_data_request too. */
+static int data_forwarded = -1;
+static void forward_data_enabled(BOOL value, const char *how)
+{
+    static unsigned seen;
+    if (__atomic_fetch_add(&seen, 1, __ATOMIC_RELAXED) < 4)
+        cc_log("Munch CC state: data settings seen (%s): enabled %d, kernel owns data %d\n", how, value, kernel_owns_data());
+    if (!kernel_owns_data() || data_forwarded == (int)value) return;
+    int enabled = value ? 1 : 0;
+    int error = sysctlbyname(MUNCH_DATA_REQUEST, NULL, NULL, &enabled, sizeof(enabled)) ? errno : 0;
+    if (!error) data_forwarded = enabled;
+    cc_log("Munch CC state: cellular data %s from CommCenter's data settings (%s) rc=%d\n", value ? "on" : "off", how, error);
+}
+
+static void (*original_set_data_enabled)(id, SEL, BOOL);
+static void report_set_data_enabled(id self, SEL cmd, BOOL value)
+{
+    original_set_data_enabled(self, cmd, value);
+    forward_data_enabled(value, "setter");
+}
+
+/* (run20: the setter is never called -- CommCenter makes the object some other way -- but ct.server describes each
+ * dataSettingsChanged object in its log line, so its state is read there) */
+static BOOL (*original_data_enabled)(id, SEL);
+static id (*original_data_description)(id, SEL);
+static id (*original_data_debug)(id, SEL);
+static id report_data_debug(id self, SEL cmd)
+{
+    id text = original_data_debug(self, cmd);
+    forward_data_enabled(original_data_enabled(self, sel_registerName("cellularDataEnabled")), "log");
+    return text;
+}
+static id report_data_description(id self, SEL cmd)
+{
+    id text = original_data_description(self, cmd);
+    forward_data_enabled(original_data_enabled(self, sel_registerName("cellularDataEnabled")), "notification");
+    return text;
+}
+
 static void start_signal_notifications(id self, SEL name)
 {
     original_server_start(self, name);
@@ -1078,6 +1130,20 @@ void munch_commcenter_install_state_bridge(void)
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         *hooks[i].original = method_setImplementation(methods[i], hooks[i].replacement);
     }
+    Class data_settings = NSClassFromString(@"CTDataSettings");
+    Method set_data = data_settings ? class_getInstanceMethod(data_settings, sel_registerName("setCellularDataEnabled:")) : NULL;
+    Method get_data = data_settings ? class_getInstanceMethod(data_settings, sel_registerName("cellularDataEnabled")) : NULL;
+    Method describe = data_settings ? class_getInstanceMethod(data_settings, sel_registerName("description")) : NULL;
+    if (set_data) {
+        original_set_data_enabled = (void (*)(id, SEL, BOOL))method_setImplementation(set_data, (IMP)report_set_data_enabled);
+    }
+    if (get_data && describe) {
+        original_data_enabled = (BOOL (*)(id, SEL))method_getImplementation(get_data);
+        original_data_description = (id (*)(id, SEL))method_setImplementation(describe, (IMP)report_data_description);
+        Method debug = class_getInstanceMethod(data_settings, sel_registerName("debugDescription"));
+        if (debug) original_data_debug = (id (*)(id, SEL))method_setImplementation(debug, (IMP)report_data_debug);
+    }
+    cc_log("Munch CC state: CTDataSettings hooks: setter %d, description %d\n", set_data != NULL, get_data && describe);
     const char *nas_names[] = {"copyRegistrationStatus:completion:", "copyRegistrationDisplayStatus:completion:"};
     ContextMethod *nas_originals[] = {&original_registration, &original_display_registration};
     for (unsigned i = 0; i < sizeof(nas_names) / sizeof(nas_names[0]); i++) {

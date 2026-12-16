@@ -1241,11 +1241,20 @@ old_request(hk_xpc_t peer, hk_xpc_t message, BOOL canSetData)
 			hk_xpc_t setting = xpc_dictionary_get_value(message, "kEnableCellularData");
 			if (setting == NULL) setting = xpc_dictionary_get_value(message, "kEnableCellularDataEx");
 			int error = ENXIO;
+			int enabled = -1;
 			if (data_profile && canSetData && setting != NULL && xpc_get_type(setting) == &_xpc_type_bool) {
-				int enabled = xpc_bool_get_value(setting);
+				enabled = xpc_bool_get_value(setting);
 				error = sysctlbyname(MUNCH_DATA_REQUEST, NULL, NULL, &enabled, sizeof(enabled)) == 0 ? 0 : errno;
 			}
 			xpc_dictionary_set_int64(reply, "kError", error);
+			/* the kit's Cellular Data switch (munch_commcenter=0): what came and what was done with it */
+			int fd = open("/dev/console", O_WRONLY);
+			if (fd >= 0) {
+				dprintf(fd, "hk_telephony: cellular data set: key %s, data profile %d, may set %d, request %d, error %d\n",
+				    setting == NULL ? "none" : xpc_get_type(setting) == &_xpc_type_bool ? "bool" : "other",
+				    data_profile, canSetData, enabled, error);
+				close(fd);
+			}
 		} else if (strcmp(request, "kRadioModuleGetRadioState") == 0) {
 			/* 20F66 radioStateAsString: Online = 0, Offline = 2. */
 			xpc_dictionary_set_uint64(reply, "kRadioState", cell_snapshot.cell.radio_up ? 0 : 2);
