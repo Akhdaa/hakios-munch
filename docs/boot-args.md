@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **886 arguments**: 664 read by the kernel, 43 by the loader, 248 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **888 arguments**: 666 read by the kernel, 43 by the loader, 248 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -741,7 +741,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (290)
+## User space (292)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -886,11 +886,13 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_alt_ims` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_IMS` |  |
 | `munch_alt_rtpok` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_RTPOK` |  |
 | `munch_alt_vops` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_VOPS` |  |
+| `munch_apn` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_APN` |  |
 | `munch_bt` | K | `hakios.munch_bt.c` | `CONFIG_MUNCH_BT` |  |
 | `munch_bt_audio` | U | `init.c` | `CONFIG_MUNCH_BT_AUDIO` |  |
 | `munch_bt_rfr` | K | `hakios.munch_bt.c` | `CONFIG_MUNCH_BT_RFR` |  |
 | `munch_cam` | K | `hakios.munch_camera.c` | `CONFIG_MUNCH_CAM` |  |
 | `munch_cc_actrace` | U | `munch_commcenter_actrace.c` | `CONFIG_MUNCH_CC_ACTRACE` |  |
+| `munch_cc_kernel_data` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_CC_KERNEL_DATA` |  |
 | `munch_cc_ticket` | U | `munch_commcenter_ticket.c` | `CONFIG_MUNCH_CC_TICKET` |  |
 | `munch_cc_trace` | U | `munch_commcenter_trace.m` | `CONFIG_MUNCH_CC_TRACE` |  |
 | `munch_cell_page` | U | `munch_cell_settings.m` | `CONFIG_MUNCH_CELL_PAGE` |  |

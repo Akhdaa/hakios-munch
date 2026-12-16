@@ -9883,6 +9883,30 @@ x55_data_start(uint64_t until, bool ipv6, uint8_t subscription)
 		int error = x55_rpc_call(steps[i].service, steps[i].message, steps[i].tlv, steps[i].length,
 		    until, steps[i].tlv == start ? 15000 : 3000);
 
+		if (error == EIO && steps[i].tlv == start) {
+			/*
+			 * munch_apn=internet  The access point name tried once when the modem refuses to start the data session
+			 * from its own default profile (an empty profile with no carrier bundle to fill it). Only that start
+			 * request carries it: no profile is written, so the modem's settings stay as they are.
+			 */
+			char apn[64] = "internet";
+			uint8_t named[4 + 3 + sizeof(apn)];
+			size_t length;
+
+			if (!PE_parse_boot_argn("munch_apn", apn, sizeof(apn))) {
+				strlcpy(apn, "internet", sizeof(apn));
+			}
+			length = strnlen(apn, sizeof(apn) - 1);
+			if (length != 0) {
+				memcpy(named, start, sizeof(start));
+				named[4] = 0x14;
+				named[5] = (uint8_t)length;
+				named[6] = 0;
+				memcpy(named + 7, apn, length);
+				x55_say("munch-x55: data: the default profile was refused; trying the fallback access point name\n");
+				error = x55_rpc_call(1, 0x20, named, (uint16_t)(7 + length), until, 15000);
+			}
+		}
 		if (error != 0) {
 			x55_say("munch-x55: data: QMI service %#x message %#x failed (%d)\n", steps[i].service, steps[i].message, error);
 			/* An unanswered START can already have a modem-side handle. End the mission

@@ -483,12 +483,14 @@ munch_abm_nv_guard	k
 munch_alt_ims	k
 munch_alt_rtpok	k
 munch_alt_vops	k
+munch_apn	k
 munch_bb_dt	l
 munch_bt	k
 munch_bt_audio	u
 munch_bt_rfr	k
 munch_cam	k
 munch_cc_actrace	u
+munch_cc_kernel_data	k
 munch_cc_ticket	u
 munch_cc_trace	u
 munch_cell	lu
