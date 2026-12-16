@@ -70,7 +70,7 @@ cd "$B"
 # the rest): the sources are taken from the archive again and everything is built anew, about a minute.
 PATCHES=$(cat "${PATCH_FILES[@]}" | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$PATCHES" ]; then
-	[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
+	[ -f mesa-$VERSION.tar.xz ] || curl -sSL --fail --retry 3 --retry-delay 10 -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf mesa-$VERSION build-*
 	tar xJf mesa-$VERSION.tar.xz

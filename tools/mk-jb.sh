@@ -22,7 +22,7 @@ OUT=$ROOT/jb
 mkdir -p "$OUT/debs"
 
 get() {                                                 # fetch into jb/, once
-	[ -s "$OUT/debs/$2" ] || curl -sL --fail -o "$OUT/debs/$2" "$1"
+	[ -s "$OUT/debs/$2" ] || curl -sSL --fail --retry 3 --retry-delay 10 -o "$OUT/debs/$2" "$1"
 }
 get "$MIRROR/bootstraps/$SUITE/bootstrap-iphoneos-arm64.tar.zst" bootstrap.tar.zst
 get "$MIRROR/pool/main/iphoneos-arm64-rootless/$SUITE/sileo/$SILEO" sileo.deb

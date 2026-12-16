@@ -17,7 +17,7 @@ ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 OUT=${XNU_SRC:-$ROOT/xnu-src/xnu-8796.121.2}/bsd/miscfs/apfs/libdeflate
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-curl -sL --fail -o "$TMP/l.tar.gz" \
+curl -sSL --fail --retry 3 --retry-delay 10 -o "$TMP/l.tar.gz" \
 	https://github.com/ebiggers/libdeflate/releases/download/v$VERSION/libdeflate-$VERSION.tar.gz
 echo "$SHA256  $TMP/l.tar.gz" | sha256sum -c --quiet
 tar xzf "$TMP/l.tar.gz" -C "$TMP"
