@@ -554,8 +554,6 @@ args="loader_return_after=86400 epoch=$(date +%s) wifi_mac=$mac ${panel_arg}fb_b
 args="$args metal_wait_qos=1 prox=1 nfc=2"
 # The userland below is always built with WEATHER=1; its Open-Meteo adapter only starts with weather_standin=1
 args="$args weather_standin=1"
-# Apple's own Metal discovery finds the port's driver too (AliothMetal.bundle): System Check's Metal device test passes
-args="$args metal_plugin=1"
 if [ "$CELLULAR" = 1 ]; then
 	# iOS's own CommCenter for the SIM, signal and Settings' Cellular page; the kernel keeps the LTE data bearer
 	# (stock CommCenter never starts it on the X55), as the maintainer's tested line runs
@@ -689,6 +687,11 @@ if [ "$SETTINGS_KEEP" = 0 ]; then
 		echo "# KEY=VALUE, one per line or separated by spaces; # starts a comment."
 		echo "#"
 		echo "#   lang=zh-Hans    Simplified Chinese (lang=zh-Hant: Traditional Chinese; no lang=: English)"
+		echo "#   Optional, off by default: remove the # in front of a line below to turn it on"
+		echo "#   metal_plugin=1: Apple's own Metal discovery finds the port's driver too (System Check's Metal device test)"
+		echo "#   sleep_census=1: log which parts keep the phone awake while the screen is off (for heat and battery reports)"
+		echo "#sleep_census=1"
+		echo "#metal_plugin=1"
 		echo "#   more: docs/boot-args.md in the source"
 		echo "#"
 		for word in "${SETTINGS_WORDS[@]}"; do echo "$word"; done
