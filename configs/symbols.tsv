@@ -109,7 +109,7 @@ CA_VBL	arg	ca_vbl	User space	u	inject.c	CoreAnimation's frame clock from the dis
 CAENV	arg	caenv	User space	u	inject.c,inject_sb.c	CoreAnimation's switches here as in the window server (inject.c), set before QuartzCore reads them
 CAM_AF_SAMPLE	arg	cam_af_sample	User space	u	camera_device.c	Measure settled focus every third frame and skip locked focus
 CAM_AFTER	arg	cam_after	Cameras	k	hakios.camera.c	
-CAM_BIGOUT	arg	cam_bigout	User space	u	camera_device.c	1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 0.
+CAM_BIGOUT	arg	cam_bigout	User space	u	camera_device.c	1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 1 (since 2026-12-17); 0 turns it off.
 CAM_FAKE	arg	cam_fake	Cameras	k	hakios.camera.c	
 CAM_FAKE_FPS	arg	cam_fake_fps	Cameras	k	hakios.camera.c	
 CAM_FRAMES	arg	cam_frames	Cameras	k	hakios.camera.c	
@@ -121,7 +121,7 @@ CAM_KEEP_MB	arg	cam_keep_mb	Cameras	k	hakios.camera.c
 CAM_LAYERLOG	arg	cam_layerlog	User space	u	inject_ui.c	1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0.
 CAM_MODE	arg	cam_mode	Cameras	k	hakios.camera.c	
 CAM_NOFENCE	arg	cam_nofence	User space	u	inject_media.c	1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0.
-CAM_NOPRIMARY	arg	cam_noprimary	User space	u	inject_media.c	1 disables primary capture rect modification in mediaserverd, giving Magnifier a sized preview without the stitcher. Default 0.
+CAM_NOPRIMARY	arg	cam_noprimary	User space	u	inject_media.c	On by default (since 2026-12-17): primary capture rect modification is disabled in mediaserverd, giving Magnifier a sized preview without the stitcher. 0 turns it off.
 CAM_PATTERN	arg	cam_pattern	Cameras	k	hakios.camera.c	
 CAM_PHY_BASE	hex	cam_phy_base	User space	k	hakios.munch_camera.c	
 CAM_PIECES	arg	cam_pieces	User space	u	camera_device.c	

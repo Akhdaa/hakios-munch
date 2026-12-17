@@ -46,6 +46,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -860,14 +861,14 @@ static bool af_sample;
 /* cam_profile=1  Report per-stage timing for camera frames. */
 static bool camera_profile;
 /* Photo-format video data output cadence. Zero retains sensor rendering. */
-static uint32_t bigout_every;
+static uint32_t bigout_every = 1;     /* cam_bigout, on by default since 2026-12-17 (alioth 271ea041) */
 static bool camera_args_valid;
 static char camera_args[4096];
 static pthread_once_t camera_args_once = PTHREAD_ONCE_INIT;
 static pthread_once_t render_options_once = PTHREAD_ONCE_INIT;
 
 static unsigned long
-boot_arg(const char *name)
+boot_arg_or(const char *name, unsigned long missing)
 {
 	size_t length = strlen(name);
 
@@ -879,7 +880,13 @@ boot_arg(const char *name)
 			return (*end == '\0' || *end == ' ') ? count : 0;
 		}
 	}
-	return 0;
+	return missing;
+}
+
+static unsigned long
+boot_arg(const char *name)
+{
+	return boot_arg_or(name, 0);
 }
 
 /*
@@ -903,7 +910,8 @@ read_camera_args(void)
 		return;
 	}
 	camera_args_valid = true;
-	unsigned long every = boot_arg("cam_bigout");
+	/* (12-17: on by default, the owner's word; cam_bigout=0 off) */
+	unsigned long every = boot_arg_or("cam_bigout", ULONG_MAX) == ULONG_MAX ? 1 : boot_arg("cam_bigout");
 	bigout_every = every > 30 ? 30 : (uint32_t)every;
 }
 
@@ -1358,7 +1366,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 }
 
 /*
- * (2026-12-15) Boot-arg cam_bigout=N (off by default; N 1-30): a moving-picture output as big as the photograph is made
+ * (2026-12-15) Boot-arg cam_bigout=N (1 by default since 2026-12-17, the owner's word; cam_bigout=0 off; N 1-30): a moving-picture output as big as the photograph is made
  * from the preview's picture, scaled up, instead of from the sensor, and given every Nth frame (1: every frame).
  * Magnifier's session (Photo preset, a high-resolution photo output, a BGRA video data output) has the graph enable
  * PrimaryScaler at 4032x3024 420f beside the 1504x1128 preview (SecondaryScaler) and StillImage, and this process made

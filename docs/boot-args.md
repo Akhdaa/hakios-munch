@@ -16,11 +16,11 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `bb_state` | 1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0. |
 | `blk_wfe` | 1 enables an event-stream wait in the loader's block mailbox loop. Default 0. |
 | `ca_metal` | 1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0. |
-| `cam_bigout` | 1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 0. |
+| `cam_bigout` | 1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 1 (since 2026-12-17); 0 turns it off. |
 | `cam_graphlog` | 1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0. |
 | `cam_layerlog` | 1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0. |
 | `cam_nofence` | 1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0. |
-| `cam_noprimary` | 1 disables primary capture rect modification in mediaserverd, giving Magnifier a sized preview without the stitcher. Default 0. |
+| `cam_noprimary` | On by default (since 2026-12-17): primary capture rect modification is disabled in mediaserverd, giving Magnifier a sized preview without the stitcher. 0 turns it off. |
 | `cam_sinklog` | 1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0. |
 | `cc_d22` | 0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1. |
 | `corenfc` | Core NFC service is enabled when nfc=2. Set 0 to disable the service. |

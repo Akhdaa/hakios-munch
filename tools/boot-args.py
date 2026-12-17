@@ -64,7 +64,7 @@ BOOT_VALUE = re.compile(r'\b(?:boot_value|metal_allow_arg|boot_arg_uint)\(\s*(?:
 HM_ARG = re.compile(r'\b(?:hm_boot_arg_set|boot_word)\(\s*"([a-z][a-z0-9_]*)=')
 # Based on xiongnemo/hakios-alioth 1da2607e (userland/src/inject_media.c).
 # The media method table's final initializer is an optional whole-word boot argument.
-MEDIA_GATE = re.compile(r',\s*"([a-z][a-z0-9_]*)=1"\s*\},')
+MEDIA_GATE = re.compile(r',\s*"([a-z][a-z0-9_]*)=[01]"\s*\},')      # only_with "x=1", or off_with "x=0"
 WORD_ARG = re.compile(r'\b(?:has_boot_arg|boot_arg)\(\s*(?:arguments|args),\s*"([a-z][a-z0-9_]*)=')
 
 # the group an argument is listed under: by the file that reads it (the first match decides)
@@ -233,11 +233,11 @@ MUNCH_FEATURE_ARGS = {
     "bb_state": "1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.",
     "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
     # Based on xiongnemo/hakios-alioth d6b3900f (docs/alioth/boot-args.md).
-    "cam_bigout": "1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 0.",
+    "cam_bigout": "1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 1 (since 2026-12-17); 0 turns it off.",
     "cam_graphlog": "1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0.",
     "cam_layerlog": "1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0.",
     "cam_nofence": "1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0.",
-    "cam_noprimary": "1 disables primary capture rect modification in mediaserverd, giving Magnifier a sized preview without the stitcher. Default 0.",
+    "cam_noprimary": "On by default (since 2026-12-17): primary capture rect modification is disabled in mediaserverd, giving Magnifier a sized preview without the stitcher. 0 turns it off.",
     "cam_sinklog": "1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0.",
     "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
     "cc_d22": "0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.",
