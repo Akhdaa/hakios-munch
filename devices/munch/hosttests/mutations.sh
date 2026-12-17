@@ -35,6 +35,8 @@ m psci_sleep_test $F 'key_misses = 0;' '(void)key_misses;' \
 	'a power-key answer does not start the misses again'
 m psci_sleep_test $F 'if (hakios_sleep_alive(feed)) {' 'if (hakios_sleep_alive(feed) && 0) {' \
 	'the loaders stop no longer wakes it'
+m psci_sleep_test $F '} else if (hakios_sleep_run_over()) {' '} else if (0) {' \
+	'the end of the run by the counter (loader_return_wall=1) no longer wakes it'
 m psci_sleep_test $F 'feed = now - last_alive >= alive;' 'feed = now - last_alive >= 3 * alive;' \
 	'the watchdog fed every 30 s, not 10'
 m psci_sleep_test $F 'uint64_t tick = frequency * PSCI_SLEEP_TICK_MS / 1000' 'uint64_t tick = frequency * PSCI_SLEEP_TICK_MS / 500' \
