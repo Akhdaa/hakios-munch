@@ -554,6 +554,8 @@ args="loader_return_after=86400 epoch=$(date +%s) wifi_mac=$mac ${panel_arg}fb_b
 args="$args metal_wait_qos=1 prox=1 nfc=2"
 # The userland below is always built with WEATHER=1; its Open-Meteo adapter only starts with weather_standin=1
 args="$args weather_standin=1"
+# Apple's own Metal discovery finds the port's driver too (AliothMetal.bundle): System Check's Metal device test passes
+args="$args metal_plugin=1"
 if [ "$CELLULAR" = 1 ]; then
 	# iOS's own CommCenter for the SIM, signal and Settings' Cellular page; the kernel keeps the LTE data bearer
 	# (stock CommCenter never starts it on the X55), as the maintainer's tested line runs

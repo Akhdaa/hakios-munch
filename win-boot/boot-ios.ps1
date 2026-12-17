@@ -101,7 +101,7 @@ function Prepare-Payload([string]$Path) {
                 'gpu_recover','loader_return_after','cam','epoch','mic','slpi','hw','munch_charge','munch_bt','jb','touch_exit',
                 'panel_hz','fb_back','metal','fb_direct','touch_sync','fb_color','metal_apps','appgl_lazy','pb_store','munch_bt_audio',
                 'cpugov','gov_idle','metal_wait_qos','prox','nfc','munch_cell',
-                'munch_commcenter','munch_cc_kernel_data','weather_standin')
+                'munch_commcenter','munch_cc_kernel_data','weather_standin','metal_plugin')
             $keys = @($arguments | ForEach-Object { ($_ -split '=', 2)[0] })
             if ($Bluetooth) { $allowedKeys += 'munch_bt' }
             if (@($keys | Where-Object { $_ -notin $allowedKeys }).Count -or
