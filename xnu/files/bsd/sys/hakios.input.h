@@ -1,3 +1,4 @@
+/* Ported from xiongnemo/hakios-alioth 7013db79 (devices/redmi-k40/overlays/xnu/files/bsd/sys/hakios.input.h), MIT. */
 /* USB HID protocol from xiongnemo/hakios-alioth d16cafe and 97e8827. */
 /*
  * /dev/hakios-touch: touch samples on their way from whoever produces them to the
@@ -104,6 +105,12 @@ void hakios_adreno_stop(void);         /* before that, where the ending is no pa
 void hakios_adreno_minute(void);       /* once a minute: a line about how warm the GPU is, if it is in use */
 void hakios_wifi_init(void);           /* boot-arg wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
 void hakios_adsp_init(void);           /* boot-arg adsp=1: the phone's audio DSP started and linked; adsp_step=N: the first N steps */
+#if defined(HAKIOS_MUNCH_CDSP)
+void hakios_cdsp_init(void);
+void hakios_cdsp_stop(void);
+void hakios_cdsp_quiesce(void);
+extern volatile int hakios_cdsp_active;
+#endif
 void hakios_slpi_init(void) __attribute__((weak));     /* slpi=1: the POCO F4's sensor DSP (devices/munch/drivers/sensors) */
 void hakios_mpss_init(void);           /* boot-arg modem=1: the phone's modem started and linked; modem_step=N: the first N steps */
 void hakios_wifi_stop(void);           /* where a run ends in order: the Wi-Fi DSP, if it was started, shut down */

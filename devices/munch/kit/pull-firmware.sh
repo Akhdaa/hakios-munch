@@ -1,4 +1,5 @@
 #!/bin/bash
+# Ported from xiongnemo/hakios-alioth 6e319549 (devices/redmi-k40/kit/pull-firmware.sh), MIT.
 # devices/munch/kit/pull-firmware.sh ROOT [--needed]: cache the POCO F4 firmware in ROOT/fw-*.
 # All phone access is read only via adb. --needed lists the groups requiring the phone and does not contact it.
 # ADB=... selects adb, FW_PULL=1 refreshes all enabled groups, FW_FROM=DIR imports another cache,
@@ -19,7 +20,7 @@ case "$mode" in ''|--needed) ;; *) die "unknown option: $mode" ;; esac
 sensor_pull=$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/../pull-sensors.sh
 if [ -n "$FW_FROM" ]; then FW_FROM=$(realpath -m -- "$FW_FROM"); fi
 cd "$ROOT"
-groups=(fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-haptic fw-sensors fw-modem fw-efs)
+groups=(fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-haptic fw-sensors fw-modem fw-efs fw-cdsp)
 
 any_file() {
 	local path
@@ -47,6 +48,11 @@ has_required_files() {
 		fw-sensors) has_sensor_firmware "$dir" ;;
 		fw-modem) has_files "$dir/sdx55m" ;;
 		fw-efs) [ -s "$dir/efs1.bin" ] && [ -s "$dir/efs2.bin" ] ;;
+		fw-cdsp)
+			# An absent optional image is valid. A split image needs both its header and segments.
+			if [ -e "$dir/cdsp.mdt" ] || any_file "$dir"/cdsp.b[0-9][0-9]; then
+				[ -s "$dir/cdsp.mdt" ] && any_file "$dir"/cdsp.b[0-9][0-9]
+			fi ;;
 		fw-haptic|fw-camera) return 0 ;; # some Android builds omit optional blobs
 	esac
 }
@@ -71,6 +77,7 @@ group_complete() {
 	case "$group" in
 		fw-haptic) [ -s "$dir/aw8697_haptic.bin" ] ;;
 		fw-camera) any_file "$dir"/com.qti.sensormodule.munch_*.bin && any_file "$dir"/com.qti.tuned.munch_*.bin ;;
+		fw-cdsp) [ -s "$dir/cdsp.mdt" ] && any_file "$dir"/cdsp.b[0-9][0-9] ;;
 		fw-sensors)
 			has_files "$dir/sensors/vendor/etc/sensors" && has_files "$dir/sensors/usr/lib/qcom/adsp" &&
 				has_files "$dir/sensors/sys/devices/soc0" && has_files "$dir/sensors/mnt/vendor/persist/sensors" ;;
@@ -105,6 +112,10 @@ plan_firmware() {
 			else
 				skips+=("$group")
 			fi
+		elif [ "$group" = fw-cdsp ] && [ ! -d "$group" ] && [ "${FW_PULL:-}" != 1 ] &&
+				[ "${CDSP:-0}" != 1 ] && [ "${#needed[@]}" -eq 0 ]; then
+			# Collect it on an ordinary pull. An older complete kit can still assemble offline.
+			continue
 		elif [ "${FW_PULL:-}" = 1 ] || ! group_complete . "$group"; then
 			needed+=("$group")
 		else
@@ -196,6 +207,19 @@ pull_group() {
 				if [ ! -s "$stage/efs$name.bin" ]; then rm -f "$stage/efs$name.bin"; continue; fi
 				size=$(stat -c %s "$stage/efs$name.bin")
 				[ "$size" -ge 512 ] && [ "$size" -le $((8 << 20)) ] || die "mdm1m9kefs$name read back $size bytes"
+			done
+			;;
+		fw-cdsp)
+			optional_rtar /vendor/firmware_mnt/image "$stage" 'cdsp.*'
+			if [ -s "$stage/cdsp.mdt" ]; then
+				optional_rtar /vendor/dsp/cdsp "$stage" 'fastrpc_shell_unsigned_3'
+				[ -s "$stage/fastrpc_shell_unsigned_3" ] || echo "pull-firmware: no unsigned cDSP shell (check 3)" >&2
+			else
+				echo "pull-firmware: no cDSP image supplied by Android" >&2
+			fi
+			# These two skels are supplied locally and survive a firmware refresh.
+			for name in libhakios_hvx_skel.so libcalculator_skel.so; do
+				if [ -s "$group/$name" ]; then cp -p -- "$group/$name" "$stage/"; fi
 			done
 			;;
 		fw-camera) optional_rtar /vendor/lib64/camera "$stage" 'com.qti.sensormodule.munch_*.bin com.qti.tuned.munch_*.bin' ;;

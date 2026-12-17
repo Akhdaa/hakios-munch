@@ -93,6 +93,8 @@ BL_AUTO_PCT	arg	bl_auto_pct	GPU and display	k	MiniIOMobileFramebuffer.cpp
 BL_DIM_MS	arg	bl_dim_ms	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 BL_PANEL_DIM	arg	bl_panel_dim	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 BLK_WFE	arg	blk_wfe	Loader	l	loader.c	1 enables an event-stream wait in the loader's block mailbox loop. Default 0.
+BOARD_PIL_CDSP	arg	board_pil_cdsp	Compute DSP	k	hakios.cdsp.c	Physical base of the cDSP firmware carveout. The munch device tree gives 0x87800000.
+BOARD_PIL_CDSP_SIZE	arg	board_pil_cdsp_size	Compute DSP	k	hakios.cdsp.c	Size of the cDSP firmware carveout in bytes. The munch device tree gives 0x01400000.
 BOARD_PIL_GPU	arg	board_pil_gpu	GPU and display	k	hakios.adreno.c	
 BOARD_PIL_GPU_SIZE	arg	board_pil_gpu_size	GPU and display	k	hakios.adreno.c	
 BT	arg	bt	User space	k	hakios.bt.c	
@@ -139,6 +141,29 @@ CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c
 CBLOG	arg	cblog	User space	u	inject.c	CoreBrightness's own words on the console
 CC_D22	arg	cc_d22	User space	u	munch_commcenter_dsds.c	0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.
 CC_FADE	arg	cc_fade	User space	u	inject_sb.c	
+CDSP	arg	cdsp	Compute DSP	k	hakios.cdsp.c,hakios.input.c	Set to 1 to run the six compute DSP checks after root mount. Default off.
+CDSP_AGAIN	arg	cdsp_again	Compute DSP	k	hakios.cdsp.c	Set to 1 to retry startup even if a previously running DSP did not acknowledge stop. Default off.
+CDSP_CACHED	arg	cdsp_cached	Compute DSP	k	hakios.cdsp.c	Make process memory and apps_mem heap pages cacheable and inner-shareable. Default off. Call buffers, the log ring and check 6 buffers remain non-cacheable.
+CDSP_CALL_MS	arg	cdsp_call_ms	Compute DSP	k	hakios.cdsp.c	FastRPC call timeout in milliseconds. Accepts 100–60000, default 5000.
+CDSP_CALLS	arg	cdsp_calls	Compute DSP	k	hakios.cdsp.c	Number of timed INFO round trips in check 4. Accepts 1–1000, default 100.
+CDSP_CB_MASK	arg	cdsp_cb_mask	Compute DSP	k	hakios.cdsp.c	SMMU stream match mask. Default 0x460. Zero requests an exact match.
+CDSP_CB_SID	arg	cdsp_cb_sid	Compute DSP	k	hakios.cdsp.c	SMMU stream ID for the compute context. Default 0x1001.
+CDSP_CREATE_IN	arg	cdsp_create_in	Compute DSP	k	hakios.cdsp.c	Number of FastRPC INIT_CREATE inputs. Default 6. Select 4 for the mainline Linux layout.
+CDSP_CX	arg	cdsp_cx	Compute DSP	k	hakios.cdsp.c	CX rail corner requested during bring-up. Default 384. Zero skips the vote. A successful vote lasts until reset.
+CDSP_DELAY	arg	cdsp_delay	Compute DSP	k	hakios.cdsp.c	Delay startup after root mount by 1–600 seconds. Default 0.
+CDSP_FD100	arg	cdsp_fd100	Compute DSP	k	hakios.cdsp.c	Start apps_std file numbers at 100. Default off starts at 0.
+CDSP_INITMEM_MB	arg	cdsp_initmem_mb	Compute DSP	k	hakios.cdsp.c	Initial unsigned process memory in MiB. Accepts 1–16, default 4.
+CDSP_IPCC	arg	cdsp_ipcc	Compute DSP	k	hakios.cdsp.c	Enable cDSP IPCC doorbells. Default off so the audio and sensor DSPs can keep their shared interrupt.
+CDSP_LISTEN	arg	cdsp_listen	Compute DSP	k	hakios.cdsp.c	Seconds to listen for QRTR services during link bring-up. Default 1.
+CDSP_MAP_ALIGN	arg	cdsp_map_align	Compute DSP	k	hakios.cdsp.c	Align DSP mappings to their size rounded up to a power of two, capped at 2 MiB. Default 1 for all mappings. 0 uses 4 KiB placement, 2 aligns only process memory and 3 only apps_mem blocks.
+CDSP_MSGD	arg	cdsp_msgd	Compute DSP	k	hakios.cdsp.c	Enable the unsigned shell’s FARF log. 0 disables it (default), 1 selects filter 0x1f001f, and other values supply a level mask.
+CDSP_PAUSE	arg	cdsp_pause	Compute DSP	k	hakios.cdsp.c	Milliseconds to pause after each new step is announced. Default 500.
+CDSP_QUIET	arg	cdsp_quiet	Compute DSP	k	hakios.cdsp.c	Send only summaries to the loader log during the checks. Default off.
+CDSP_STAGE	arg	cdsp_stage	Compute DSP	k	hakios.cdsp.c	Stop after check 1–6 and shut down the DSP. The default runs all six.
+CDSP_URI	arg	cdsp_uri	Compute DSP	k	hakios.cdsp.c	Select calc to open and close the locally supplied calculator skel at check 4 and stop. Default opens the HakiOS HVX skel and continues.
+CDSP_VADSP32	arg	cdsp_vadsp32	Compute DSP	k	hakios.cdsp.c	Return only the low 32 bits of the apps_mem DSP address. Default off returns the whole address.
+CDSP_VAPPS	arg	cdsp_vapps	Compute DSP	k	hakios.cdsp.c	Include the host address in apps_mem heap replies. Default off returns zero.
+CDSP_WAIT	arg	cdsp_wait	Compute DSP	k	hakios.cdsp.c	Seconds to wait for the DSP ready indication. Default 5.
 CELL_IPV4_GUARD	arg	cell_ipv4_guard	Cellular	k	hakios.cell.c	route only IPv4 unicast, validate local DHCP, and refresh changed leases (upstream 41e9deb0 and 95e2d6d2)
 CHARGE_CP	arg	charge_cp	User space	k	hakios.munch_battery.c	Enable the master pump over USB PD PPS on munch
 CHARGE_CP_MW	arg	charge_cp_mw	User space	k	hakios.munch_battery.c	Set the PPS cap in decimal mW. Clamp below 5000 and refuse above 20000
@@ -244,7 +269,7 @@ GLFETCH	arg	glfetch	GPU and display	u	eagl.c,eagl_app.c
 GLFRAMES	arg	glframes	GPU and display	u	eagl.c,eagl_app.c	
 GLGROUP	arg	glgroup	GPU and display	u	eagl.c,eagl_app.c	
 GLINK_FOLLOW	arg	glink_follow	Audio and battery	k	hakios.adsp.c	Fast polls after DSP traffic and unwaited APR sends, with glink_idle enabled
-GLINK_IDLE	arg	glink_idle	Audio and battery	k	hakios.adsp.c,hakios.munch_slpi.c	
+GLINK_IDLE	arg	glink_idle	Audio and battery	k	hakios.adsp.c,hakios.cdsp.c,hakios.munch_slpi.c	after LINK_QUIET looks in a row that found nothing -- no ring of the DSP's, no change in its
 GLINK_IRQ	arg	glink_irq	User space	k	hakios.ipcc.c	
 GLNO	arg	glno	User space	u	inject.c	
 GLNUMBERS	arg	glnumbers	GPU and display	u	eagl.c,eagl_app.c	

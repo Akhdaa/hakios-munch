@@ -1,3 +1,4 @@
+/* Ported from xiongnemo/hakios-alioth 7013db79 (devices/redmi-k40/overlays/xnu/files/osfmk/arm64/loader_return.c), MIT. */
 /* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/osfmk/arm64/loader_return.c. */
 /* APSS watchdog lease adapted from printlndarling/hakios-thyme dc1cc4e. */
 /* OTG quiesce from xiongnemo/hakios-alioth 086d6e3. */
@@ -78,6 +79,11 @@ extern void hakios_torch_quiesce(void);
 extern void hakios_camera_quiesce(void);
 extern void hakios_munch_x55_stop(void) __attribute__((weak));
 extern void hakios_munch_modem_quiesce(void) __attribute__((weak));    /* devices/munch/drivers/modem */
+#if defined(HAKIOS_MUNCH_CDSP)
+extern void hakios_cdsp_stop(void);
+extern void hakios_cdsp_quiesce(void);
+extern volatile int hakios_cdsp_active;
+#endif
 extern void hakios_slpi_quiesce(void) __attribute__((weak));   /* devices/munch/drivers/sensors (the sensor DSP) */
 extern void hakios_slpi_stop(void) __attribute__((weak));
 extern void hakios_munch_display_quiesce(void) __attribute__((weak));        /* devices/munch/drivers/display (page flips) */
@@ -493,6 +499,12 @@ loader_return(void)
 		hakios_slpi_quiesce();  /* nor the sensor DSP */
 		RETURN_TRACE("slpi_quiesce");
 	}
+#if defined(HAKIOS_MUNCH_CDSP)
+	if (hakios_cdsp_active) {
+		hakios_cdsp_quiesce();
+		RETURN_TRACE("cdsp_quiesce");
+	}
+#endif
 	if (hakios_munch_display_quiesce != NULL) {
 		hakios_munch_display_quiesce();         /* the display engine back on Silicium's framebuffer */
 		RETURN_TRACE("display_quiesce");
@@ -648,6 +660,12 @@ loader_return_stop_devices(bool stop_mpss)
 		hakios_slpi_stop();
 		RETURN_TRACE("slpi_stop");
 	}
+#if defined(HAKIOS_MUNCH_CDSP)
+	if (hakios_cdsp_active) {
+		hakios_cdsp_stop();
+		RETURN_TRACE("cdsp_stop");
+	}
+#endif
 	if (stop_mpss) {
 		hakios_mpss_stop();
 		RETURN_TRACE("mpss_stop");

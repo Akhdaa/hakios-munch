@@ -17,6 +17,8 @@
 #   WIFI_SETUP=preconfigured (default) reuse or ask for a boot-time network. An empty name selects Settings.
 #   WIFI_SETUP=settings      choose the network in Settings and omit any saved password from this package.
 #   WIFI_RSSI_EVENT=1/0      report Wi-Fi signal strength immediately on reconnect (default 1).
+# Ported from xiongnemo/hakios-alioth 6e319549 (devices/redmi-k40/kit/assemble.sh), MIT.
+#   fw-cdsp is an optional cache group imported by kit/pull-firmware.sh with FW_FROM.
 #   FW_FROM=DIR        take the fw-* directories from DIR instead of the phone (a second assembly; an older
 #                      munch-kit-* beside this one is found by itself, with its IPSW and IPSW extraction)
 #   FW_PULL=1          pull every enabled firmware group again (complete groups are reused by default)

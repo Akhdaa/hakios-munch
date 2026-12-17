@@ -1,0 +1,6 @@
+# Ported from xiongnemo/hakios-alioth 7013db79 (devices/redmi-k40/xnu-device.patch), MIT.
+
+driver MUNCH_CDSP
+	file    bsd/dev/hakios.cdsp.c
+	requires MUNCH_RPMH
+	help    SM8250 compute DSP bring-up and FastRPC/HVX checks, started only with cdsp=1

@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **899 arguments**: 671 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **924 arguments**: 696 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -15,6 +15,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `airplane` | 1 starts iOS in airplane mode with Wi-Fi kept on (the three settings iOS writes, each only when absent; alioth e6aec69). Default 0. |
 | `bb_state` | 1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0. |
 | `blk_wfe` | 1 enables an event-stream wait in the loader's block mailbox loop. Default 0. |
+| `board_pil_cdsp` | Physical base of the cDSP firmware carveout. The munch device tree gives 0x87800000. |
+| `board_pil_cdsp_size` | Size of the cDSP firmware carveout in bytes. The munch device tree gives 0x01400000. |
 | `ca_metal` | 1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0. |
 | `cam_bigout` | 1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 1 (since 2026-12-17); 0 turns it off. |
 | `cam_graphlog` | 1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0. |
@@ -23,6 +25,29 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_noprimary` | On by default (since 2026-12-17): primary capture rect modification is disabled in mediaserverd, giving Magnifier a sized preview without the stitcher. 0 turns it off. |
 | `cam_sinklog` | 1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0. |
 | `cc_d22` | 0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1. |
+| `cdsp` | Set to 1 to run the six compute DSP checks after root mount. Default off. |
+| `cdsp_again` | Set to 1 to retry startup even if a previously running DSP did not acknowledge stop. Default off. |
+| `cdsp_cached` | Make process memory and apps_mem heap pages cacheable and inner-shareable. Default off. Call buffers, the log ring and check 6 buffers remain non-cacheable. |
+| `cdsp_call_ms` | FastRPC call timeout in milliseconds. Accepts 100–60000, default 5000. |
+| `cdsp_calls` | Number of timed INFO round trips in check 4. Accepts 1–1000, default 100. |
+| `cdsp_cb_mask` | SMMU stream match mask. Default 0x460. Zero requests an exact match. |
+| `cdsp_cb_sid` | SMMU stream ID for the compute context. Default 0x1001. |
+| `cdsp_create_in` | Number of FastRPC INIT_CREATE inputs. Default 6. Select 4 for the mainline Linux layout. |
+| `cdsp_cx` | CX rail corner requested during bring-up. Default 384. Zero skips the vote. A successful vote lasts until reset. |
+| `cdsp_delay` | Delay startup after root mount by 1–600 seconds. Default 0. |
+| `cdsp_fd100` | Start apps_std file numbers at 100. Default off starts at 0. |
+| `cdsp_initmem_mb` | Initial unsigned process memory in MiB. Accepts 1–16, default 4. |
+| `cdsp_ipcc` | Enable cDSP IPCC doorbells. Default off so the audio and sensor DSPs can keep their shared interrupt. |
+| `cdsp_listen` | Seconds to listen for QRTR services during link bring-up. Default 1. |
+| `cdsp_map_align` | Align DSP mappings to their size rounded up to a power of two, capped at 2 MiB. Default 1 for all mappings. 0 uses 4 KiB placement, 2 aligns only process memory and 3 only apps_mem blocks. |
+| `cdsp_msgd` | Enable the unsigned shell’s FARF log. 0 disables it (default), 1 selects filter 0x1f001f, and other values supply a level mask. |
+| `cdsp_pause` | Milliseconds to pause after each new step is announced. Default 500. |
+| `cdsp_quiet` | Send only summaries to the loader log during the checks. Default off. |
+| `cdsp_stage` | Stop after check 1–6 and shut down the DSP. The default runs all six. |
+| `cdsp_uri` | Select calc to open and close the locally supplied calculator skel at check 4 and stop. Default opens the HakiOS HVX skel and continues. |
+| `cdsp_vadsp32` | Return only the low 32 bits of the apps_mem DSP address. Default off returns the whole address. |
+| `cdsp_vapps` | Include the host address in apps_mem heap replies. Default off returns zero. |
+| `cdsp_wait` | Seconds to wait for the DSP ready indication. Default 5. |
 | `corenfc` | Core NFC service is enabled when nfc=2. Set 0 to disable the service. |
 | `corenfc_ndef` | 1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0. |
 | `ddr_cpu_pct` | Busiest core load in a CPU group that requests full memory bandwidth with demand enabled. Range 10–100 percent. Default 70. |
@@ -430,7 +455,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `battery_time` | K | `hakios.battery.cpp` | `CONFIG_BATTERY_TIME` |  |
 | `battmgr` | K | `hakios.adsp.c` | `CONFIG_BATTMGR` |  |
 | `glink_follow` | K | `hakios.adsp.c` | `CONFIG_GLINK_FOLLOW` |  |
-| `glink_idle` | K | `hakios.adsp.c`, `hakios.munch_slpi.c` | `CONFIG_GLINK_IDLE` |  |
+| `glink_idle` | K | `hakios.adsp.c`, `hakios.cdsp.c`, `hakios.munch_slpi.c` | `CONFIG_GLINK_IDLE` |  |
 | `mic` | K | `hakios.mic.c` | `CONFIG_MIC` |  |
 | `mic_adc` | K | `hakios.mic.c` | `CONFIG_MIC_ADC` |  |
 | `mic_dec` | K | `hakios.mic.c` | `CONFIG_MIC_DEC` |  |
@@ -487,6 +512,45 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_settle` | K | `hakios.camera.c` | `CONFIG_CAM_SETTLE` |  |
 | `cam_shutter` | K | `hakios.camera.c` | `CONFIG_CAM_SHUTTER` |  |
 | `cam_vblank` | K | `hakios.camera.c` | `CONFIG_CAM_VBLANK` |  |
+
+## Compute DSP (25)
+
+<!-- Ported from xiongnemo/hakios-alioth 3b48dc23 (docs/alioth/boot-args.md), MIT. -->
+The six checks cover TrustZone boot, SMP2P/GLINK and FastRPC, unsigned process creation, skel open and timed INFO calls, 128-byte HVX and VTCM, and mapped-buffer add and preview. The driver records each step with `cdsp:`, releases the process and shuts down the DSP.
+
+Use the phone’s matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` in the local `fw-cdsp/` cache. Image assembly stages them in `/fw/cdsp` with the project’s `libhakios_hvx_skel.so`. Set `CDSP=1` to include them in the small RAM image too. For `cdsp_uri=calc`, supply `libcalculator_skel.so` in that cache.
+
+On the upstream K40, the first three checks passed on December 10 (ready after 47 ms, CX corner 384, SMMU match register 8 and six INIT_CREATE inputs). With 4 KiB placement both skels failed to open. On December 13 size-aligned mappings let the HVX skel open and all 14 steps pass, including a 1 MiB add matching the CPU. These measurements are from the K40. Hardware verification on munch is pending.
+
+`cdsp_msgd` uses a 64 KiB ring polled every 20 ms. The driver prints at most 25 messages per second and 600 per run, up to 240 characters each.
+
+| Argument | Layer | Read by | Configuration | Set by |
+|---|---|---|---|---|
+| `board_pil_cdsp` | K | `hakios.cdsp.c` | `CONFIG_BOARD_PIL_CDSP` |  |
+| `board_pil_cdsp_size` | K | `hakios.cdsp.c` | `CONFIG_BOARD_PIL_CDSP_SIZE` |  |
+| `cdsp` | K | `hakios.cdsp.c`, `hakios.input.c` | `CONFIG_CDSP` |  |
+| `cdsp_again` | K | `hakios.cdsp.c` | `CONFIG_CDSP_AGAIN` |  |
+| `cdsp_cached` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CACHED` |  |
+| `cdsp_call_ms` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CALL_MS` |  |
+| `cdsp_calls` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CALLS` |  |
+| `cdsp_cb_mask` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CB_MASK` |  |
+| `cdsp_cb_sid` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CB_SID` |  |
+| `cdsp_create_in` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CREATE_IN` |  |
+| `cdsp_cx` | K | `hakios.cdsp.c` | `CONFIG_CDSP_CX` |  |
+| `cdsp_delay` | K | `hakios.cdsp.c` | `CONFIG_CDSP_DELAY` |  |
+| `cdsp_fd100` | K | `hakios.cdsp.c` | `CONFIG_CDSP_FD100` |  |
+| `cdsp_initmem_mb` | K | `hakios.cdsp.c` | `CONFIG_CDSP_INITMEM_MB` |  |
+| `cdsp_ipcc` | K | `hakios.cdsp.c` | `CONFIG_CDSP_IPCC` |  |
+| `cdsp_listen` | K | `hakios.cdsp.c` | `CONFIG_CDSP_LISTEN` |  |
+| `cdsp_map_align` | K | `hakios.cdsp.c` | `CONFIG_CDSP_MAP_ALIGN` |  |
+| `cdsp_msgd` | K | `hakios.cdsp.c` | `CONFIG_CDSP_MSGD` |  |
+| `cdsp_pause` | K | `hakios.cdsp.c` | `CONFIG_CDSP_PAUSE` |  |
+| `cdsp_quiet` | K | `hakios.cdsp.c` | `CONFIG_CDSP_QUIET` |  |
+| `cdsp_stage` | K | `hakios.cdsp.c` | `CONFIG_CDSP_STAGE` |  |
+| `cdsp_uri` | K | `hakios.cdsp.c` | `CONFIG_CDSP_URI` |  |
+| `cdsp_vadsp32` | K | `hakios.cdsp.c` | `CONFIG_CDSP_VADSP32` |  |
+| `cdsp_vapps` | K | `hakios.cdsp.c` | `CONFIG_CDSP_VAPPS` |  |
+| `cdsp_wait` | K | `hakios.cdsp.c` | `CONFIG_CDSP_WAIT` |  |
 
 ## Touch and buttons (32)
 
