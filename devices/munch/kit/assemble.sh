@@ -692,8 +692,11 @@ if [ "$SETTINGS_KEEP" = 0 ]; then
 		echo "#   Optional, off by default: remove the # in front of a line below to turn it on"
 		echo "#   metal_plugin=1: Apple's own Metal discovery finds the port's driver too (System Check's Metal device test)"
 		echo "#   sleep_census=1: log which parts keep the phone awake while the screen is off (for heat and battery reports)"
+		echo "#   dt_serial=XXXXXXXX: the serial number iOS shows (8-20 of A-Z, 0-9) in place of MCH0REDMIK40S;"
+		echo "#       it changes the UDID too. Keep it in this file only: get-log hides it, never share it"
 		echo "#sleep_census=1"
 		echo "#metal_plugin=1"
+		echo "#dt_serial=XXXXXXXX"
 		for word in "${SETTINGS_WORDS[@]}"; do echo "$word"; done
 	} > "$OUT/settings.txt"
 	echo "settings.txt: ${SETTINGS_WORDS[*]:-(none)}"
