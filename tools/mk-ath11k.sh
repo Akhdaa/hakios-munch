@@ -45,7 +45,7 @@ mkdir -p "$B"
 cd "$B"
 
 if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
-	[ -f linux-$VERSION.tar.xz ] || curl -sL --fail -o linux-$VERSION.tar.xz \
+	[ -f linux-$VERSION.tar.xz ] || curl -sSL --fail --retry 3 --retry-delay 10 -o linux-$VERSION.tar.xz \
 		https://cdn.kernel.org/pub/linux/kernel/v${VERSION%%.*}.x/linux-$VERSION.tar.xz
 	echo "$SHA256  linux-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf src unpacked
@@ -79,7 +79,7 @@ FSYS="compat/linuxkpi sys arm64/include net net80211 netinet netinet6 vm kern to
 	contrib/ck/include contrib/dev/acpica/include contrib/libnv"
 PATCHES=$(cat "$W"/patches/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
 if [ "$(cat freebsd/.release 2>/dev/null)" != "$FREEBSD $FREEBSD_SHA256 $PATCHES" ]; then
-	[ -f freebsd-$FREEBSD-src.txz ] || curl -sL --fail -o freebsd-$FREEBSD-src.txz \
+	[ -f freebsd-$FREEBSD-src.txz ] || curl -sSL --fail --retry 3 --retry-delay 10 -o freebsd-$FREEBSD-src.txz \
 		https://download.freebsd.org/releases/amd64/$FREEBSD-RELEASE/src.txz
 	echo "$FREEBSD_SHA256  freebsd-$FREEBSD-src.txz" | sha256sum -c --quiet
 	rm -rf freebsd gen obj

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Ported from xiongnemo/hakios-alioth 3b48dc23 (docs/alioth/boot-args.md), MIT.
 # USB catalogue coverage for xiongnemo/hakios-alioth 1102b85, 36890cd and bdcb463.
 """The catalogue of every boot-argument that the kernel, the loader and user space read.
 
@@ -28,6 +29,7 @@ What is looked for:
 """
 import argparse
 import collections
+import glob
 import os
 import re
 import subprocess
@@ -62,6 +64,9 @@ USER = re.compile(r'(?:strstr|boot_arg_number(?:_default)?)\(\s*(?:arguments|arg
 BOOT_VALUE = re.compile(r'\b(?:boot_value|metal_allow_arg|boot_arg_uint)\(\s*(?:args,\s*)?"([a-z][a-z0-9_]*)"')
 # ... and the Metal plug-in has a helper that is given the whole word: hm_boot_arg_set("metal_m2v=1") in HakiosMetalCA.m
 HM_ARG = re.compile(r'\b(?:hm_boot_arg_set|boot_word)\(\s*"([a-z][a-z0-9_]*)=')
+# Based on xiongnemo/hakios-alioth 1da2607e (userland/src/inject_media.c).
+# The media method table's final initializer is an optional whole-word boot argument.
+MEDIA_GATE = re.compile(r',\s*"([a-z][a-z0-9_]*)=[01]"\s*\},')      # only_with "x=1", or off_with "x=0"
 WORD_ARG = re.compile(r'\b(?:has_boot_arg|boot_arg)\(\s*(?:arguments|args),\s*"([a-z][a-z0-9_]*)=')
 
 # the group an argument is listed under: by the file that reads it (the first match decides)
@@ -72,6 +77,7 @@ GROUPS = [
     ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi)\."),
     ("Audio and battery", r"hakios\.(adsp|audio|sound|speaker|mic|virtio_sound|battery|battguard)\."),
     ("Cameras", r"hakios\.camera\."),
+    ("Compute DSP", r"hakios\.cdsp\."),
     ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input|munch_touch)\."),
     ("NFC and sensors", r"hakios\.munch_(nfc|slpi)\.|corenfc_server\.m"),
     ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check)\.|apfs_vfsops\."),
@@ -118,7 +124,7 @@ def tracked(root):
         for top in ("drivers", "wifi/lx/src", "xnuloader", "xnu/files", "userland/src"):
             for dirpath, _, names in os.walk(os.path.join(root, top)):
                 files.update(os.path.relpath(os.path.join(dirpath, name), root) for name in names)
-        files.update(("xnu/hakios.patch", "xnu/munch-files.patch"))
+        files.update(os.path.relpath(p, root) for p in glob.iglob(os.path.join(root, "xnu", "**", "*.patch"), recursive=True))
     # ... and the drivers of the SoC and device repositories checked out here (socs/*/drivers/, devices/*/drivers/, their
     # SoC layers): repositories of their own, which this one ignores, whose drivers read arguments all the same
     for top in ("socs", "devices"):
@@ -165,6 +171,9 @@ def scan(root, keep=None):
         if f.startswith("userland/src/"):
             for m in (*USER.finditer(text), *BOOT_VALUE.finditer(text), *WORD_ARG.finditer(text)):
                 found[m.group(1)]["user"].add(base)
+            if base == "inject_media.c":
+                for m in MEDIA_GATE.finditer(text):
+                    found[m.group(1)]["user"].add(base)
             for m in HM_ARG.finditer(text):
                 found[m.group(1)]["user"].add(base)
             if BOOT_ARG_DEF.search(text):
@@ -224,8 +233,40 @@ def _sentence(text, limit=150):
 UNFINISHED = re.compile(r"(,|\band|\bor|\bwhich is what|\bthe|\bof|\bto|\bwith|\bin|\bfor|\bis|\bas|\ba|\bby|\bwhere|\bthat|\bnot|\bit|\(\w*)$")
 
 MUNCH_FEATURE_ARGS = {
+    "board_pil_cdsp": "Physical base of the cDSP firmware carveout. The munch device tree gives 0x87800000.",
+    "board_pil_cdsp_size": "Size of the cDSP firmware carveout in bytes. The munch device tree gives 0x01400000.",
+    "cdsp": "Set to 1 to run the six compute DSP checks after root mount. Default off.",
+    "cdsp_again": "Set to 1 to retry startup even if a previously running DSP did not acknowledge stop. Default off.",
+    "cdsp_cached": "Make process memory and apps_mem heap pages cacheable and inner-shareable. Default off. Call buffers, the log ring and check 6 buffers remain non-cacheable.",
+    "cdsp_call_ms": "FastRPC call timeout in milliseconds. Accepts 100–60000, default 5000.",
+    "cdsp_calls": "Number of timed INFO round trips in check 4. Accepts 1–1000, default 100.",
+    "cdsp_cb_mask": "SMMU stream match mask. Default 0x460. Zero requests an exact match.",
+    "cdsp_cb_sid": "SMMU stream ID for the compute context. Default 0x1001.",
+    "cdsp_create_in": "Number of FastRPC INIT_CREATE inputs. Default 6. Select 4 for the mainline Linux layout.",
+    "cdsp_cx": "CX rail corner requested during bring-up. Default 384. Zero skips the vote. A successful vote lasts until reset.",
+    "cdsp_delay": "Delay startup after root mount by 1–600 seconds. Default 0.",
+    "cdsp_fd100": "Start apps_std file numbers at 100. Default off starts at 0.",
+    "cdsp_initmem_mb": "Initial unsigned process memory in MiB. Accepts 1–16, default 4.",
+    "cdsp_ipcc": "Enable cDSP IPCC doorbells. Default off so the audio and sensor DSPs can keep their shared interrupt.",
+    "cdsp_listen": "Seconds to listen for QRTR services during link bring-up. Default 1.",
+    "cdsp_map_align": "Align DSP mappings to their size rounded up to a power of two, capped at 2 MiB. Default 1 for all mappings. 0 uses 4 KiB placement, 2 aligns only process memory and 3 only apps_mem blocks.",
+    "cdsp_msgd": "Enable the unsigned shell’s FARF log. 0 disables it (default), 1 selects filter 0x1f001f, and other values supply a level mask.",
+    "cdsp_pause": "Milliseconds to pause after each new step is announced. Default 500.",
+    "cdsp_quiet": "Send only summaries to the loader log during the checks. Default off.",
+    "cdsp_stage": "Stop after check 1–6 and shut down the DSP. The default runs all six.",
+    "cdsp_uri": "Select calc to open and close the locally supplied calculator skel at check 4 and stop. Default opens the HakiOS HVX skel and continues.",
+    "cdsp_vadsp32": "Return only the low 32 bits of the apps_mem DSP address. Default off returns the whole address.",
+    "cdsp_vapps": "Include the host address in apps_mem heap replies. Default off returns zero.",
+    "cdsp_wait": "Seconds to wait for the DSP ready indication. Default 5.",
     "bb_state": "1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.",
     "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
+    # Based on xiongnemo/hakios-alioth d6b3900f (docs/alioth/boot-args.md).
+    "cam_bigout": "1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 1 (since 2026-12-17); 0 turns it off.",
+    "cam_graphlog": "1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0.",
+    "cam_layerlog": "1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0.",
+    "cam_nofence": "1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0.",
+    "cam_noprimary": "On by default (since 2026-12-17): primary capture rect modification is disabled in mediaserverd, giving Magnifier a sized preview without the stitcher. 0 turns it off.",
+    "cam_sinklog": "1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0.",
     "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
     "cc_d22": "0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.",
     "munch_cell": "1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0.",
@@ -237,6 +278,11 @@ MUNCH_FEATURE_ARGS = {
     "lsd_hrn": "0 leaves +[LSHRNSupport deviceConfiguredForHRN] as it is (lsd waits for mobileactivationd, the clipboard and identifierForVendor hang); default 1 answers NO at once (alioth b651072).",
     "corenfc": "Core NFC service is enabled when nfc=2. Set 0 to disable the service.",
     "corenfc_ndef": "1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.",
+    # Based on xiongnemo/hakios-alioth ea642d49 (docs/alioth/boot-args.md).
+    "ddr_demand": "1 adjusts the display-on MC0 and SH0 vote to GPU load, CPU load and input. Requires cpufreq=1, ddr=2 and a running CPU governor. kern.hakios.ddr_demand toggles it and kern.hakios.ddr_vote reports the vote. Default 0.",
+    "ddr_low": "Idle display-on memory vote while demand voting is enabled. Range 1 to one below the full boot vote. Default 1024.",
+    "ddr_hold_ms": "Time a busy sample or display wake holds the full memory vote with demand enabled. Clamped to 250–60000 ms. Default 2000.",
+    "ddr_cpu_pct": "Busiest core load in a CPU group that requests full memory bandwidth with demand enabled. Range 10–100 percent. Default 70.",
     "disp_census": "1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0.",
     "disp_off_ar": "1 pauses display autorefresh while the panel sleeps. Default 0.",
     "dsu_boot": "1 loads a plaintext DSU system into RAM for an explicit one-shot boot. Default 0.",
@@ -272,6 +318,7 @@ MUNCH_FEATURE_ARGS = {
     "touch_wake": "0 disables wake, 1 allows a tap, 2 requires two taps, and 3 follows the iOS setting. Default 3 on Munch.",
     "usb_hsphy": "1 reads USB HS PHY tuning. 2 also votes on its existing rail. Default 0.",
     "usb_idle_ms": "Poll USB every 5–200 ms while detached. Omit to keep the normal interval.",
+    "usb_syslog": "Stream live kernel messages and report the Wi-Fi IPv4 address over paired USB (usb=3, default off).",
     "usb_live": "1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0.",
     "usbmsc_quiet": "1 delays commands after attach and reduces health-check traffic. Default 0.",
     "wifi_leave_quiet": "1 suppresses link-down when a Wi-Fi leave finds no active link. Default 0.",
@@ -366,7 +413,29 @@ def markdown(found, config):
     lines.append("")
     for group in [g for g, _ in GROUPS if g in groups]:
         rows = sorted(groups[group])
-        lines += ["## %s (%d)" % (group, len(rows)), "", "| Argument | Layer | Read by | Configuration | Set by |", "|---|---|---|---|---|"]
+        lines += ["## %s (%d)" % (group, len(rows)), ""]
+        if group == "Compute DSP":
+            lines += [
+                "<!-- Ported from xiongnemo/hakios-alioth 3b48dc23 (docs/alioth/boot-args.md), MIT. -->",
+                "The six checks cover TrustZone boot, SMP2P/GLINK and FastRPC, unsigned process creation, "
+                "skel open and timed INFO calls, 128-byte HVX and VTCM, and mapped-buffer add and preview. "
+                "The driver records each step with `cdsp:`, releases the process and shuts down the DSP.",
+                "",
+                "Use the phone’s matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` in the local "
+                "`fw-cdsp/` cache. Image assembly stages them in `/fw/cdsp` with the project’s "
+                "`libhakios_hvx_skel.so`. Set `CDSP=1` to include them in the small RAM image too. "
+                "For `cdsp_uri=calc`, supply `libcalculator_skel.so` in that cache.",
+                "",
+                "On the upstream K40, the first three checks passed on December 10 (ready after 47 ms, CX corner 384, "
+                "SMMU match register 8 and six INIT_CREATE inputs). With 4 KiB placement both skels failed to open. On December 13 size-aligned "
+                "mappings let the HVX skel open and all 14 steps pass, including a 1 MiB add matching the CPU. "
+                "These measurements are from the K40. Hardware verification on munch is pending.",
+                "",
+                "`cdsp_msgd` uses a 64 KiB ring polled every 20 ms. The driver prints at most 25 messages per second "
+                "and 600 per run, up to 240 characters each.",
+                "",
+            ]
+        lines += ["| Argument | Layer | Read by | Configuration | Set by |", "|---|---|---|---|---|"]
         for name, d in rows:
             files = sorted(d["kernel"] | d["loader"] | d["user"])
             lines.append("| `%s` | %s | %s | %s | %s |" % (

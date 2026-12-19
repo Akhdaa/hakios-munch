@@ -17,6 +17,8 @@
 /.github/workflows/*
 !/.github/workflows/dev.yml
 !/.github/workflows/check.yml
+# Ported from xiongnemo/hakios-alioth b4676ded (.github/workflows/dsp-check.yml), MIT.
+!/.github/workflows/dsp-check.yml
 !/.github/workflows/kit.yml
 !/configs/
 !/README.uk.md

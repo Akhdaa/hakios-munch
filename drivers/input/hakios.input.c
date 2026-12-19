@@ -1,3 +1,4 @@
+/* Ported from xiongnemo/hakios-alioth 7013db79 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.input.c), MIT. */
 /* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.input.c. */
 /*
  * OTG support from xiongnemo/hakios-alioth 086d6e3 and d16cafe.
@@ -1001,6 +1002,12 @@ hakios_input_init(void)
 	if (hakios_slpi_init != NULL) {
 		hakios_slpi_init();     /* (slpi=1: the POCO F4's sensor DSP, devices/munch/drivers/sensors) */
 	}
+#if defined(HAKIOS_MUNCH_CDSP)
+	uint32_t cdsp = 0;
+	if (PE_parse_boot_argn("cdsp", &cdsp, sizeof(cdsp)) && cdsp == 1) {
+		hakios_cdsp_init();
+	}
+#endif
 	hakios_mpss_init();
 	{
 		extern void hakios_sleep_census_init(void);

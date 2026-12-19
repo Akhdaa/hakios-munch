@@ -17,6 +17,8 @@
 #   WIFI_SETUP=preconfigured (default) reuse or ask for a boot-time network. An empty name selects Settings.
 #   WIFI_SETUP=settings      choose the network in Settings and omit any saved password from this package.
 #   WIFI_RSSI_EVENT=1/0      report Wi-Fi signal strength immediately on reconnect (default 1).
+# Ported from xiongnemo/hakios-alioth 6e319549 (devices/redmi-k40/kit/assemble.sh), MIT.
+#   fw-cdsp is an optional cache group imported by kit/pull-firmware.sh with FW_FROM.
 #   FW_FROM=DIR        take the fw-* directories from DIR instead of the phone (a second assembly; an older
 #                      munch-kit-* beside this one is found by itself, with its IPSW and IPSW extraction)
 #   FW_PULL=1          pull every enabled firmware group again (complete groups are reused by default)
@@ -532,7 +534,9 @@ fi
 		mv -- "$ROOT/fw-sensors" "$sensor_cache/" || exit 1
 	fi
 	# The system image cache does not track apps/ or SLPI firmware as inputs.
-	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
+	# (2026-12-18) USB_IPHONE=mux by default froze or reset the phone within three minutes of every boot it was in;
+	# the same image built with USB_IPHONE=0 runs. Paired USB stays available as USB_IPHONE=mux until that is fixed.
+	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch USB_IPHONE="${USB_IPHONE:-0}" PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
 		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
 		${seed_flags[@]+"${seed_flags[@]}"} ${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
@@ -671,7 +675,7 @@ cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
-for launcher in boot-ios.ps1 apps-push.ps1 get-log.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
+for launcher in boot-ios.ps1 apps-push.ps1 get-log.ps1 usbmux-winusb.py fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
 	dsu-status.bat remove-dsu.bat \
 	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
 	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"
@@ -689,6 +693,14 @@ if [ "$SETTINGS_KEEP" = 0 ]; then
 		echo "#   lang=zh-Hans    Simplified Chinese (lang=zh-Hant: Traditional Chinese; no lang=: English)"
 		echo "#   more: docs/boot-args.md in the source"
 		echo "#"
+		echo "#   Optional, off by default: remove the # in front of a line below to turn it on"
+		echo "#   metal_plugin=1: Apple's own Metal discovery finds the port's driver too (System Check's Metal device test)"
+		echo "#   sleep_census=1: log which parts keep the phone awake while the screen is off (for heat and battery reports)"
+		echo "#   dt_serial=XXXXXXXX: the serial number iOS shows (8-20 of A-Z, 0-9) in place of MCH0REDMIK40S;"
+		echo "#       it changes the UDID too. Keep it in this file only: get-log hides it, never share it"
+		echo "#sleep_census=1"
+		echo "#metal_plugin=1"
+		echo "#dt_serial=XXXXXXXX"
 		for word in "${SETTINGS_WORDS[@]}"; do echo "$word"; done
 	} > "$OUT/settings.txt"
 	echo "settings.txt: ${SETTINGS_WORDS[*]:-(none)}"

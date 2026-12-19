@@ -4,6 +4,7 @@
 # Based on xiongnemo/hakios-alioth 2de2be2 devices/redmi-k40/overlays/userland/build.sh (MODEM boolean).
 # Based on xiongnemo/hakios-alioth 3e2a831 devices/redmi-k40/overlays/userland/build.sh (eapolclient hook).
 # Based on xiongnemo/hakios-alioth 39af317 devices/redmi-k40/overlays/userland/build.sh (baseband helper logging).
+# Ported from xiongnemo/hakios-alioth 6e319549 (devices/redmi-k40/overlays/userland/build.sh), MIT.
 # Build the user-space side of the bring-up.
 # RAM keybag setup follows JopangJovan/hackios-xnu-kernel-umi 0afc2bf.
 # USB volume mounting follows xiongnemo/hakios-alioth 63f25b7.
@@ -79,11 +80,13 @@
 #                      M2V=1        (with TURNIP=1) and UniXNU's Metal on Vulkan (tools/mk-m2v.sh: AdrenoMetal's
 #                                   frontend over metal2vulkan), in bin/m2v_test, which opens it as a Metal device
 #                                   and draws (src/m2v_test.m; RC_JOBS=rc.jobs.m2vtest)
+#                      CDSP=1       also stage the local compute DSP files in the small image. The system image uses
+#                                   fw-cdsp when present on munch. SHARE=1 omits these files.
 #                      ADSP=1       with the audio DSP's firmware from ../fw-audio in fw/ (20 MB; for the
 #                                   kernel's adsp_step=N, drivers/audio/hakios.adsp.c, which runs before the root is
 #                                   mounted). Not beside GL=1: the two do not fit the 64 MB the loader takes with
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
-#                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
+#                      USB_IPHONE=mux stages paired USB services for RAM boots. USB_IPHONE=1 also stages the CDC shell.
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
 #                      MUNCH_ABM_LOG=1   with MUNCH_COMMCENTER=1, CommCenter/ABM os_log to the console, masked
 #                                   (com.hakios.abm-log tails /private/var/log/abm). Off by default.
@@ -259,15 +262,33 @@ mkdir -p obj
 rm -f obj/kit-files.list
 
 USB_IPHONE=${USB_IPHONE:-0}
+usb_serial_shell=$USB_IPHONE
+if [ "$USB_IPHONE" = mux ]; then USB_IPHONE=1; fi
 if [ "$USB_IPHONE" = 1 ]; then
 	if [ -n "$FLASHBOOT" ] || [ ! -d "$DARWIN/rootfs/usr/lib" ] ||
 	    [ ! -x "$DARWIN/rootfs/usr/libexec/lockdownd" ] ||
 	    [ ! -x "$DARWIN/rootfs/usr/libexec/remotepairingdeviced" ] ||
-	    [ ! -x "$DARWIN/rootfs/usr/libexec/afcd" ]; then
-		echo "build.sh: USB_IPHONE=1 requires the Darwin RAM system with lockdownd, remotepairingdeviced and afcd" >&2
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/afcd" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/diagnosticd" ]; then
+		echo "build.sh: USB_IPHONE=1 requires the Darwin RAM system with lockdownd, remotepairingdeviced, afcd and diagnosticd" >&2
 		exit 1
 	fi
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.mobile.lockdown com.apple.dt.remotepairingdeviced com.apple.afcd"
+	case " $DARWIN_JOBS " in
+	*com.apple.diagnosticd*) ;;
+	*) DARWIN_JOBS="$DARWIN_JOBS com.apple.diagnosticd" ;;
+	esac
+	# launchd strips DYLD variables from job plists. init installs this per-program injection.
+	INJECT="$INJECT
+/redwood/lib/libhakios.usb-syslog.dylib diagnosticd"
+fi
+# lockdownd keeps the name Settings > General > About > Name sets: without it the name goes back to "iPhone" as the
+# page closes. xiongnemo/hakios-alioth runs it in every image (devices/redmi-k40/overlays/userland/build.sh); here
+# mkjobs.py keeps its socket on 127.0.0.1.
+LOCKDOWN=0
+if [ "$USB_IPHONE" != 1 ] && [ -z "$FLASHBOOT" ] && is_munch && [ -x "$DARWIN/rootfs/usr/libexec/lockdownd" ]; then
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.mobile.lockdown"
+	LOCKDOWN=1
 fi
 
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
@@ -521,15 +542,27 @@ if [ "${MUNCH_SMS:-0}" = 1 ]; then
 		    -install_name /redwood/lib/libhakios.sms.dylib -o root/lib/libhakios.sms.dylib src/inject_sms.m
 	fi
 fi
-if [ "$USB_IPHONE" = 1 ]; then
-	$DYN -iwithsysroot /usr/include/libxml2 -lxml2 -o obj/usbmux src/usbmux.c src/usb_plist.c
+if [ "$usb_serial_shell" = 1 ] || [ "${KIT_USB_TOOLS:-0}" = 1 ]; then
 	$DYN -o obj/usbsh src/usbsh.c
+fi
+if [ "$USB_IPHONE" = 1 ] || [ "${KIT_USB_TOOLS:-0}" = 1 ]; then
+	$DYN -iwithsysroot /usr/include/libxml2 -lxml2 -o obj/usbmux src/usbmux.c src/usb_plist.c
 	$DYN -dynamiclib -framework CoreFoundation -lMobileGestalt -install_name /redwood/lib/libhakios.usbid.dylib \
 	    -o obj/libhakios.usbid.dylib src/usb_lockdown_id.c
+	$DYN -dynamiclib -fblocks -I../drivers/core -llockdown -framework CoreFoundation \
+	    -install_name /redwood/lib/libhakios.usb-syslog.dylib -o obj/libhakios.usb-syslog.dylib \
+	    src/usb-syslog.c src/syslog-kmsg.c
+	"${LDID:-ldid}" -S obj/libhakios.usb-syslog.dylib
+fi
+if [ "$USB_IPHONE" = 1 ]; then
 	mkdir -p root/lib
-	cp obj/usbmux obj/usbsh root/bin/
-	cp obj/libhakios.usbid.dylib root/lib/
-	install -m 0644 com.hakios.usbmux.plist com.hakios.usbsh.plist root/LaunchDaemons/
+	cp obj/usbmux root/bin/
+	cp obj/libhakios.usbid.dylib obj/libhakios.usb-syslog.dylib root/lib/
+	install -m 0644 com.hakios.usbmux.plist root/LaunchDaemons/
+	if [ "$usb_serial_shell" = 1 ]; then
+		cp obj/usbsh root/bin/
+		install -m 0644 com.hakios.usbsh.plist root/LaunchDaemons/
+	fi
 	python3 mkusb-udid.py ../fw-usb/udid root/fw/usb-udid
 fi
 # APPLEID=1: Apple ID, iCloud and App Store sign-in without a Secure Enclave (src/appleid/: buhuo666/xiaomi-pad5-nabu-ipad-os's
@@ -1054,7 +1087,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	sed -i.bak -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
 		-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" root/etc/var.skel
 	rm -f root/etc/var.skel.bak
-	if [ "$USB_IPHONE" = 1 ]; then
+	if [ "$USB_IPHONE" = 1 ] || [ "$LOCKDOWN" = 1 ]; then
 		grep -q '	/private/var/root/Library/Lockdown$' root/etc/var.skel ||
 		    printf 'd\t700\t0\t0\t/private/var/root/Library/Lockdown\n' >> root/etc/var.skel
 		grep -q '	/private/var/db/lockdown$' root/etc/var.skel ||
@@ -1327,6 +1360,40 @@ if [ -d ../fw-sensors/sensors/vendor/etc/sensors ]; then
 	rm -rf root/fw/sensors
 	mkdir -p root/fw/sensors
 	cp -R ../fw-sensors/sensors/. root/fw/sensors/
+fi
+# Both images use the same files. The SDK calculator skel is optional for cdsp_uri=calc.
+cdsp_dir=../fw-cdsp
+cdsp_files=()
+if is_munch && [ -z "${SHARE:-}" ] && [ -s "$cdsp_dir/cdsp.mdt" ]; then
+	cdsp_segments=("$cdsp_dir"/cdsp.b[0-9][0-9])
+	if [ -f "${cdsp_segments[0]}" ]; then
+		cdsp_files=("$cdsp_dir/cdsp.mdt" "${cdsp_segments[@]}")
+	else
+		echo "build.sh: no split cDSP segments in $cdsp_dir; omitting fw/cdsp" >&2
+	fi
+fi
+if [ "${#cdsp_files[@]}" -gt 0 ]; then
+	for name in fastrpc_shell_unsigned_3 libcalculator_skel.so; do
+		if [ -s "$cdsp_dir/$name" ]; then cdsp_files+=("$cdsp_dir/$name"); fi
+	done
+	if [ -s "$cdsp_dir/libhakios_hvx_skel.so" ]; then
+		cdsp_files+=("$cdsp_dir/libhakios_hvx_skel.so")
+	elif command -v "${CLANG:-clang-19}" >/dev/null && command -v "${LLD:-ld.lld-19}" >/dev/null &&
+	    command -v "${READELF:-llvm-readelf-19}" >/dev/null &&
+	    nice -n 19 bash ../devices/munch/dsp/build.sh obj/dsp --skel-only; then
+		cdsp_files+=(obj/dsp/libhakios_hvx_skel.so)
+	else
+		echo "build.sh: no cDSP skel available; check 4 needs libhakios_hvx_skel.so" >&2
+	fi
+fi
+install_cdsp() {
+	local destination=$1
+	[ "${#cdsp_files[@]}" -gt 0 ] || return 0
+	mkdir -p "$destination"
+	install -m 0644 "${cdsp_files[@]}" "$destination/"
+}
+if [ "${CDSP:-0}" = 1 ]; then
+	install_cdsp root/fw/cdsp
 fi
 # ... and with ADSP=1 the image of the audio DSP, from the same place into ../fw-audio (drivers/audio/hakios.adsp.c):
 # adsp.mdt and adsp.b02 to adsp.b36, 20 MB. Only when asked for: beside GL=1 the payload would be more than the 64 MB
@@ -1620,6 +1687,22 @@ if [ "${MUNCH_EFS:-0}" = 1 ] && is_munch && [ -z "$FLASHBOOT" ] && [ -d ../fw-mo
     { [ -e "$x55_efs_source" ] || [ -L "$x55_efs_source" ]; }; then
 	x55_efs_args=(--efs-source "$x55_efs_source")
 fi
+# Rebuild a cached system image when a local segment or skel changes, including removals.
+cdsp_stamp=absent
+if [ "${#cdsp_files[@]}" -gt 0 ]; then
+	cdsp_stamp=$(python3 - "${cdsp_files[@]}" <<'PYTHON'
+import hashlib
+import sys
+from pathlib import Path
+
+digest = hashlib.sha256()
+for path in map(Path, sys.argv[1:]):
+    digest.update(path.name.encode() + b'\0')
+    digest.update(hashlib.sha256(path.read_bytes()).digest())
+print(digest.hexdigest())
+PYTHON
+	)
+fi
 sapd_source=
 if [ -n "${SAPD_DIR:-}" ] && [ -x "$SAPD_DIR/sapd-ios" ] && [ -d "$SAPD_DIR/sap-cache/apple-assets-v2" ]; then
 	sapd_source=$SAPD_DIR
@@ -1627,6 +1710,7 @@ fi
 if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	{ [ ! -f system.apfs ] || [ obj/stage0 -nt system.apfs ] || [ $DARWIN/system.manifest -nt system.apfs ] ||
 	  { is_munch && [ build.sh -nt system.apfs ]; } ||
+	  [ "$cdsp_stamp" != "$(cat obj/system-cdsp 2>/dev/null || echo absent)" ] ||
 	  [ $DARWIN/cryptex -nt system.apfs ] || [ $DARWIN/cryptex-app -nt system.apfs ] ||
 	  { [ -x root/bin/ipainstall ] && [ obj/IPAInstaller -nt system.apfs ]; } ||
 	  { [ -d ../fw-modem/sdx55m ] && { [ ../fw-modem/sdx55m -nt system.apfs ] ||
@@ -1765,6 +1849,7 @@ PYTHON
 		mkdir -p sysroot/fw
 		cp ../fw-sensors/slpi/slpi.mdt ../fw-sensors/slpi/slpi.b[0-9][0-9] sysroot/fw/
 	fi
+	install_cdsp sysroot/fw/cdsp
 	# MPSS firmware is much too large for the small boot image. Keep it in the system APFS,
 	# only when explicitly requested, after checking every loadable segment against this DTB.
 	# This stages the files; a separate XNU MPSS driver is still required to start the modem.
@@ -1900,16 +1985,20 @@ PYTHON
 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
 	# files in 2.5 GB, what fits into the phone's RAM beside Darwin
 	set -o pipefail
-	if [ -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || [ -n "$mav17_source" ]; then
+	if [ "$cdsp_stamp" != absent ] || [ -f obj/system-cdsp ] ||
+	    [ -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || [ -n "$mav17_source" ]; then
 		# A private image is published atomically with mode 0600. A later flash build regenerates it.
-		system_temp=$(mktemp .system-x55.XXXXXX)
+		system_temp=$(mktemp .system-local.XXXXXX)
+		# A retry must rebuild even if interrupted between publishing the image and its stamp.
+		if [ "$cdsp_stamp" != absent ]; then echo pending > obj/system-cdsp; fi
 		[ ! -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || touch obj/system-x55-efs
 		[ -z "$mav17_source" ] || touch obj/system-mav17
-		python3 ../tools/apfs/mkapfs.py -z -o "$system_temp" "System=sysroot,manifest=$system_manifest" | tail -1
+		python3 ../tools/apfs/mkapfs.py -z --plain fw/cdsp -o "$system_temp" "System=sysroot,manifest=$system_manifest" | tail -1
 		mv -f "$system_temp" system.apfs
 	else
-		python3 ../tools/apfs/mkapfs.py -z -o system.apfs "System=sysroot,manifest=$system_manifest" | tail -1
+		python3 ../tools/apfs/mkapfs.py -z --plain fw/cdsp -o system.apfs "System=sysroot,manifest=$system_manifest" | tail -1
 	fi
+	if [ "$cdsp_stamp" != absent ]; then printf '%s\n' "$cdsp_stamp" > obj/system-cdsp; else rm -f obj/system-cdsp; fi
 	[ -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || rm -f obj/system-x55-efs
 	[ -n "$mav17_source" ] || rm -f obj/system-mav17
 	if [ -f sysroot/usr/local/sapd ]; then touch obj/system-sapd; else rm -f obj/system-sapd; fi

@@ -28,7 +28,7 @@ Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
 
 | Folder | What it is |
 |---|---|
-| `ios-munch/` | The package: `start.bat` boots iOS, `get-log.bat` saves the log. It holds Apple's files, your phone's firmware and your Wi-Fi password. |
+| `ios-munch/` | The package: `start.bat` boots iOS, `get-log.bat` saves the log, `settings.txt` adds boot options (its last lines list optional ones: remove the `#` to turn one on). It holds Apple's files, your phone's firmware and your Wi-Fi password. |
 | `munch-backups/` | The backup of your phone's partitions as `.img` files, made only if you ask for it. They are read from the phone and never written back by the kit. They can hold your IMEI, addresses and calibration. |
 
 Keep both to yourself. Details: [devices/munch/kit/README.md](devices/munch/kit/README.md).
@@ -64,12 +64,12 @@ The [kit guide](devices/munch/kit/README.md#what-you-need) lists the requirement
 | Display | works | 120 Hz by default in the kit (`PANEL_HZ=60` for 60 Hz); brightness, Auto-Brightness and Night Shift. The slider does not follow Auto-Brightness, as on hakios-alioth |
 | Touch, buttons | works | 10 fingers; power and volume |
 | CPU | works | all 8 cores; the clocks follow the load |
-| GPU | works | Adreno 650 through Mesa (OpenGL ES), 305 to 670 MHz. System Check's GPU tab: 82 of 83 on the first run after boot, 83 of 83 when run again |
-| Metal | works | in installed apps (`metal=1`). System Check's Metal tab: 94 of 98 pass, 3 skipped, 1 fails by design. The desktop stays on OpenGL ES |
+| GPU | works | Adreno 650 through Mesa (OpenGL ES), 305 to 670 MHz. System Check's GPU tab: 83 of 83 pass |
+| Metal | works | in installed apps (`metal=1`). System Check's Metal tab: everything passes except 3 skipped with `metal_plugin=1` in `settings.txt`; without it the Metal service test fails, because Apple's own Metal discovery does not find the driver. The desktop stays on OpenGL ES |
 | Wi-Fi | works | QCA6390; joins a network from Settings |
 | Bluetooth | works | earbuds and speakers pair and play sound; the kit takes iOS's audio plug-in from your own IPSW. Other devices see the phone as "iPhone" |
 | Sound, microphone | works | both speakers; Voice Memos records |
-| Camera | partial | wide and front in Camera.app; the ultra-wide is not started |
+| Camera | works | wide and front in Camera.app; the ultra-wide is not started. Magnifier opens but its picture is not live yet |
 | Flashlight | works | from Control Center, with its levels |
 | Haptics | works | Awinic AW86927 |
 | Sensors | works | light, motion, gyroscope, compass and rotation; proximity (`prox=1`) starts its service but finds no sensor in SEE yet |
@@ -81,7 +81,9 @@ The [kit guide](devices/munch/kit/README.md#what-you-need) lists the requirement
 | Weather | works | the forecast from Open-Meteo in the Weather app and its widget |
 | IPA Installer | works | installs an app from a file picked with Choose File |
 | Sileo | works | with the `JB=1` image (Procursus bootstrap); `start.bat` asks at each boot whether to use it |
-| Deep sleep | no | idle cores wait; no system suspend |
+| Deep sleep | no | idle cores wait; no system suspend. `sleep_census=1` logs what keeps the phone awake |
+| USB to a computer as an iPhone | no | the paired-USB image (`USB_IPHONE=mux`) froze the phone within minutes; kits are built without it |
+| Compute DSP | not tried | `cdsp=1` (off by default) needs the cDSP firmware pulled from Android; the driver builds |
 | Passcode | works | set, change and unlock with a passcode (`MUNCH_PASSCODE=1` image) |
 | NFC | partial | NXP SN100 answers and the reader comes up (`nfc=2`); Core NFC reader sessions for apps (`corenfc`); reading cards and tags not yet tried on this phone |
 | Tap to Wake | works | on by default; Settings > Accessibility > Touch > Tap to Wake |
