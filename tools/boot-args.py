@@ -386,6 +386,7 @@ FEATURE_SECTIONS = [
         ("corenfc_ndef", "0", "1 enables Core NFC NDEF reader sessions (requires nfc=2)."),
         ("nfc_poll_v", "0", "1 adds diagnostic NFC-V polling with nfc=2."),
         ("prox", "0 (kit: 1)", "1 enables SEE proximity and HID proximity if available."),
+        ("ir", "2", "IR blaster on QUP0 SE2 (GPIO116, /dev/hakios-ir): 0 off, 1 probe/status only, 2 send frames via SE DMA."),
     ]),
     ("Storage, DSU and USB", [
         ("dsu_boot", "0", "1 loads a plaintext DSU system into RAM for an explicit one-shot boot."),

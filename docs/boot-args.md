@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **984 arguments**: 718 read by the kernel, 43 by the loader, 292 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **985 arguments**: 719 read by the kernel, 43 by the loader, 292 by user space (one is read in more than one place).
 
 ## Defaults on POCO F4 (`munch`)
 
@@ -174,6 +174,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `corenfc_ndef` | 0 | 1 enables Core NFC NDEF reader sessions (requires nfc=2). |
 | `nfc_poll_v` | 0 | 1 adds diagnostic NFC-V polling with nfc=2. |
 | `prox` | 0 (kit: 1) | 1 enables SEE proximity and HID proximity if available. |
+| `ir` | 2 | IR blaster on QUP0 SE2 (GPIO116, /dev/hakios-ir): 0 off, 1 probe/status only, 2 send frames via SE DMA. |
 
 ## Storage, DSU and USB
 
@@ -941,7 +942,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  | 1 permits DSU HFS+ formatting when the first block is empty. |
 
-### User space (342)
+### User space (343)
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
@@ -1020,6 +1021,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `ioreport` | K | `MiniIOReport.cpp` | `CONFIG_IOREPORT` |  |  |
 | `ipa_inspect` | U | `ipa_inspect_boot.h` | `CONFIG_IPA_INSPECT` |  | Show an IPA compatibility report before installation (RAM-only, default 0) |
 | `ipa_sign` | U | `ipainstall.m` | `CONFIG_IPA_SIGN` |  |  |
+| `ir` | K | `hakios.munch_ir.c` | `CONFIG_IR` |  | IR blaster on QUP0 SE2 (GPIO116, /dev/hakios-ir): 0 off, 1 probe/status only, 2 send frames via SE DMA. |
 | `jb` | U | `init.c` | `CONFIG_JB` |  | an image with the prefix boots without it (the kit's start.bat asks at each boot) |
 | `lang` | U | `init.c` | `CONFIG_LANG` |  | Seed RAM preferences before launchd (e.g. zh-Hans, zh-Hant). |
 | `layercheck` | U | `inject_ui.c` | `CONFIG_LAYERCHECK` |  |  |
