@@ -9,7 +9,7 @@ boot_a for two systems: Android's own boot image, which starts Android as before
                 [--bundle IOS-PAYLOAD.bin] [--bundle-offset 0x4000000] [--part boot_a]
                 [--key-rule] [--force-ios] [--usb] [--ram] [--label TEXT] [--manifest OUT.json]
 
-What it makes (docs/dualboot.md; the layout follows Project-Aloha's DualBootKernelPatcher, MIT -- no code of it):
+What it makes (docs/munch/dualboot.md; the layout follows Project-Aloha's DualBootKernelPatcher, MIT -- no code of it):
   - the boot image header (v3; v4 is accepted but untried on this phone's ABL) and its ramdisk (Magisk's) byte for
     byte, kernel_size the only field changed, the header's command line still empty;
   - the kernel slot: the stock Image with code0 = `b 0x40` and code1 = the original `b stext`, the tail

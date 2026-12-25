@@ -5,7 +5,7 @@
  * Dual boot from boot_a: what the tail (tail.S, tail.c, decide.c), the packer (tools/mkdualboot.py), its check
  * (dualboot/check.py) and the loader (loader/bootpart.c) agree on. Plain C, no includes: the tail is freestanding.
  *
- * The image (docs/dualboot.md): Android's own boot_a, its kernel Image patched the way Project-Aloha's
+ * The image (docs/munch/dualboot.md): Android's own boot_a, its kernel Image patched the way Project-Aloha's
  * DualBootKernelPatcher (MIT) lays it out -- code0 branches to a selector at 0x40, the original branch moves to code1,
  * the UEFI firmware is appended -- with our own selector: it reads the device tree ABL passes in x0, and only on a
  * deliberate signal starts the Silicium UEFI and our loader instead of Linux. No DBKP code is used here.
