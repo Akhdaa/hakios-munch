@@ -5,6 +5,7 @@
  * mrui_nobackdrop=1  Show Now Playing without the Metal cover backdrop (Munch RAM default).
  * App frame pacing and diagnostics from xiongnemo/hakios-alioth's inject_ui.c.
  * Munch's Metal and motion injectors handle metal_flutter and motion_hook.
+ * Large-app dyld compact_dyld_image_info workaround from printlndarling/hakios-thyme c1f63343.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -15,6 +16,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <mach/task_info.h>
 #include <mach-o/loader.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -1065,10 +1068,46 @@ ui_image_added(const struct mach_header *header, intptr_t image_slide)
 	}
 }
 
+/*
+ * Work around an iOS 16.5 dyld bug with huge Mach-O images (e.g. AwemeCore,
+ * ~990 MB) mapped at/above 0x280000000: dyld serializes a corrupted load
+ * address into compact_dyld_image_info (shifted into the unbacked tail of the
+ * shared region), causing SIGSEGV in Atlas::Image::ml() on the next dlopen
+ * (such as libobjc's imp_implementationWithBlock loading libobjc-trampolines).
+ * Zeroing compact_dyld_image_info forces dyld to rebuild the snapshot cleanly
+ * from live loaders.
+ */
+static void
+clear_broken_dyld_compact_info(void)
+{
+	uint32_t count = _dyld_image_count();
+	bool has_high_image = false;
+	for (uint32_t i = 0; i < count; i++) {
+		if ((uintptr_t)_dyld_get_image_header(i) >= 0x280000000UL) {
+			has_high_image = true;
+			break;
+		}
+	}
+	if (!has_high_image) {
+		return;
+	}
+	task_dyld_info_data_t dyld_info;
+	mach_msg_type_number_t info_count = TASK_DYLD_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyld_info, &info_count) != KERN_SUCCESS) {
+		return;
+	}
+	uintptr_t base = (uintptr_t)dyld_info.all_image_info_addr;
+	if (base != 0 && *(const uint32_t *)base >= 17) {
+		*(uint64_t *)(base + 0x130) = 0; /* compact_dyld_image_info_addr */
+		*(uint64_t *)(base + 0x138) = 0; /* compact_dyld_image_info_size */
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_ui_init(void)
 {
+	clear_broken_dyld_compact_info();
 	size_t size = sizeof(args) - 1;
 	const char *value;
 
