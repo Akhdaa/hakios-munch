@@ -50,7 +50,7 @@ iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | prime core and GPU slow down when hot; the 105 °C stop is not yet seen |
 | Apps, Sileo | works | IPA installer and Wi-Fi push at boot (`apps-push.ps1`); Sileo with the `JB=1` image (Procursus bootstrap) |
-| DSU | works | optional system image on Android's DSU storage (no repartitioning), via `start.bat` |
+| DSU | experimental | optional system image on Android's DSU storage (`start.bat`); requires Android `/data` on `device-mapper` (not tried here; keep-data also needs `CONFIG_HAKIOS_UFS=y`) |
 | Untethered dual boot | untested | experimental `boot_a` dual-boot port from `hakios-alioth` ([docs/munch/dualboot.md](docs/munch/dualboot.md), `LOADER_BOOTPART=1`); **not tested on POCO F4 hardware** |
 | Data across reboots | no, by design | everything lives in RAM by default |
 
