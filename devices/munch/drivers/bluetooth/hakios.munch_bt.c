@@ -524,8 +524,20 @@ prepare_nvm(uint8_t *nvm, size_t size)
 		}
 		uint8_t *tag = nvm + offset;
 		if (id == 2 && length == 6) {
-			read_random(tag, 6);
-			tag[5] = (tag[5] | 2) & ~1u;  /* local unicast address, HCI byte order */
+			static const uint8_t zero[6] = { 0 };
+			static const uint8_t allff[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+			static const uint8_t qca_le[6] = { 0xad, 0x5a, 0x00, 0x00, 0x00, 0x00 };
+			static const uint8_t qca_be[6] = { 0x00, 0x00, 0x00, 0x00, 0x5a, 0xad };
+			static const uint8_t qca_one[6] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
+			bool valid = memcmp(tag, zero, 6) != 0 && memcmp(tag, allff, 6) != 0 &&
+			    memcmp(tag, qca_le, 6) != 0 && memcmp(tag, qca_be, 6) != 0 &&
+			    memcmp(tag, qca_one, 6) != 0 && (tag[5] & 1u) == 0;
+			if (!valid) {
+				/* HCI little-endian byte order: tag[5] is the MSB (OUI byte 0). */
+				read_random(tag, 6);
+				tag[5] = (tag[5] | 2u) & ~1u;  /* local unicast address */
+				bt_log("munch-bt: htnv20.bin BD_ADDR missing/placeholder/group; using random local address\n");
+			}
 			memcpy(bt_address, tag, sizeof(bt_address));
 			address = true;
 		} else if (id == 17 && length >= 3) {

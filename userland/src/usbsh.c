@@ -10,6 +10,10 @@
  * back as it writes them; Ctrl-C interrupts it (twice: kills it). "log" gives the port back to the
  * log, until the next thing typed. Started by launchd at boot (com.hakios.usbsh); without usb=2
  * there is no port and it ends at once.
+ *
+ * "usbsh -l PORT" (test images only: rc.jobs): the same over TCP on the phone's Wi-Fi, for a computer
+ * that has the USB link busy with the loader (screenshots). A connection's first line must be the
+ * token in /redwood/fw/netsh-token, else it is closed; one connection at a time.
  */
 #include <dirent.h>
 #include <errno.h>
@@ -20,8 +24,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
@@ -45,6 +52,8 @@ extern int proc_kmsgbuf(void *buffer, uint32_t buffersize);
 
 static int port = -1;
 static int talking;                     /* the computer has typed since the log last had the port */
+static int network;                     /* -l: port is a TCP connection ("log" ends it) */
+static int hang_up;
 static char cwd[1024] = "/";
 
 /* To the port, '\n' as "\r\n" (a terminal on the other side). */
@@ -177,7 +186,7 @@ cmd_cat(const char *path)
 }
 
 /*
- * A file whole, for the computer to keep: "b64: BEGIN SIZE", its bytes in base64 lines of 76
+ * A file whole, for the computer to keep (tools/netsh.py --get): "b64: BEGIN SIZE", its bytes in base64 lines of 76
  * characters, "b64: END". Screenshots in the photo library, crash reports: nothing else on a test image reads them out.
  */
 static void
@@ -347,6 +356,9 @@ run(char **argv)
 		}
 		if (watch && FD_ISSET(port, &r)) {
 			n = read(port, buf, sizeof(buf));
+			if (n <= 0 && network) {
+				watch = 0;
+			}
 			for (ssize_t i = 0; i < n; i++) {
 				if (buf[i] == 3) {
 					kill(pid, ++interrupts > 1 ? SIGKILL : SIGINT);
@@ -411,6 +423,149 @@ cmd_fill(const char *path, long mb)
 }
 
 /*
+ * udp PORT SECONDS: what comes to a UDP port in so long -- each datagram's sender, the address it was sent to (a
+ * broadcast or ours) and its first bytes. For a world of Minecraft's on LAN that the iPad does not find (TODO 2n):
+ * whether a broadcast to port 19132 reaches a socket at all.
+ */
+static void
+cmd_udp(int udp_port, int seconds)
+{
+	struct sockaddr_in at = { .sin_len = sizeof(at), .sin_family = AF_INET, .sin_port = htons((uint16_t)udp_port) };
+	int s = socket(AF_INET, SOCK_DGRAM, 0), on = 1, got = 0;
+	time_t end = time(NULL) + seconds;
+
+	if (s < 0) {
+		out("udp: socket: %s\n", strerror(errno));
+		return;
+	}
+	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	(void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+	(void)setsockopt(s, IPPROTO_IP, IP_RECVDSTADDR, &on, sizeof(on));
+	if (bind(s, (struct sockaddr *)&at, sizeof(at)) != 0) {
+		out("udp: bind to port %d: %s\n", udp_port, strerror(errno));
+		close(s);
+		return;
+	}
+	out("udp: listening on port %d for %d s\n", udp_port, seconds);
+	while (time(NULL) < end) {
+		struct timeval wait = { .tv_sec = 1 };
+		fd_set ready;
+		unsigned char data[64];
+		char control[64], to[32] = "?", from[32];
+		struct sockaddr_in sender;
+		struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
+		struct msghdr msg = { .msg_name = &sender, .msg_namelen = sizeof(sender), .msg_iov = &iov, .msg_iovlen = 1,
+			              .msg_control = control, .msg_controllen = sizeof(control) };
+		ssize_t n;
+
+		FD_ZERO(&ready);
+		FD_SET(s, &ready);
+		if (select(s + 1, &ready, NULL, NULL, &wait) <= 0) {
+			continue;
+		}
+		n = recvmsg(s, &msg, 0);
+		if (n < 0) {
+			continue;
+		}
+		for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+			if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVDSTADDR) {
+				inet_ntop(AF_INET, CMSG_DATA(c), to, sizeof(to));
+			}
+		}
+		inet_ntop(AF_INET, &sender.sin_addr, from, sizeof(from));
+		out("udp: %zd bytes from %s:%u to %s, first byte %#x\n", n, from, ntohs(sender.sin_port), to,
+		    n > 0 ? data[0] : 0);
+		got++;
+	}
+	out("udp: %d datagrams in %d s\n", got, seconds);
+	close(s);
+}
+
+/*
+ * (2026-11-22) tcpsink PORT SECONDS / tcpsource PORT SECONDS: Wi-Fi's throughput, end to end. The phone listens on a TCP
+ * port for one connection (for at most SECONDS), then reads and drops everything (sink: what comes in) or sends zeros
+ * (source: what goes out) until the other side closes or SECONDS have passed, and says how many bytes in how long.
+ * tools/wifi-tput.py is the other side, on the computer.
+ */
+/*
+ * (N10b) ... [KB]: the socket's buffer for the way it streams (SO_RCVBUF for the sink, SO_SNDBUF for the source) set
+ * to KB before the connection -- whether the window is what holds a direction back; the buffer as it was when the
+ * connection came and when it ended (TCP's autotuning grows it) is said either way.
+ */
+static void
+cmd_tcp_rate(const char *name, int tcp_port, int seconds, int sending, int buf_kb)
+{
+	int which = sending ? SO_SNDBUF : SO_RCVBUF, buf_start = 0, buf_end = 0;
+	socklen_t buf_len = sizeof(int);
+	struct sockaddr_in at = { .sin_len = sizeof(at), .sin_family = AF_INET, .sin_port = htons((uint16_t)tcp_port) };
+	int s = socket(AF_INET, SOCK_STREAM, 0), on = 1, c = -1;
+	struct timeval wait = { .tv_sec = seconds > 0 ? seconds : 1 };
+	struct timespec began, now;
+	static char buf[65536];
+	long long bytes = 0;
+	fd_set ready;
+	long ms;
+
+	if (s < 0) {
+		out("%s: socket: %s\n", name, strerror(errno));
+		return;
+	}
+	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	if (buf_kb > 0) {
+		int bytes = buf_kb * 1024;
+
+		if (setsockopt(s, SOL_SOCKET, which, &bytes, sizeof(bytes)) != 0) {
+			out("%s: %s %d KB: %s\n", name, sending ? "SO_SNDBUF" : "SO_RCVBUF", buf_kb, strerror(errno));
+		}
+	}
+	if (bind(s, (struct sockaddr *)&at, sizeof(at)) != 0 || listen(s, 1) != 0) {
+		out("%s: port %d: %s\n", name, tcp_port, strerror(errno));
+		close(s);
+		return;
+	}
+	out("%s: listening on port %d for %d s\n", name, tcp_port, seconds);
+	FD_ZERO(&ready);
+	FD_SET(s, &ready);
+	if (select(s + 1, &ready, NULL, NULL, &wait) <= 0 || (c = accept(s, NULL, NULL)) < 0) {
+		out("%s: nobody came\n", name);
+		close(s);
+		return;
+	}
+	close(s);
+	{
+		/* (a peer that goes away must not kill the shell with SIGPIPE, nor one that stalls hold it for ever) */
+		struct timeval stall = { .tv_sec = 3 };
+
+		(void)setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+		(void)setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &stall, sizeof(stall));
+		(void)setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &stall, sizeof(stall));
+		(void)getsockopt(c, SOL_SOCKET, which, &buf_start, &buf_len);
+	}
+	memset(buf, 0, sizeof(buf));
+	clock_gettime(CLOCK_MONOTONIC, &began);
+	for (;;) {
+		ssize_t n = sending ? write(c, buf, sizeof(buf)) : read(c, buf, sizeof(buf));
+
+		if (n <= 0) {
+			break;
+		}
+		bytes += n;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - began.tv_sec >= seconds) {
+			break;
+		}
+	}
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	buf_len = sizeof(int);
+	(void)getsockopt(c, SOL_SOCKET, which, &buf_end, &buf_len);
+	close(c);
+	ms = (long)((now.tv_sec - began.tv_sec) * 1000 + (now.tv_nsec - began.tv_nsec) / 1000000);
+	out("%s: %lld bytes %s in %ld ms = %.2f MB/s (%.1f Mbit/s); %s %d KB at the start, %d KB at the end\n", name, bytes,
+	    sending ? "sent" : "received", ms, ms > 0 ? (double)bytes / 1048576.0 * 1000.0 / ms : 0.0,
+	    ms > 0 ? (double)bytes * 8.0 / 1000.0 / ms : 0.0, sending ? "SO_SNDBUF" : "SO_RCVBUF", buf_start / 1024, buf_end / 1024);
+}
+
+/*
  * The kernel's message buffer as it is now -- what printf() and IOLog() wrote, oldest first -- during the run: the loader
  * gets it only when the kernel is back, and it holds about 16 minutes of a game (2026-11-03: the minute that mattered
  * had gone round). tools/klog-pull.py takes it every 2 minutes over the network, so a long run keeps all of it and one
@@ -437,7 +592,8 @@ help(void)
 {
 	out("usbsh: commands over USB, run on iOS\n"
 	    "  ls [DIR]  cat FILE  b64 FILE  cd DIR  pwd  getenv NAME  uname  ps  kill [-SIG] PID  log  help\n"
-	    "  fill FILE MB (0: remove it)  dmesg (the kernel's message buffer)\n"
+	    "  fill FILE MB (0: remove it)  udp PORT SECONDS  dmesg (the kernel's message buffer)\n"
+	    "  tcpsink PORT SECONDS [KB] / tcpsource PORT SECONDS [KB] (one connection: bytes in / out, MB/s; KB: its buffer)\n"
 	    "  anything else: a program and its arguments; names are looked for in\n"
 	    "  /redwood/bin /usr/bin /bin /usr/sbin /sbin /usr/libexec -- e.g. battery_test, vol_ls /, net_test\n"
 	    "  Ctrl-C interrupts a program; 'log' gives the port back to the kernel's log\n");
@@ -454,6 +610,8 @@ execute(char *line)
 	}
 	if (!strcmp(argv[0], "help") || !strcmp(argv[0], "?")) {
 		help();
+	} else if (network && (!strcmp(argv[0], "log") || !strcmp(argv[0], "exit"))) {
+		hang_up = 1;
 	} else if (!strcmp(argv[0], "log") || !strcmp(argv[0], "exit")) {
 		out("usbsh: the log again (type anything to come back)\n");
 		ioctl(port, HAKIOS_USB_LOG);
@@ -553,7 +711,10 @@ execute(char *line)
 		}
 	} else if (!strcmp(argv[0], "fill") && argc > 2) {
 		cmd_fill(argv[1], atol(argv[2]));
-
+	} else if (!strcmp(argv[0], "udp") && argc > 2) {
+		cmd_udp(atoi(argv[1]), atoi(argv[2]));
+	} else if ((!strcmp(argv[0], "tcpsink") || !strcmp(argv[0], "tcpsource")) && argc > 2) {
+		cmd_tcp_rate(argv[0], atoi(argv[1]), atoi(argv[2]), argv[0][3] == 's' && argv[0][4] == 'o', argc > 3 ? atoi(argv[3]) : 0);
 	} else if (!strcmp(argv[0], "dmesg")) {
 		cmd_dmesg();
 	} else if (!strcmp(argv[0], "uname")) {
@@ -575,7 +736,7 @@ execute(char *line)
 	}
 }
 
-/* Read console commands one line at a time. */
+/* What comes from the computer, a line at a time: over USB for ever, over the network until it hangs up. */
 static int
 serve(void)
 {
@@ -592,6 +753,9 @@ serve(void)
 			}
 			printf("usbsh: the port: %s\n", strerror(errno));
 			return 1;
+		}
+		if (n == 0 && network) {
+			return 0;
 		}
 		for (ssize_t i = 0; i < n; i++) {
 			char c = buf[i];
@@ -614,6 +778,9 @@ serve(void)
 				line[len] = 0;
 				execute(line);
 				len = 0;
+				if (hang_up) {
+					return 0;
+				}
 				if (talking) {
 					prompt();
 				}
@@ -634,15 +801,152 @@ serve(void)
 	}
 }
 
-int
-main(void)
+/* A line from a connection, within so many seconds: 0 if it did not come. */
+static int
+read_line(int fd, char *buf, size_t size, int seconds)
 {
+	size_t len = 0;
+	time_t until = time(NULL) + seconds;
+
+	while (len < size - 1) {
+		fd_set r;
+		struct timeval tv = { .tv_sec = 1 };
+		char c;
+
+		if (time(NULL) > until) {
+			return 0;
+		}
+		FD_ZERO(&r);
+		FD_SET(fd, &r);
+		if (select(fd + 1, &r, NULL, NULL, &tv) <= 0) {
+			continue;
+		}
+		if (read(fd, &c, 1) != 1) {
+			return 0;
+		}
+		if (c == '\n') {
+			break;
+		}
+		if (c != '\r') {
+			buf[len++] = c;
+		}
+	}
+	buf[len] = 0;
+	return 1;
+}
+
+/* One TCP connection: the token first (10 s), then the shell until it hangs up. */
+static void
+serve_connection(int c, const char *token)
+{
+	char got[128];
+	/* (2026-12-23) a peer that went away without a word must not hold this process for ever on a write */
+	struct timeval send_limit = { .tv_sec = 60 };
+
+	(void)setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof(send_limit));
+	if (read_line(c, got, sizeof(got), 10) && strcmp(got, token) == 0) {
+		port = c;
+		talking = 1;
+		hang_up = 0;
+		out("usbsh over the network: 'help' for commands, 'exit' to hang up\n");
+		prompt();
+		serve();
+		port = -1;
+	}
+	close(c);
+}
+
+/*
+ * (2026-12-23, boot-arg usbsh_fork=0 goes back) Every TCP connection served by a process of its own. One process
+ * served them one after another, so a connection that never ended -- a program that did not finish, a write to a peer
+ * that had gone, a session whose hang-up never arrived -- held all the others: the kernel's usbmux then logged
+ * "connection -> 2323 refused (Operation timed out)" for minutes, three times in Yamanote Rush runs that evening
+ * (the hang watch and the logs fetched at the end went with it). Children are reaped before each accept.
+ */
+static int
+usbsh_fork_on(void)
+{
+	char args[1024] = "";
+	size_t len = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 &&
+	    (strncmp(args, "usbsh_fork=0", 12) == 0 || strstr(args, " usbsh_fork=0") != NULL)) {
+		printf("usbsh: usbsh_fork=0: connections served one after another (as before 2026-12-23)\n");
+		return 0;
+	}
+	return 1;
+}
+
+/* -l PORT: the same over TCP, for whoever starts with the token. */
+static int
+listen_on(int tcp_port)
+{
+	char token[128] = "";
+	int f = open("/redwood/fw/netsh-token", O_RDONLY), s, one = 1;
+	ssize_t n = f >= 0 ? read(f, token, sizeof(token) - 1) : -1;
+	struct sockaddr_in a = { .sin_len = sizeof(a), .sin_family = AF_INET, .sin_port = htons((uint16_t)tcp_port) };
+
+	if (f >= 0) {
+		close(f);
+	}
+	while (n > 0 && (token[n - 1] == '\n' || token[n - 1] == '\r')) {
+		n--;
+	}
+	if (n < 16) {
+		printf("usbsh: no token (/redwood/fw/netsh-token): not listening\n");
+		return 1;
+	}
+	token[n] = 0;
+	s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0 || setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 ||
+	    bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 2) != 0) {
+		printf("usbsh: TCP port %d: %s\n", tcp_port, strerror(errno));
+		return 1;
+	}
+	printf("usbsh: listening on TCP port %d\n", tcp_port);
+	network = 1;
+	int each = usbsh_fork_on();
+
+	for (;;) {
+		while (waitpid(-1, NULL, WNOHANG) > 0) {
+		}
+		int c = accept(s, NULL, NULL);
+
+		if (c < 0) {
+			if (errno != EINTR) {
+				sleep(1);
+			}
+			continue;
+		}
+		if (each) {
+			pid_t child = fork();
+
+			if (child == 0) {
+				close(s);
+				serve_connection(c, token);
+				_exit(0);
+			}
+			if (child > 0) {
+				close(c);
+				continue;
+			}
+			printf("usbsh: fork: %s: this connection served here\n", strerror(errno));
+		}
+		serve_connection(c, token);
+	}
+}
+
+int
+main(int argc, char **argv)
+{
+	signal(SIGPIPE, SIG_IGN);
+	chdir("/");
+	if (argc > 2 && !strcmp(argv[1], "-l")) {
+		return listen_on(atoi(argv[2]));
+	}
 	if (hakios_usb_mode() != 2) {
 		return 0;
 	}
-
-	signal(SIGPIPE, SIG_IGN);
-	chdir("/");
 	port = open("/dev/hakios-usb", O_RDWR | O_CLOEXEC);
 	if (port < 0) {
 		printf("usbsh: cannot open USB serial console (%s)\n", strerror(errno));

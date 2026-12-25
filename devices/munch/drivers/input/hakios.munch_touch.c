@@ -1012,6 +1012,8 @@ static struct {
 } contact[FOCALTECH_MAX_TOUCHES];
 
 static uint32_t touch_lift_us;
+/* Based on xiongnemo/hakios-alioth 09984276 (hakios.goodix.c), MIT. Boot-arg touch_skip_zero=1 (default 0). */
+static uint32_t touch_skip_zero, zero_reports, zero_slots;
 static uint64_t believed_at;
 
 static uint32_t
@@ -1144,6 +1146,19 @@ focaltech_report(const uint8_t *report)
 {
 	uint32_t count = report[1] & 0x0f, active = 0;
 
+	if (touch_skip_zero != 0) {
+		uint8_t any = 0;
+
+		for (uint32_t i = 0; i < FOCALTECH_TOUCH_REPORT_LEN; i++) {
+			any |= report[i];
+		}
+		if (any == 0) {
+			if (zero_reports++ < 4) {
+				printf("munch-touch: a report of zeros from end to end: nothing in it, left out (touch_skip_zero=1)\n");
+			}
+			return;
+		}
+	}
 	/* A count larger than the report's slot array cannot describe this frame. */
 	if (count > FOCALTECH_MAX_TOUCHES) {
 		seen.bad++;
@@ -1156,6 +1171,10 @@ focaltech_report(const uint8_t *report)
 
 		if (slot[2] >> 4 >= FOCALTECH_MAX_TOUCHES) {
 			break;
+		}
+		if (touch_skip_zero != 0 && (slot[0] & 0x0f) == 0 && slot[1] == 0 && (slot[2] & 0x0f) == 0 && slot[3] == 0 &&
+		    (slot[4] & 0xfc) == 0) {
+			continue;
 		}
 		if (event == FOCALTECH_EVENT_DOWN || event == FOCALTECH_EVENT_CONTACT) {
 			seen.bad++;
@@ -1176,6 +1195,13 @@ focaltech_report(const uint8_t *report)
 		event = touch[0] >> 6;
 		x = ((uint32_t)(touch[0] & 0x0f) << 12 | (uint32_t)touch[1] << 4 | touch[4] >> 4) * 10 / 16;
 		y = ((uint32_t)(touch[2] & 0x0f) << 12 | (uint32_t)touch[3] << 4 | (touch[4] & 0x0f)) * 10 / 16;
+		if (touch_skip_zero != 0 && x == 0 && y == 0 && event != FOCALTECH_EVENT_UP) {
+			if (zero_slots++ < 4) {
+				printf("munch-touch: slot %u (finger %u, event %u) at 0, 0 in a report counting %u: an empty slot, left out "
+				    "(touch_skip_zero=1)\n", i, id, event, count);
+			}
+			continue;
+		}
 		if (touch_ghost) {
 			if (event == 3 || contact[id].seen) {
 				continue;
@@ -1348,6 +1374,10 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
+	if (PE_parse_boot_argn("touch_skip_zero", &value, sizeof(value)) && value != 0) {
+		touch_skip_zero = 1;
+		printf("munch-touch: touch_skip_zero=1: slots at 0, 0 (not lifts) and reports of zeros left out\n");
+	}
 	uint32_t lift = 0, lift_ms = 250;
 	if (PE_parse_boot_argn("touch_lift", &lift, sizeof(lift)) && lift != 0) {
 		PE_parse_boot_argn("touch_lift_ms", &lift_ms, sizeof(lift_ms));

@@ -79,13 +79,40 @@ enum air_resource_kind {
  * other field equal to the header's default -- including a lod range of
  * [0, 65504], which is two separate 16-bit halves that a wrong layout would
  * not land on.
+ *
+ * (2026-12-22) THE ADDRESS CODE 0 AND THE BORDER COLOUR, and the second word.
+ * steelbrain/metal2vulkan's decoder (metal2vulkan-air src/abi/sampler.rs
+ * from_words, at a9bfbf40) has the same field positions, measured one
+ * `constexpr sampler` option at a time out of Apple's metal frontend, and two
+ * things this decoder did not: the word has no code of its own for
+ * clamp_to_border -- address::clamp_to_border with border_color::opaque_black
+ * comes out as address code 0 with border 1 (0x017bff0000080000), with
+ * opaque_white as code 0 with border 2 -- and codes 4 to 7 are not written at
+ * all. That is the libGPUCompilerImpl printer above read the other way round:
+ * code 0 IS "clamp to the border colour", and clamp_to_zero is that with the
+ * colour transparent black (the two are the same sampler, so the encoder need
+ * not tell them apart). So code 0 with an opaque border decodes as
+ * AIR_SAMPLER_CLAMP_TO_BORDER and samples that colour -- it was taken for
+ * clamp_to_zero and sampled transparent black -- and a code of 4 to 7 is refused
+ * (air_to_nir.c check_sampler_words), as is any other field holding a value the
+ * word does not hold and a set bit among the ones that must be zero (60-62;
+ * bit 63 marks the one-word form and carries nothing). And the global's TYPE
+ * says the form: an i64 is the one word (AIR 2.5 and 2.6), a [2 x i64] two,
+ * the second carrying a LOD bias, a half, in its bits 0-15 and zeros above
+ * (AIR 2.7 on; metal2vulkan: bias(2.0f) is 0x4000). Not checked again against
+ * Apple's own files: no metal_stdlib header or libGPUCompilerImpl is on the PC
+ * this was written on. The 4 this enum gave clamp_to_border before was taken
+ * for a code of the word; metal2vulkan's measured words never hold it, and no
+ * module of the corpus does either (all three of its words have border 0), so
+ * no translation that was made before changes.
  */
 enum air_sampler_address {
-   AIR_SAMPLER_CLAMP_TO_ZERO = 0,   /* transparent black, and not a border colour */
+   AIR_SAMPLER_CLAMP_TO_ZERO = 0,   /* code 0 with a transparent black border */
    AIR_SAMPLER_CLAMP_TO_EDGE = 1,   /* the default */
    AIR_SAMPLER_REPEAT = 2,
    AIR_SAMPLER_MIRRORED_REPEAT = 3,
-   AIR_SAMPLER_CLAMP_TO_BORDER = 4,
+   AIR_SAMPLER_CLAMP_TO_BORDER = 4, /* code 0 with an opaque border: not a code of the word's own */
+   AIR_SAMPLER_ADDRESS_INVALID = 5, /* codes 4-7, which the word does not hold (refused while translating) */
 };
 
 enum air_sampler_filter {
@@ -108,8 +135,9 @@ struct air_sampler_state {
    unsigned compare_func;
    unsigned max_anisotropy;       /* 1 to 16 */
    uint16_t lod_min, lod_max;     /* halves, as their bits */
-   unsigned border_color;
+   unsigned border_color;         /* 0 transparent black, 1 opaque black, 2 opaque white */
    unsigned reduction;            /* AGX does not read this field */
+   uint16_t lod_bias;             /* (2026-12-22) a half, as its bits: the two-word form's second word; 0 in one */
 };
 
 /* (the K40's) One member of a plain buffer argument's struct, as `air.struct_type_info`
@@ -195,6 +223,10 @@ struct air_resource {
 struct air_varying {
    const char *name;  /* the AIR name that links vertex to fragment */
    unsigned slot;     /* gl_varying_slot assigned by the translator */
+   /* (2026-12-14, S2.5) the name both stages give it, air.vertex_output's and air.fragment_input's own string
+    * ("generated(10texcoord0ADv2_f)") -- `name` is the argument's name on the fragment side -- for the runtime's check
+    * that the two stages' slots agree (air_metal.c varyings_agree) */
+   const char *link;
    unsigned components;
    bool flat, centroid, sample, no_perspective;
 };
@@ -360,9 +392,11 @@ struct air_shader_info {
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
- * this; `air_resource.sampler` is what it returns.
+ * this; `air_resource.sampler` is what it returns. (2026-12-22) The one-word
+ * form; air_decode_sampler_words takes the two-word form's second word too.
  */
 struct air_sampler_state air_decode_sampler_state(uint64_t word);
+struct air_sampler_state air_decode_sampler_words(uint64_t word0, uint64_t word1);
 
 /* -- the translator --------------------------------------------------------- */
 
@@ -402,6 +436,15 @@ struct air_to_nir_options {
     * them, and then the compute state wants AIR_GRID_INPUT_BYTES of input.
     */
    bool grid_inputs;
+
+   /* (the K40's, 2026-12-14, S2.5) `constants` are a PIPELINE'S OWN (rwa_render_create_fc; air2nir with AIR_FC set),
+    * and the module is translated as Metal's specialisation would leave it: an argument or a result field whose
+    * air.function_constant predicate comes out false on them is not there -- no resource, varying slot, attribute
+    * or output (the uber shaders link their stages by those slots) -- and a branch or a select the constants decide is
+    * decided while translating, so that code they rule out, which may use what they left out, is not translated. A
+    * predicate the module's air.static_init does not decide is a refusal. False: as before.
+    */
+   bool specialize;
 };
 
 /* (the K40's, 11-17) the kernel inputs of grid_inputs, 32-bit words at these byte offsets: the launch's first
@@ -494,6 +537,19 @@ bool air_fc_locations_enabled(void);
  * off; HAKIOS_AIR_SIMD32_LANES=4, 8 or 16 makes the cluster narrower (tests on a software screen, whose SIMD-group is
  * 4 to 16 lanes). Read once a process; part of the translation cache's key (air_metal.c translate_disk). */
 unsigned air_simd32_width(void);
+
+/* (2026-12-21) boot-arg metal_split_locals=1 (HAKIOS_AIR_SPLIT_LOCALS=1 in a host build): an alloca that is only
+ * loaded and stored as 32-bit words through its own getelementptrs is a local array of its own (air_to_nir.c
+ * split_locals), not bytes of the one scratch block -- ir3 keeps such an array in registers when it is at most 256
+ * bytes, where scratch is private memory (ldp/stp) for every pixel. Read once a process; part of the translation
+ * cache's key (air_metal.c translate_disk). */
+bool air_split_locals_enabled(void);
+
+/* (2026-12-22) boot-arg metal_fp_contract=1 (HAKIOS_AIR_FP_CONTRACT=1 in a host build): a float add, subtract,
+ * multiply or divide that Metal compiled in its fast mode (nnan ninf nsz) is not `exact` in NIR, so NIR may fuse a
+ * multiply into the add after it and reassociate (air_to_nir.c fp_contract_licensed): a different last bit. Read
+ * once a process; part of the translation cache's key (air_metal.c translate_disk). */
+bool air_fp_contract_enabled(void);
 
 #ifdef __cplusplus
 }

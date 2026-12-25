@@ -159,7 +159,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
-extern void HakiosBatteryReport(const void *state, unsigned size);     /* drivers/power/hakios.battery.cpp */
+extern void HakiosBatteryReport(const void *state, unsigned size);
+extern void hakios_lowbatt_reading(int soc, int mv, int present, int charger) __attribute__((weak));     /* drivers/power/hakios.battery.cpp */
 
 void
 hakios_battery_report(const struct hakios_battery_state *b)
@@ -211,6 +212,10 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			    battery_soc_estimated ? " (voltage estimate)" : "", battery_voltage_mv,
 			    battery_current_ma, battery_temperature_c, battery_present, battery_charger_present,
 			    battery_charging, battery_charger_action, battery_updates, battery_failures);
+			if (hakios_lowbatt_reading != NULL) {
+				hakios_lowbatt_reading(battery_soc_percent, battery_voltage_mv, battery_present,
+				    battery_charger_present ? 1 : 0);
+			}
 		}
 		delay_for_interval(5000, NSEC_PER_MSEC);
 	}

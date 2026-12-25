@@ -50,6 +50,7 @@
  *              of full scale up, five eighths of it for the softest, never above it (gain_for()).
  *   haptic_tap_wave=N   Selects a short RAM waveform (1..10, default 1).
  *   haptic_tap_floor=P   Sets the minimum service gain to P percent of the stock cap (1..100, 0: five eighths).
+ *   haptic_cap=G     Caps the AW86927 service gain (1..0x80, default stock 0x80; clamped to android_regs[AW_PLAYCFG2]).
  *   haptic_warm=1   Plays waveform 11 once at low gain before serving requests (default off).
  *   haptic_trim=N     Override the Munch AW86927 resonance trim (0..0x3f).
  *   haptic_recover=1  Reinitialize the Munch AW86927 after an isolated boost short in service, with a lower gain cap
@@ -428,6 +429,7 @@ static uint32_t haptic_recover;
 static bool boost_short;
 static unsigned recoveries;
 static uint8_t service_gain_cap;
+static uint32_t haptic_cap_arg;  /* 0: stock android_regs[AW_PLAYCFG2]; 1..stock: software cap */
 
 static void
 give_up(const char *why)
@@ -978,7 +980,8 @@ recover_service(void)
 	}
 	recoveries++;
 	uint8_t previous_cap = service_gain_cap, stock_cap = android_regs[AW_PLAYCFG2];
-	service_gain_cap = recoveries == 1 ? stock_cap * 3 / 4 : stock_cap / 2;
+	uint8_t base_cap = haptic_cap_arg ? (uint8_t)MIN(haptic_cap_arg, stock_cap) : stock_cap;
+	service_gain_cap = recoveries == 1 ? base_cap * 3 / 4 : base_cap / 2;
 	boost_short = false;
 	say("haptic: recovering boost short (%u/%u), gain cap %#x -> %#x\n",
 	    recoveries, HAPTIC_RECOVERIES, previous_cap, service_gain_cap);
@@ -1262,7 +1265,15 @@ hakios_haptic_init(void)
 		android_regs[AW_TRIM_LRA] = (uint8_t)((android_regs[AW_TRIM_LRA] & 0xc0) | trim);
 		say("haptic: AW86927 resonance trim set to %#x\n", trim);
 	}
-	service_gain_cap = android_regs[AW_PLAYCFG2];
+	uint8_t stock_cap = android_regs[AW_PLAYCFG2];
+	service_gain_cap = stock_cap;
+	if (PE_parse_boot_argn("haptic_cap", &haptic_cap_arg, sizeof(haptic_cap_arg)) && haptic_cap_arg != 0) {
+		if (haptic_cap_arg > stock_cap) {
+			haptic_cap_arg = stock_cap;
+		}
+		service_gain_cap = (uint8_t)haptic_cap_arg;
+		say("haptic: haptic_cap=%#x: service gain capped (stock %#x)\n", service_gain_cap, stock_cap);
+	}
 	if (board == &board_munch && level == 5) {
 		haptic_recover = 1;
 		(void)PE_parse_boot_argn("haptic_recover", &haptic_recover, sizeof(haptic_recover));

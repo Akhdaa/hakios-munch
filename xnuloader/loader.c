@@ -4792,6 +4792,10 @@ download_limit(int to_ramdisk)
  * One command from the host. While a kernel runs on another core (running_live) only what does
  * not disturb it: questions, the screen, the log so far, and "oem stop".
  */
+#if defined(LOADER_BOOTPART)
+static void bootpart_command(void);
+#endif
+
 static void
 fb_command(char *cmd)
 {
@@ -4964,6 +4968,10 @@ fb_command(char *cmd)
 				memset((void *)(uintptr_t)SCREEN.base, 0, (size_t)SCREEN.stride * SCREEN.height);
 			}
 			fb_reply("OKAY", "");
+#if defined(LOADER_BOOTPART)
+		} else if (starts_with(cmd, "oem handoff")) {
+			bootpart_command();
+#endif
 		} else if (str_eq(cmd, "oem storagecheck")) {
 			struct payload_info pi;
 			int ok = PLAT == &platform_munch && parse_payload(&pi, 0) && pi.filemap != NULL &&
@@ -5380,6 +5388,10 @@ print_banner(void)
 	print("\n");
 }
 
+#if defined(LOADER_BOOTPART)
+#include "bootpart.c"
+#endif
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -5435,6 +5447,10 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	/* oosexgang/hakios-xnu-kernel 7b791312: allow recovery when no bootable payload arrived. */
 	int have_payload = parse_payload(&pi, 0) && pi.kernel != NULL;
+#if defined(LOADER_BOOTPART)
+	bootpart_scan();
+	bootpart_print_handoff();
+#endif
 	if (!have_payload) {
 		print("no bootable XNUP payload; entering USB recovery\n");
 	}
@@ -5452,6 +5468,10 @@ efi_main(efi_handle image, efi_system_table *st)
 		}
 	}
 
+#if defined(LOADER_BOOTPART)
+	bootpart_one_shot(have_payload, &pi);
+	have_payload = parse_payload(&pi, 0) && pi.kernel != NULL;
+#endif
 	/* One-shot mode: run the kernel that came with the image, then reset. */
 	if (have_payload) {
 		run_kernel(0, 0, 0);

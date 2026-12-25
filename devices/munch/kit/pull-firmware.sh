@@ -196,7 +196,45 @@ pull_group() {
 				if [ -f "$group/$name" ]; then cp -p -- "$group/$name" "$stage/"; fi
 			done
 			;;
-		fw-bluetooth) rtar /vendor/bt_firmware/image "$stage" 'htbtfw20.tlv htnv20.bin' ;;
+		fw-bluetooth)
+			rtar /vendor/bt_firmware/image "$stage" 'htbtfw20.tlv htnv20.bin'
+			# Ported from xiongnemo/hakios-alioth 3e4bc68 (adapted: never reads /mnt/vendor/persist).
+			# Refuse group/zero/ff Bluetooth addresses and fall back to a locally administered hash of ro.serialno.
+			bd=$("$A" shell settings get secure bluetooth_address 2>/dev/null | tr -d '\r' || true)
+			[[ "$bd" == *:* ]] || bd=$("$A" shell getprop ro.boot.btmacaddr 2>/dev/null | tr -d '\r' || true)
+			[[ "$bd" == *:* ]] || bd=$("$A" shell getprop persist.vendor.service.bdroid.bdaddr 2>/dev/null | tr -d '\r' || true)
+			dev_id=$("$A" shell getprop ro.serialno 2>/dev/null | tr -d '\r' || true)
+			python3 - "$stage/htnv20.bin" "$bd" "$dev_id" <<'PY' || echo "pull-firmware: keeping stock htnv20.bin (kernel will use random local address)" >&2
+import hashlib, re, struct, sys
+path, bd, dev_id = sys.argv[1:]
+def usable(a):
+    if not re.fullmatch(r'([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', a or ''):
+        return False
+    b = bytes.fromhex(a.replace(':', ''))
+    return not (b[0] & 1) and b != bytes(6) and b != b'\xff' * 6
+if not usable(bd):
+    if dev_id:
+        h = bytearray(hashlib.sha256(('hakios-bt:' + dev_id).encode()).digest()[:6])
+        h[0] = (h[0] & 0xfc) | 0x02
+        bd = ':'.join('%02x' % x for x in h)
+        print('pull-firmware: Android Bluetooth address unusable (missing, zero/ff, or group bit set); using locally administered serial hash', file=sys.stderr)
+    else:
+        sys.exit(1)
+data = bytearray(open(path, 'rb').read())
+if len(data) < 4 or data[0] != 2 or int.from_bytes(data[1:4], 'little') != len(data) - 4:
+    sys.exit(1)
+off = 4
+while off + 12 <= len(data):
+    tag, length = struct.unpack('<HH', data[off:off + 4])
+    if tag == 2 and length == 6 and off + 18 <= len(data):
+        data[off + 12:off + 18] = bytes.fromhex(bd.replace(':', ''))[::-1]
+        open(path, 'wb').write(data)
+        print('pull-firmware: Bluetooth address written into htnv20.bin')
+        sys.exit(0)
+    off += 12 + length
+sys.exit(1)
+PY
+			;;
 		fw-efs)
 			# Read only: each partition is read with cat and nothing is written to the phone. The X55 restarts
 			# before it registers without its own EFS; the RAM boot hands it this copy, and the modem's own

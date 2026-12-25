@@ -35,6 +35,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.munch_cp.h>
+extern void hakios_lowbatt_reading(int soc, int mv, int present, int charger) __attribute__((weak));
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -426,7 +427,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	printf("battery: munch: the fuel gauge (bq27z561 at %#x, I2C by hand on gpio%u/%u), read every %s; nothing written to gauge\n",
 	    GAUGE, PIN_SDA, PIN_SCL, cp_mw != 0 ? "500 ms" : charge_typec ? "1 s" : "10 s");
-	for (unsigned tick = 0, reports = 0;; tick++) {
+	for (unsigned tick = 0, reports = 0, lowbatt_reports = 0;; tick++) {
 		uint16_t v[9];
 		uint8_t input = 0, port = 0, state = 0;
 		bool valid, pmic = false;
@@ -521,6 +522,9 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 			hakios_battery_report(&b);
+			if (hakios_lowbatt_reading != NULL && lowbatt_reports++ % 6 == 0) {
+				hakios_lowbatt_reading((int)v[0], (int)v[1], 1, pmic ? (b.external ? 1 : 0) : -1);
+			}
 			battery_guard(v[0], current);
 		}
 		do {

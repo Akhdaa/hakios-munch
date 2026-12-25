@@ -47,6 +47,9 @@
 #include "null/null_sw_winsys.h"
 #ifdef GALLIUM_FREEDRENO
 #include "freedreno/drm/freedreno_drm_public.h"
+#ifdef __APPLE__
+#include "freedreno/freedreno_fence.h"  /* (2026-12-22: rwa_fence_wait_times reads the kernel's fence number) */
+#endif
 /* (11-18) freedreno's ir3_gallium.h's, declared here (its header wants src/freedreno on the include path): a shader
  * state's initial-variant compile waited for, on its fence; the threaded context calls it from the app's thread */
 struct ir3_shader;
@@ -170,6 +173,9 @@ struct rwa_device {
    uint64_t seen_vertex[1024], seen_fragment[1024];
    unsigned seen_vertex_count, seen_fragment_count;
    uint64_t seen_pipelines;
+   /* (2026-12-12, S2.0 d) render pipelines made, by kind (RWA_RK_*: framebuffer fetch, colour attachments), since the
+    * device was opened (rwa_device_render_kinds) */
+   uint64_t render_kinds[RWA_RK_N];
 
    /* (the K40's, 11-17) THE TRANSLATION CACHE (translate_cached): each render pipeline stage module translated once
     * per process -- the bitcode kept for an exact match, the NIR and its air_shader_info under xlat_ctx, a copy handed
@@ -181,6 +187,11 @@ struct rwa_device {
       size_t size;
       const void *bitcode;
       const char *entry;
+      /* (2026-12-14, S2.5) the constants it was translated with: the module's own zeros, or a caller's values
+       * (rwa_render_create_fc), sorted by index */
+      bool module_constants;
+      unsigned num_constants;
+      struct air_constant_value *constants;
       nir_shader *nir;
       struct air_shader_info info;
    } *xlat;
@@ -293,7 +304,59 @@ struct rwa_device {
    } lean_check[2];
    struct pipe_scissor_state lean_scissor;
    bool lean_scissor_set;
+
+   /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1 (alioth_metal.m metal_mixed_sizes=1): a render pass whose
+    * attachments differ in size is drawn, as Metal draws it, over the smallest of them -- MTLRenderPass.h's
+    * renderTargetWidth "must be smaller than or equal to the minimum width of all attachments", so attachments of
+    * different sizes are Metal's own -- or over rwa_draw.render_width x render_height when those are given and smaller.
+    * Every attachment is bound as it is: Gallium's framebuffer is the pass's area and a surface larger than it is
+    * Gallium's own case too (st/mesa makes it for an OpenGL framebuffer of mixed sizes). CoreAnimation's variable blur
+    * downsamples into 192x320 .. 6x10 with a 384x640 second attachment bound (ca_metal_probe --effects, 2026-12-12).
+    * freedreno's tiles reach past an area that is not a multiple of 16 x 4 pixels into a larger attachment; that is
+    * tools/mesa/metal/fd-mixed-sysmem.patch's (HAKIOS_FDM_MIXED_SYSMEM). Off: such a pass refused by name, as before. */
+   bool mixed_sizes;
+   /* (2026-12-22, Yamanote Rush) every multisample texture made without UBWC compression (PIPE_BIND_CONST_BW: still
+    * tiled; rwa_texture_create says why). The default since 2026-12-23 (owner: what is fixed is the default);
+    * HAKIOS_METAL_MSAA_UBWC=1 (alioth_metal.m metal_msaa_ubwc=1): compressed, as before */
+   bool msaa_no_ubwc;
+
+   /* (2026-12-22, issue #11) HAKIOS_METAL_STENCIL_CLAMP=0 (alioth_metal.m metal_stencil_clamp=0): a stencil
+    * reference above 255 masked to its low byte, as until 12-22. By default it is clamped to 255, as Apple's Metal
+    * does (measured, metal2vulkan; System Check metal.stencil.ref): 259 tests and writes as 255, not 3. */
+   bool stencil_ref_mask;
+   /* (2026-12-22, issue #11) the back face's stencil state enabled whenever the stencil is (rwa_depth_stencil_create),
+    * so that back-facing triangles always test against the draw's BACK reference
+    * (-setStencilFrontReferenceValue:backReferenceValue:) -- what turnip and the other Metal layers program. The
+    * default since 2026-12-23 (System Check 47 metal.stencil.ref and metal.apple.stencil.refs passed with it on the
+    * phone); HAKIOS_METAL_STENCIL_TWOFACE=0 (alioth_metal.m metal_stencil_twoface=0): only when the two faces'
+    * descriptors differ, as before. */
+   bool stencil_twoface;
+   /* (2026-12-23, Yamanote Rush's missing UI) the vertex outputs moved to the slots the fragment stage reads them at,
+    * by the name both stages give them (link_varyings_by_name). The default since 2026-12-23 (the phone: the UI came
+    * back); HAKIOS_METAL_LINK_NAMES=0 (alioth_metal.m metal_link_names=0): each stage's own numbering, as before,
+    * and the pipelines that disagree said */
+   bool link_names;
+   /* (2026-12-23, Yamanote Rush's frame rate) HAKIOS_METAL_DRAW_PHASES=1 (alioth_metal.m metal_draw_phases=1): a
+    * draw's processor time inside rwa_render_draw summed by phase, RWA_DP_* (air_metal.h; [RWA_DP_DRAWS] a count, the
+    * rest ns), until rwa_device_draw_phases takes them. metal_stats=1 says 55-85 us a draw "in the library" in its
+    * scenes, and 60 frames a second leave ~20 us: this says which part. Off, a phase costs one branch (phase_mark).
+    * The clock is the one this file's other times read (os_time_get_nano: CLOCK_MONOTONIC, which Darwin's libc
+    * counts in whole microseconds) -- so a phase shorter than that is right as an average over many draws only, and
+    * an average over thousands is what the K40's line says. */
+   bool draw_phases;
+   uint64_t draw_phase[RWA_DP_N];
 };
+
+/* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: the time since *mark added to phase `which` and the mark moved to now -- the
+ * caller tests rwa_device.draw_phases first, so that with the switch off a phase is one branch and no clock read */
+static inline void
+phase_mark(struct rwa_device *device, unsigned which, uint64_t *mark)
+{
+   uint64_t now = os_time_get_nano();
+
+   device->draw_phase[which] += now - *mark;
+   *mark = now;
+}
 
 /* (2026-12-09, W10 P0.3) every entry of rwa_device.held unknown: the next bind of each slot is made, and not the same */
 static void
@@ -1709,6 +1772,18 @@ device_switches(struct rwa_device *device)
    e = getenv("HAKIOS_METAL_DRAW_LEAN");     /* (W11 A2: rwa_device.draw_lean) */
    device->draw_lean = e && e[0] == '1';
    device->lean_gen = 1;                     /* (0 is a cache's "nothing stored") */
+   e = getenv("HAKIOS_METAL_MIXED_SIZES");   /* (S2.1: rwa_device.mixed_sizes) */
+   device->mixed_sizes = e && e[0] == '1';
+   e = getenv("HAKIOS_METAL_MSAA_UBWC");     /* (2026-12-23: rwa_device.msaa_no_ubwc, off with "1" only) */
+   device->msaa_no_ubwc = !(e && e[0] == '1');
+   e = getenv("HAKIOS_METAL_STENCIL_CLAMP");     /* (2026-12-22: rwa_device.stencil_ref_mask, on with "0" only) */
+   device->stencil_ref_mask = e && e[0] == '0';
+   e = getenv("HAKIOS_METAL_STENCIL_TWOFACE");   /* (rwa_device.stencil_twoface; 2026-12-23: off with "0" only) */
+   device->stencil_twoface = !(e && e[0] == '0');
+   e = getenv("HAKIOS_METAL_LINK_NAMES");     /* (2026-12-23: rwa_device.link_names) */
+   device->link_names = !(e && e[0] == '0');   /* (12-23: on unless "0") */
+   e = getenv("HAKIOS_METAL_DRAW_PHASES");    /* (2026-12-23: rwa_device.draw_phases, a diagnostic) */
+   device->draw_phases = e && e[0] == '1';
 }
 
 struct rwa_device *
@@ -2212,18 +2287,19 @@ texture_type_name(unsigned type)
  * five-bit fields by a bit, and re-rendering the measured screen through it puts
  * horizontal striping across every icon. The real screen has none.
  *
- * THE RIGHT COLUMN IS THE ONE TAKEN, and it was a boot that chose it. The left column
- * was an inference -- from Metal's packed 32-bit names, whose layouts other standards
- * fix, and from its array names -- and the inference was wrong. Apple's own compositor,
- * drawing its own home screen through these formats, is what said so: see
- * packed16_served below for the pixel and the arithmetic.
+ * (2026-12-22, issue #11) THE LEFT COLUMN IS THE ONE TAKEN: colours from the LOW end,
+ * which is also Gallium's rule, so Metal's name and Gallium's are the same letters in the
+ * same order. Until then the right column was served, chosen from one boot of the port
+ * this library came from; packed16_served below has the evidence for each, and what the
+ * right column is still there for (HAKIOS_METAL_PACKED16_HIGH=1).
  *
  * The half that is decidable HERE is still measured, and still worth measuring, because
  * it is the half that catches a typo rather than a convention: `air_metal_test
  * --pixel-formats` writes a word with exactly one field set, draws a shader that samples
- * it, and reads which channel came back 1. 15 probes, 15 in the channel the table
- * claims. What that cannot see is which of the two columns Apple meant, because both
- * ends of it are ours -- and that is exactly the part the screen settled.
+ * it, and reads which channel came back 1, then renders it back and compares the word.
+ * And since 12-22 it samples the words an Apple GPU itself wrote for four clears
+ * (metal2vulkan's measurement, packed16_served) and asks for the clear colours back:
+ * that half is Apple's end of the question, and the right column fails it.
  */
 struct rwa_pixel_format {
    unsigned mtl;
@@ -2251,12 +2327,14 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
 
    /* The packed 16-bit four, by the reading argued above: the first channel of the
     * Metal name is at the least significant bits, which is also Gallium's rule, so the
-    * two names are the same letters in the same order.
+    * two names are the same letters in the same order. (2026-12-22, issue #11: this is
+    * now true of the table again; it was the mirror, rwa_packed16_high below, from the
+    * boot packed16_served describes until then.)
     */
-   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_R5G6B5_UNORM },
-   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1R5G5B5_UNORM },
-   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4R4G4B4_UNORM },
-   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_R5G5B5A1_UNORM },
+   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_B5G6R5_UNORM },
+   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1B5G5R5_UNORM },
+   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4B4G4R4_UNORM },
+   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_B5G5R5A1_UNORM },
    {  53, "MTLPixelFormatR32Uint",         PIPE_FORMAT_R32_UINT },
    {  54, "MTLPixelFormatR32Sint",         PIPE_FORMAT_R32_SINT },
    {  55, "MTLPixelFormatR32Float",        PIPE_FORMAT_R32_FLOAT },
@@ -2399,6 +2477,48 @@ format_is_depth_stencil(enum pipe_format f)
 }
 
 /*
+ * (the K40's, 12-18) THE STENCIL ASPECT AS A TEXTURE OF ITS OWN. Metal reads the stencil of a depth/stencil texture
+ * through a view: -newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 (261) of a Depth32Float_Stencil8 one --
+ * X24_Stencil8 (262) is the same for Depth24Unorm_Stencil8, which iOS has not got -- sampled as texture2d<uint>, the
+ * stencil value in .r. Stencil8 (253) is a stencil-only format too, and a Stencil8 render target is a
+ * Depth32Float_Stencil8 underneath (texture_of_shape). Until 12-18 a view as 261 was refused ("no translation here",
+ * nil): Unity's URP asks for one of every depth/stencil target it makes (Yamanote Rush, 12-18 night).
+ *
+ * Such a view keeps the RESOURCE's format as its view_format (rwa_texture_subview), so that everything that is not
+ * sampling -- a clear, rwa_depth_read, the attachment checks -- sees the texture it is; what a sampler view is made in
+ * is sample_format's, below.
+ */
+static bool
+metal_stencil_only(unsigned mtl)
+{
+   return mtl == METAL_STENCIL8 || mtl == 261 || mtl == 262;
+}
+
+static const char *
+metal_stencil_only_name(unsigned mtl)
+{
+   return mtl == 261 ? "MTLPixelFormatX32_Stencil8" : mtl == 262 ? "MTLPixelFormatX24_Stencil8"
+                                                                 : "MTLPixelFormatStencil8";
+}
+
+/*
+ * (the K40's, 12-18) The format a texture is SAMPLED in: its view_format, except where its Metal format is a
+ * stencil-only one over a resource that has a depth aspect too -- a stencil view (above), or a Stencil8 render target
+ * sampled itself, which until 12-18 was refused as "a floating-point or normalised format" for a texture2d<uint>.
+ * Those are sampled as Gallium's stencil-only twin of the resource's format (util_format_stencil_only:
+ * Z32_FLOAT_S8X24_UINT -> X32_S8X24_UINT), the way Mesa's own GL samples a stencil: freedreno reads that out of the
+ * resource's separate stencil plane (a6xx fd6_sampler_view_update) and softpipe out of each texel's stencil byte
+ * (u_tile.c), the value in .r both. A stencil-only resource (S8_UINT) is its own.
+ */
+static enum pipe_format
+sample_format(const struct rwa_texture *t)
+{
+   if (metal_stencil_only(t->shape.pixel_format) && util_format_is_depth_and_stencil(t->view_format))
+      return util_format_stencil_only(t->view_format);
+   return t->view_format;
+}
+
+/*
  * (the K40's, 12-09) A colour attachment's clear value as Gallium reads it. MTLClearColor is four doubles whatever the
  * attachment's format, and the driver hands them over as floats; Gallium's union is read as .ui of a pure unsigned
  * format and .i of a pure signed one (freedreno packs the GMEM clear and the 2D engine's solid colour from those), so
@@ -2424,42 +2544,64 @@ clear_value(enum pipe_format format, const float *rgba, union pipe_color_union *
 }
 
 /*
- * THE FOUR PACKED 16-BIT FORMATS ARE OFF BY DEFAULT, and that is not timidity: the
- * table above says which pipe_format each Metal name means under the reading taken,
- * and `air_metal_test --pixel-formats` measures that THIS LIBRARY implements that
- * reading exactly -- 15 probes, a word with one field set, a real draw, 15 in the
- * channel the reading claims. What no measurement on this machine can reach is whether
- * the reading is APPLE's. Nothing here states the bit positions: Apple's own
- * MTLPixelFormat.h carries no comment on them and Metal.framework's binary carries the
- * names and the values and no layout. The remaining support is an inference from the
- * packed 32-bit formats whose layouts other standards fix -- RGB9E5Float, RG11B10Float,
- * RGB10A2Unorm, all of which put the FIRST-NAMED channel in the LOW bits -- and an
- * inference is not a measurement.
+ * THE FOUR PACKED 16-BIT FORMATS, AND WHAT SAYS WHICH COLUMN IS APPLE'S. What decides it
+ * is where Apple's own GPU puts each field of the word, because the bytes a program
+ * hands -replaceRegion: are laid out for that GPU. Nothing on the device states it
+ * (MTLPixelFormat.h has no comment on the bit positions, Metal.framework carries the
+ * names and the values and no layout), so the evidence is from outside, and it is of
+ * four kinds, which do not all point one way:
  *
- * The experiment that settles it needs Apple's own code to display a word this library
- * wrote, which is a boot and not a test here: under the other reading red and blue are
- * exchanged, so a surface this port draws cyan would be yellow and the other way round.
- * SERVED BY DEFAULT NOW, and the order is the MIRROR of what it was. The boot that
- * served them under the first reading drew the home screen's wallpaper layer -- flat,
- * unblended, the bottom of the stack and 8 004 sampled pixels of it -- as exactly
- * (255, 12, 12) where the wallpaper is blue. That is the sign this file wrote down in
- * advance: under the other reading red and blue are exchanged. Inverting that pixel
- * through our own packing and back out through each candidate layout, the only
- * readings that make it a blue are the ones with red and blue exchanged, and of those
- * only the PURE EXCHANGE -- same field offsets, same widths -- leaves the rest of the
- * picture clean: moving the one-bit alpha as well misaligns the five-bit fields and
- * shows as visible striping across the icons, which the real screen does not have.
- * Re-rendered through the exchange, the whole page reads as iOS: a solid blue ground,
- * white labels, a blue-to-violet Weather icon with a white cloud (logs/packed.png).
+ *  1. MoltenVK, Vulkan on Apple's GPUs (github.com/KhronosGroup/MoltenVK, file
+ *     MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm, lines 754-764 at commit
+ *     5189f8de): VK_FORMAT_R5G6B5_UNORM_PACK16 is B5G6R5Unorm, R5G5B5A1_UNORM_PACK16 is
+ *     A1BGR5Unorm, R4G4B4A4_UNORM_PACK16 is ABGR4Unorm and A1R5G5B5_UNORM_PACK16 is
+ *     BGR5A1Unorm, each with NO swizzle (the B-first and A-first Vulkan spellings of each
+ *     are the same Metal format through a swizzle). Vulkan's PACK16 names put the first
+ *     component in the MOST significant bits, so those four are Gallium's B5G6R5_UNORM,
+ *     A1B5G5R5_UNORM, A4B4G4R4_UNORM and B5G5R5A1_UNORM: the LEFT column. A mapping, and
+ *     one every Vulkan program on an Apple GPU goes through.
+ *  2. metal2vulkan (github.com/steelbrain/metal2vulkan, commit f6a96b7): the words an
+ *     Apple M4 under macOS 27.0.1 wrote for four clears, its runtime's test
+ *     metal_clears_are_reproduced (crates/metal2vulkan-runtime/src/clear_value.rs, lines
+ *     1006-1010), and the field table its probes measured (crates/metal2vulkan/src/metal/
+ *     format/word.rs, lines 109-113). A clear of (0.5, 0.25, 0.75, a) stored
+ *        B5G6R5Unorm 0x8217   blue 23 in bits 0-4, green 16 in 5-10, red 16 in 11-15
+ *        A1BGR5Unorm 0x822e   alpha 0 in bit 0, blue 23 in 1-5, green 8 in 6-10, red 16 in 11-15
+ *        ABGR4Unorm  0x84b1   alpha 1 in 0-3, blue 11 in 4-7, green 4 in 8-11, red 8 in 12-15
+ *        BGR5A1Unorm 0xc117   blue 23 in 0-4, green 8 in 5-9, red 16 in 10-14, alpha 1 in 15
+ *     A MEASUREMENT of Apple's GPU, and the LEFT column for all four. air_metal_test
+ *     --pixel-formats samples those four words and wants the clear colours back.
+ *  3. This port, issue #11 (2026-12-22): Apple Maps' satellite tiles -- plain
+ *     MTLPixelFormatB5G6R5Unorm textures, 256x256, ShaderRead, the identity swizzle,
+ *     filled by -replaceRegion: -- came out with red and blue exchanged under the right
+ *     column (the reporter exchanged them in a screenshot and got ordinary imagery, while
+ *     the labels and controls, drawn from other textures, came out wrong by it). A
+ *     processor's bytes in Apple's layout read through ours: the LEFT column, for 40.
+ *  4. AGAINST: one boot of the port this library came from served the left column and
+ *     drew the home screen's wallpaper layer -- flat, unblended, the bottom of the stack,
+ *     8 004 sampled pixels -- as (255, 12, 12) where the wallpaper is blue; only the pure
+ *     exchange of red and blue made the picture right (logs/packed.png there), and the
+ *     right column was taken for all four from it. That texture was NOT over an
+ *     IOSurface: no import here or there pairs 40-43 with a FourCC (alioth_drawable.m's
+ *     rwd_formats; a 43 asked for over a surface is refused). It was a texture
+ *     CoreAnimation's compositor draws into and samples -- on this port, with ca_metal=1,
+ *     backboardd's BGR5A1Unorm 565x1221 and 776x24 textures, usage ShaderRead |
+ *     RenderTarget, drawn by pipelines labelled com.apple.coreanimation.draw.PL555Xm_*,
+ *     never written by the processor. A texture only this GPU writes and reads comes out
+ *     the same under either column as long as the write and the read agree, so that
+ *     boot's exchange came from something else in its path, which is not known; it does
+ *     not say where Apple's bytes put red.
  *
- * So Gallium's names and Metal's run in OPPOSITE directions over the colour channels,
- * with the alpha where the name puts it -- Metal's B5G6R5 is Gallium's R5G6B5, Metal's
- * BGR5A1 is Gallium's R5G5B5A1. All four of the first mappings were made by one rule
- * and one measurement falsified the rule, so all four move together.
+ * So the table is the left column (2026-12-22), behind nothing: 1-3 are about bytes
+ * Apple's code lays out, and they agree. What 4 leaves open is a render-then-sample path
+ * of this GPU that disagrees with itself for these formats (freedreno applies a format's
+ * swap in some places and not others: "CCU ignores swap and always uses WZYX when
+ * tiled", fd6_format_table.c fd6_pipe2swap); if a home screen drawn with ca_metal=1
+ * comes out with red and blue exchanged, HAKIOS_METAL_PACKED16_HIGH=1 (boot-arg
+ * metal_packed16_high=1, alioth_metal.m) serves the right column again, all four, for
+ * the comparison -- and Maps' tiles exchanged with it.
  *
- * `RWA_PACKED16=0` declines them again, which is how the boot before this one ran and
- * is what to set if they ever need taking out of the picture; nothing else is a knob
- * here.
+ * `RWA_PACKED16=0` declines all four, as before; it wins over the other switch.
  *
  * Read once, because a texture is created per frame and getenv is not free.
  */
@@ -2474,11 +2616,34 @@ packed16_served(void)
    return on != 0;
 }
 
+/* (2026-12-22) The right column, as served until then: HAKIOS_METAL_PACKED16_HIGH=1. */
+static const struct rwa_pixel_format rwa_packed16_high[] = {
+   {  40, "MTLPixelFormatB5G6R5Unorm",     PIPE_FORMAT_R5G6B5_UNORM },
+   {  41, "MTLPixelFormatA1BGR5Unorm",     PIPE_FORMAT_A1R5G5B5_UNORM },
+   {  42, "MTLPixelFormatABGR4Unorm",      PIPE_FORMAT_A4R4G4B4_UNORM },
+   {  43, "MTLPixelFormatBGR5A1Unorm",     PIPE_FORMAT_R5G5B5A1_UNORM },
+};
+
+static bool
+packed16_high(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("HAKIOS_METAL_PACKED16_HIGH");
+      on = v && *v == '1';
+   }
+   return on != 0;
+}
+
 static const struct rwa_pixel_format *
 pixel_format(unsigned mtl)
 {
-   if (mtl >= 40 && mtl <= 43 && !packed16_served())
-      return NULL;
+   if (mtl >= 40 && mtl <= 43) {
+      if (!packed16_served())
+         return NULL;
+      if (packed16_high())
+         return &rwa_packed16_high[mtl - 40];
+   }
    for (unsigned i = 0; i < ARRAY_SIZE(rwa_pixel_formats); i++)
       if (rwa_pixel_formats[i].mtl == mtl)
          return &rwa_pixel_formats[i];
@@ -2524,9 +2689,8 @@ pixel_format_refusal(unsigned f)
              "does not have must not be allocatable through it";
    if (f == 261 || f == 262)
       return "one of the X*_Stencil8 formats, which is not a texture but a view of the "
-             "stencil aspect of one made as Depth32Float_Stencil8: it comes from "
-             "-newTextureViewWithPixelFormat:, which this library does not do, and "
-             "rwa_depth_read asks for an aspect of the texture itself instead";
+             "stencil aspect of one made as Depth32Float_Stencil8: it is served as the "
+             "format of -newTextureViewWithPixelFormat: (rwa_texture_subview) and only there";
    if (f >= 250 && f <= 262)
       return "a depth or stencil format of Metal's enumeration that this library has no "
              "Gallium equivalent for by name";
@@ -2944,13 +3108,22 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * and Lanczos, whose scratch is RGBA16F, gave all zeros). PIPE_BIND_CONST_BW is Gallium's own "no data-dependent
     * bandwidth compression" (freedreno_resource.c get_best_layout: UBWC off, still tiled), added after the format
     * queries above, which are not about layout. Images bound for a kernel are made uncompressed as well (rwa_dispatch).
+    *
+    * (2026-12-22; the default since 12-23, HAKIOS_METAL_MSAA_UBWC=1 / boot-arg metal_msaa_ubwc=1 for UBWC as before)
+    * No UBWC for a MULTISAMPLE texture either.
+    * Yamanote Rush's 4x RG11B10Float scene target (and its 4x Depth32Float_Stencil8) came out as noise wherever it went
+    * through memory: with metal_tile_resolve=0 (every 4x pass stored, then resolved by u_blitter) the whole picture
+    * was noise with the outlines showing (arm F); the same with FD_MESA_DEBUG=noubwc was completely right (arm G), at
+    * the same frame rate. On the default road the few 4x passes that go through memory (the ones that LOAD the 4x
+    * target, at a scene's first start) are where its thin horizontal strips were.
     */
+   bool plain = (write || (device->msaa_no_ubwc && query_samples > 1)) && !import;
    struct pipe_resource templ = {
       .target = target, .format = pf,
       .width0 = width, .height0 = height, .depth0 = depth,
       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
       .nr_storage_samples = query_samples,
-      .bind = bind | (write && !import ? PIPE_BIND_CONST_BW : 0), .usage = PIPE_USAGE_DEFAULT };
+      .bind = bind | (plain ? PIPE_BIND_CONST_BW : 0), .usage = PIPE_USAGE_DEFAULT };
 
    if (import) {
       /*
@@ -3708,8 +3881,8 @@ static bool compare_function_from_metal(unsigned f, unsigned *out, const char *w
  * rwa_sampler_state carries no border colour, so clamp_to_border gets Metal's own
  * default, MTLSamplerBorderColorTransparentBlack -- the same thing clamp_to_zero reads.
  * A driver that wants opaque black or white has nothing in this contract to say it
- * with, and sampler_state_from_air refuses a shader's word that asks for one rather
- * than quietly sampling the wrong colour.
+ * with. (2026-12-22) A shader's own word that asks for one gets it all the same: its
+ * one caller writes the colour into the Gallium state afterwards (own_sampler_extras).
  */
 static bool
 sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler_state *out,
@@ -3842,17 +4015,16 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
              a->address[i]);
          return false;
       }
-      /* The word has a border colour and this contract has not, so a border that is
-       * not Metal's default has nowhere to go. Refused rather than sampled as
-       * transparent black: no module of the corpus attests clamp_to_border at all
-       * (docs/air.md 3.3 lists it among the decoded and unexercised fields), so this
-       * is a shader nobody has seen asking for a colour nobody can bind.
+      /* (2026-12-22) AIR_SAMPLER_CLAMP_TO_BORDER is address code 0 with an opaque
+       * border (nir_air.h): the colour has no field in this contract, so the one
+       * caller, bind_stage's inline sampler, writes it into the Gallium state itself
+       * (own_sampler_extras). It was refused here -- and never reached, because code
+       * 0 with an opaque border was decoded as clamp_to_zero and sampled transparent
+       * black. A colour past 2 the translator refuses already; said here too.
        */
-      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color != 0) {
-         say(why, why_size, "the shader's own sampler at index %u clamps to a border colour "
-                            "%u (opaque black or white), and nothing in this contract can "
-                            "bind one: Metal's default, transparent black, is the only "
-                            "border a sampler here has", index, a->border_color);
+      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color > 2) {
+         say(why, why_size, "the shader's own sampler at index %u clamps to border colour %u, "
+                            "and Metal's are 0 to 2", index, a->border_color);
          return false;
       }
    }
@@ -3981,6 +4153,31 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
       .lod_max = _mesa_half_to_float(a->lod_max),
    };
    return true;
+}
+
+/*
+ * (2026-12-22) What the shader's own word says and MTLSamplerDescriptor's terms (rwa_sampler_state) have no field for,
+ * written into the Gallium state sampler_state_from_metal made of it:
+ *  - the border colour of address code 0 with an opaque border (AIR_SAMPLER_CLAMP_TO_BORDER, nir_air.h): opaque
+ *    black (0, 0, 0, 1) or opaque white (1, 1, 1, 1), as floats -- what a texture of a normalised or float format
+ *    reads; a pure-integer texture sampled through it reads the driver's conversion of those words (freedreno's a6xx
+ *    builds its border entry from border_color_format's channels, fd6_texture.cc setup_border_color: with
+ *    PIPE_FORMAT_NONE, as here, all four as floats, every representation filled);
+ *  - the two-word form's LOD bias (a half), added to the computed LOD as Metal's bias() is, within the +-15 freedreno
+ *    takes (its max_texture_lod_bias; A6XX_TEX_SAMP_0_LOD_BIAS is a fixed-point field of the sampler word).
+ * A word in the one-word form with a transparent border changes nothing here: the state is what it was.
+ */
+static void
+own_sampler_extras(const struct air_sampler_state *a, struct pipe_sampler_state *st)
+{
+   if ((a->address[0] == AIR_SAMPLER_CLAMP_TO_BORDER || a->address[1] == AIR_SAMPLER_CLAMP_TO_BORDER ||
+        a->address[2] == AIR_SAMPLER_CLAMP_TO_BORDER) && a->border_color != 0) {
+      const float rgb = a->border_color == 2 ? 1.0f : 0.0f;
+      st->border_color.f[0] = st->border_color.f[1] = st->border_color.f[2] = rgb;
+      st->border_color.f[3] = 1.0f;
+   }
+   if (a->lod_bias)
+      st->lod_bias = CLAMP(_mesa_half_to_float(a->lod_bias), -15.0f, 15.0f);
 }
 
 struct rwa_sampler *
@@ -4688,10 +4885,154 @@ static nir_shader *translate_disk(struct rwa_device *device, void *mem_ctx, cons
                                   const char *entry, const struct air_to_nir_options *opts,
                                   struct air_shader_info *info, const char **error);
 
-struct rwa_compute *
-rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
-                   const char *entry, struct rwa_compute_info *info,
-                   char *why, size_t why_size)
+static int
+constant_order(const void *a, const void *b)
+{
+   const struct air_constant_value *x = a, *y = b;
+   return x->index < y->index ? -1 : x->index > y->index;
+}
+
+/* (2026-12-14, S2.5) a stage's constants as the translator takes them: with `given` (rwa_render_create_fc,
+ * rwa_compute_create_fc) the caller's values, sorted by index so that one set of values is one cache key, and every
+ * constant not given left undefined; without, the module's own, each defined and zero (module_constants) */
+static void
+stage_constants(void *mem_ctx, const struct rwa_stage_constants *given, struct air_to_nir_options *opts)
+{
+   if (!given) {
+      opts->module_constants = true;
+      return;
+   }
+   unsigned n = given->values ? given->count : 0;
+   struct air_constant_value *v = n ? rzalloc_array(mem_ctx, struct air_constant_value, n) : NULL;
+
+   if (!v)
+      n = 0;
+   for (unsigned i = 0; i < n; i++) {
+      v[i].index = given->values[i].index;
+      v[i].bits = given->values[i].bits;
+   }
+   if (n > 1)
+      qsort(v, n, sizeof(*v), constant_order);
+   opts->module_constants = false;
+   opts->constants = v;
+   opts->num_constants = n;
+   /* (2026-12-14, phone 01:27) and translated as Metal's specialisation leaves the module: what the constants leave
+    * out is left out (no resource, varying slot, attribute or output), what they decide is decided -- without it the
+    * uber shaders kept every gated buffer and varying, so draws were left out for buffers nothing bound and the
+    * stages' varyings sat in different slots (nir_air.h air_to_nir_options.specialize) */
+   opts->specialize = true;
+}
+
+/*
+ * (2026-12-14, S2.5) THE TWO STAGES' VARYINGS AGREE: this library links a vertex output to a fragment input by its
+ * slot (VARYING_SLOT_VAR0 + its place among the stage's own), and each stage numbers what it has. Two stages
+ * specialised alike -- Metal's own pair, or two folded the same way -- agree; a folded stage beside one made otherwise
+ * may not. Every fragment input is looked for among the vertex outputs by the name both give it (air_varying.link);
+ * false, with the sentence written, when one is missing there or sits in another slot.
+ */
+static bool
+varyings_agree(const struct air_shader_info *vinfo, const struct air_shader_info *finfo, char *why, size_t why_size)
+{
+   for (unsigned i = 0; i < finfo->num_varyings; i++) {
+      const struct air_varying *in = &finfo->varyings[i];
+      const struct air_varying *out = NULL;
+      if (!in->link)
+         continue;
+      for (unsigned k = 0; k < vinfo->num_varyings && !out; k++)
+         if (vinfo->varyings[k].link && !strcmp(vinfo->varyings[k].link, in->link))
+            out = &vinfo->varyings[k];
+      if (!out || out->slot != in->slot) {
+         say(why, why_size, "the fragment stage reads %s at varying %d and the vertex stage %s", in->link,
+             (int)in->slot - VARYING_SLOT_VAR0, out ? "writes it at another" : "does not write it");
+         return false;
+      }
+   }
+   return true;
+}
+
+/*
+ * (2026-12-23, Yamanote Rush's title screen: a button's label, the scrolling board and a panel missing) THE TWO
+ * STAGES LINKED BY NAME -- docs/air.md's "a pipeline-time link step assigns the same VARYING_SLOT_VAR* to the same
+ * name on both sides", written down and never done. Each stage numbers its own varyings in the order it declares
+ * them (air_to_nir.c translate_input / translate_output), so a fragment stage that reads some of the vertex outputs
+ * with a gap between them reads the wrong ones. Unity's UI/Default with a RectMask2D (UNITY_UI_CLIP_RECT): the vertex
+ * stage writes COLOR0, TEXCOORD0, TEXCOORD1 (the world position) and TEXCOORD2 (the clip mask) at VAR0..VAR3, the
+ * fragment stage reads COLOR0, TEXCOORD0 and TEXCOORD2 -- at VAR2, where the vertex stage put the world position: the
+ * mask's arithmetic came out 0 and every clipped element was drawn with alpha 0. Metal links by the name both give it
+ * ([[user(...)]] / generated(...)), and so does this: each vertex output takes the slot of the fragment input of its
+ * name, the outputs no fragment input names the slots left over. On the pipeline's own clone of the vertex stage
+ * (translate_cached), before make_stage_cso lowers it. `apply` false: nothing changed, only counted. Returns how many
+ * outputs move (0: the two already agree), or -1 when they cannot be placed; `first` gets the first that moves.
+ */
+static int
+link_varyings_by_name(nir_shader *vs, struct air_shader_info *vinfo, const struct air_shader_info *finfo, bool apply,
+                      char *first, size_t first_size)
+{
+   int to[32];
+   bool taken[32] = { false };
+   int moved = 0;
+
+   for (unsigned s = 0; s < 32; s++)
+      to[s] = -1;
+   for (unsigned i = 0; i < finfo->num_varyings; i++) {
+      unsigned s = finfo->varyings[i].slot - VARYING_SLOT_VAR0;
+      if (s < 32)
+         taken[s] = true;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      const struct air_varying *out = &vinfo->varyings[k];
+      unsigned s = out->slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || !out->link)
+         continue;
+      for (unsigned i = 0; i < finfo->num_varyings; i++) {
+         const struct air_varying *in = &finfo->varyings[i];
+         if (in->link && !strcmp(in->link, out->link) && in->slot - VARYING_SLOT_VAR0 < 32) {
+            to[s] = (int)(in->slot - VARYING_SLOT_VAR0);
+            break;
+         }
+      }
+   }
+   unsigned next = 0;
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || to[s] >= 0)
+         continue;
+      while (next < 32 && taken[next])
+         next++;
+      if (next >= 32)
+         return -1;
+      to[s] = (int)next;
+      taken[next] = true;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s >= 32 || to[s] == (int)s)
+         continue;
+      if (moved++ == 0 && first)
+         snprintf(first, first_size, "%s from varying %u to %d", vinfo->varyings[k].link ? vinfo->varyings[k].link
+                  : "(unnamed)", s, to[s]);
+   }
+   if (!apply || moved == 0)
+      return moved;
+   nir_foreach_shader_out_variable(var, vs) {
+      if (var->data.location < VARYING_SLOT_VAR0 || var->data.location >= VARYING_SLOT_VAR0 + 32)
+         continue;
+      int t = to[var->data.location - VARYING_SLOT_VAR0];
+      if (t >= 0)
+         var->data.location = VARYING_SLOT_VAR0 + t;
+   }
+   for (unsigned k = 0; k < vinfo->num_varyings; k++) {
+      unsigned s = vinfo->varyings[k].slot - VARYING_SLOT_VAR0;
+      if (s < 32 && to[s] >= 0)
+         vinfo->varyings[k].slot = VARYING_SLOT_VAR0 + to[s];
+   }
+   return moved;
+}
+
+static struct rwa_compute *
+compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+               const char *entry, struct rwa_stage_constants *given, struct rwa_compute_info *info,
+               char *why, size_t why_size)
 {
    if (!bitcode || size < 4) {
       say(why, why_size, "%zu bytes is not a shader module", size);
@@ -4720,9 +5061,12 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
     *
     * (the K40's, 11-17) the zero constants read from the translation's own parse of the module
     * (air_to_nir_options.module_constants), not by a second read of it
+    *
+    * (2026-12-14, S2.5) ... or the caller's own values (rwa_compute_create_fc)
     */
    /* The GPU reads the grid's shape from kernel inputs. Softpipe gets its own grid. */
-   const struct air_to_nir_options options = air_pipeline_options(true, device->software);
+   struct air_to_nir_options options = air_pipeline_options(true, device->software);
+   stage_constants(compute->mem_ctx, given, &options);
    const char *error;
    /* (the K40's, 11-16) translated without the caller's lock (rwa_device_set_lock) */
    if (device->unlock)
@@ -4740,6 +5084,8 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
        * these, and a driver should repeat it to the application rather than swallow it.
        */
       say(why, why_size, "%s", error ? error : "the module could not be translated");
+      if (given)
+         given->refused = 1;    /* (2026-12-14, S2.5: rwa_compute_create_fc) */
       goto fail;
    }
 
@@ -4874,6 +5220,25 @@ fail:
    ralloc_free(compute->mem_ctx);
    free(compute);
    return NULL;
+}
+
+struct rwa_compute *
+rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+                   const char *entry, struct rwa_compute_info *info,
+                   char *why, size_t why_size)
+{
+   return compute_create(device, bitcode, size, entry, NULL, info, why, why_size);
+}
+
+/* (2026-12-14, S2.5) air_metal.h */
+struct rwa_compute *
+rwa_compute_create_fc(struct rwa_device *device, const void *bitcode, size_t size,
+                      const char *entry, struct rwa_stage_constants *constants,
+                      struct rwa_compute_info *info, char *why, size_t why_size)
+{
+   if (constants)
+      constants->refused = 0;
+   return compute_create(device, bitcode, size, entry, constants, info, why, why_size);
 }
 
 /* Unbound before it is deleted, always. A Gallium context keeps a pointer to the state
@@ -5253,10 +5618,11 @@ texture_fits(const struct rwa_texture *t, const struct rwa_slot *s, const char *
     * slot_element's -- shared with the query so that what a caller is told to bind and
     * what it is refused for cannot be two different things.
     */
-   /* (the format the shader sees: a texture view's own, rwa_texture_view) */
-   nir_alu_type want = util_format_is_pure_uint(t->view_format) ? nir_type_uint
-                     : util_format_is_pure_sint(t->view_format) ? nir_type_int
-                                                                : nir_type_float;
+   /* (the format the shader sees: a texture view's own, rwa_texture_view; a stencil aspect's, sample_format) */
+   const enum pipe_format seen = sample_format(t);
+   nir_alu_type want = util_format_is_pure_uint(seen) ? nir_type_uint
+                     : util_format_is_pure_sint(seen) ? nir_type_int
+                                                      : nir_type_float;
    nir_alu_type have;
    const char *have_word;
    if (!slot_element(s, &have, &have_word, NULL))
@@ -5666,6 +6032,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    /* (the K40's, 11-16) a keep_bound draw's fragment or vertex stage: its views and samplers stay bound and are bound
     * only where they differ (rwa_device.kept); any other binding of those stages forgets what was kept first */
    int k = stage == PIPE_SHADER_FRAGMENT ? 0 : stage == PIPE_SHADER_VERTEX ? 1 : -1;
+   /* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: a draw's stage timed in two, its walk of the resources (the constant
+    * buffers set inside it) and the binds after it (RWA_DP_STAGE_WALK, _BIND; rwa_render_draw times the rest) */
+   const bool phases = k >= 0 && device->draw_phases;
+   uint64_t mark = phases ? os_time_get_nano() : 0;
 
    if (k >= 0 && !keep)
       kept_drop_stage(device, (unsigned)k);
@@ -5845,7 +6215,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           */
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
-            u_sampler_view_default_template(&tmpl, t->res, t->view_format);
+            /* (12-18: a stencil aspect is sampled in its own format, sample_format) */
+            u_sampler_view_default_template(&tmpl, t->res, sample_format(t));
             /* (the K40's) a view's own levels, slices and type (rwa_texture_subview);
              * a 3D texture's depth is not slices and stays the default's */
             tmpl.target = t->view_target;
@@ -5921,6 +6292,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                if (!sampler_state_from_air(&r->sampler, r->index, &as_metal, why, why_size) ||
                    !sampler_state_from_metal(&as_metal, &st, why, why_size))
                   return -1;
+               own_sampler_extras(&r->sampler, &st);   /* (2026-12-22) border colour, LOD bias */
                /* One state object and not two, unlike an API sampler: this word
                 * belongs to this shader, so whether a shadow instruction reads it is
                 * already known and the other object would never be bound.
@@ -5989,6 +6361,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
       num_samplers = MAX2(num_samplers, i + 1);
    }
+   if (phases)
+      phase_mark(device, RWA_DP_STAGE_WALK, &mark);
 
    if (num_ssbo) {
       /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
@@ -6085,6 +6459,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
 
    bound->num_ssbo = num_ssbo;
    bound->num_images = keep_images ? 0 : num_images;   /* (W11 A2: kept images are left bound, as kept views) */
+   if (phases)
+      phase_mark(device, RWA_DP_STAGE_BIND, &mark);
    return 0;
 }
 
@@ -6389,6 +6765,60 @@ rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_siz
    if (!device || !f)
       return 0;
    bool done = device->screen->fence_finish(device->screen, NULL, f, RWA_FENCE_TIMEOUT_NS);
+   device->screen->fence_reference(device->screen, &f, NULL);
+   if (!done) {
+      say(why, why_size, "the GPU did not finish the work within two seconds");
+      return -1;
+   }
+   return 0;
+}
+
+/*
+ * (2026-12-22, the K40's) rwa_fence_wait, and then -- before the fence is let go -- when the GPU began and ended the
+ * kernel submission it stands for, in ticks of the GPU's 19.2 MHz always-on counter (the kernel notes both ends of
+ * every submission; HakiosGPU's kHakiosFenceTimes, hakios_drm_fence_times). Both 0 when the times are not to be had:
+ * on a software rasterizer (whose fences are not freedreno's), off the phone, when the submit never reached the kernel,
+ * or when the kernel no longer has them. The Metal driver's GPUStartTime / GPUEndTime with metal_gpu_times=1, which
+ * also sends every command buffer's work to the kernel at its commit, so that one submission is one command buffer.
+ */
+/* (2026-12-22) this process's last kernel submission so far (0: none, or not on the phone): taken when a command
+ * buffer starts to run, so that rwa_fence_wait_times can find the first submission that is the buffer's own */
+unsigned
+rwa_submit_mark(struct rwa_device *device)
+{
+#if defined(__APPLE__) && defined(GALLIUM_FREEDRENO)
+   if (device && !device->software)
+      return hakios_drm_last_fence();
+#endif
+   (void)device;
+   return 0;
+}
+
+int
+rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, unsigned after,
+                     uint64_t *start, uint64_t *end)
+{
+   struct pipe_fence_handle *f = fence;
+
+   *start = *end = 0;
+   if (!device || !f)
+      return 0;
+   bool done = device->screen->fence_finish(device->screen, NULL, f, RWA_FENCE_TIMEOUT_NS);
+#if defined(__APPLE__) && defined(GALLIUM_FREEDRENO)
+   /* (freedreno's fence: one made for a flush that had nothing of its own to send points at the submission before,
+    * last_fence, as in its own fd_pipe_fence_finish -- that submission's times are not this buffer's, so none are
+    * given; the kernel's fence number is good once the submit has gone down) */
+   if (done && !device->software && !f->last_fence && f->fence && util_queue_fence_is_signalled(&f->fence->ready) &&
+       f->fence->kfence != 0 && hakios_drm_fence_times(-1, f->fence->kfence, start, end) == 0) {
+      /* (a buffer of several submissions -- freedreno sends a large batch at once -- began with its first one after
+       * `after`, rwa_submit_mark's when it started to run) */
+      uint32_t first;
+      uint64_t s, e;
+      if (after != 0 && hakios_drm_first_fence_after(after, f->fence->kfence, &first) == 0 &&
+          first != f->fence->kfence && hakios_drm_fence_times(-1, first, &s, &e) == 0 && s < *start)
+         *start = s;
+   }
+#endif
    device->screen->fence_reference(device->screen, &f, NULL);
    if (!done) {
       say(why, why_size, "the GPU did not finish the work within two seconds");
@@ -7145,8 +7575,13 @@ rwa_depth_stencil_create(struct rwa_device *device,
     */
    dsa.stencil[0].enabled = stencil_face_does_anything(&state->front) ||
                             stencil_face_does_anything(&state->back);
+   /* (2026-12-22, issue #11; the default since 12-23, rwa_device.stencil_twoface) the second bit whenever the first.
+    * The reference is the draw's and not the state's -- two faces alike here may still be drawn with two references
+    * -- and fd6 gives back faces their own reference (RB_STENCILREF.BFREF) only with STENCIL_ENABLE_BF set
+    * (fd6_zsa.cc), which this bit is. */
    dsa.stencil[1].enabled = dsa.stencil[0].enabled &&
-                            memcmp(&state->front, &state->back, sizeof(state->front)) != 0;
+                            (device->stencil_twoface ||
+                             memcmp(&state->front, &state->back, sizeof(state->front)) != 0);
 
    struct rwa_depth_stencil *ds = calloc(1, sizeof(*ds));
    if (!ds) {
@@ -7236,10 +7671,26 @@ depth_stencil_for(struct rwa_depth_stencil *ds, bool has_depth, bool has_stencil
  *
  * `delivers` is what the shader's register holds afterwards, and it is here because that
  * is what has to match the member's declared type: a _UINT format delivers an integer,
- * a _UNORM one delivers a float in [0, 1]. Gallium's _USCALED/_SSCALED -- an integer in
- * memory widened to a float without normalising -- has no Metal counterpart and is
- * deliberately absent; Metal's plain integer formats feed an integer member, which is
- * what this check is for.
+ * a _UNORM one delivers a float in [0, 1].
+ *
+ * (the K40's, 2026-12-19, issue #11) `as_float` is the same bytes for a FLOATING-POINT
+ * member: Gallium's _USCALED/_SSCALED, the integer widened to a float without normalising
+ * -- MTLVertexFormatUChar2 read as a float2 is (0..255, 0..255). Metal does that for its
+ * 8- and 16-bit integer formats and for no other, which is not written in the Metal
+ * Shading Language specification but is Metal.framework's own pipeline check, read out
+ * of this device's iOS 16.5 (20F66) build: the refusal "Vertex attribute %@(%d) of type
+ * %s cannot be read using %@" is made for a floating-point member (half, float) only when
+ * the format is a non-normalised integer format of 32-bit components (Int, UInt and
+ * their vectors), and for an integer member whenever the format is not a non-normalised
+ * integer format of the member's own signedness (its width is not checked) -- the
+ * classifier at 0x181b1ef94 sorts the formats into exactly those groups, the member
+ * types' table at 0x1dcf10508 carries integer and signed bits. MoltenVK maps Vulkan's
+ * R8/R16 _USCALED and _SSCALED vertex formats onto these same Metal formats, which is
+ * the same rule from the other side. VectorKit relies on it: Maps' transit pipelines
+ * read UChar2 into a float2 (TransitNodeColorized, TransitNodeRGB). a6xx fetches every
+ * one of these (fd6_format_table.c's V__ rows, VFD_DECODE_INSTR.FLOAT set because a
+ * scaled format is not a pure integer one), and the screen is asked below anyway. The
+ * 32-bit integer formats keep PIPE_FORMAT_NONE there, refused as Metal refuses them.
  *
  * `bytes` is one element's size in memory, which no pipe_format query gives for a
  * three-component vertex format the way the fetch sees it (util_format_get_blocksize of
@@ -7252,27 +7703,40 @@ struct rwa_vertex_format {
    enum pipe_format pipe;
    enum air_attribute_base_type delivers;
    unsigned bytes;
+   enum pipe_format as_float;   /* (the K40's) for a half/float member; NONE: refused */
 };
 
 static const struct rwa_vertex_format rwa_vertex_formats[] = {
-   {  1, "MTLVertexFormatUChar2", PIPE_FORMAT_R8G8_UINT, AIR_ATTRIB_UINT, 2 },
-   {  2, "MTLVertexFormatUChar3", PIPE_FORMAT_R8G8B8_UINT, AIR_ATTRIB_UINT, 3 },
-   {  3, "MTLVertexFormatUChar4", PIPE_FORMAT_R8G8B8A8_UINT, AIR_ATTRIB_UINT, 4 },
-   {  4, "MTLVertexFormatChar2", PIPE_FORMAT_R8G8_SINT, AIR_ATTRIB_INT, 2 },
-   {  5, "MTLVertexFormatChar3", PIPE_FORMAT_R8G8B8_SINT, AIR_ATTRIB_INT, 3 },
-   {  6, "MTLVertexFormatChar4", PIPE_FORMAT_R8G8B8A8_SINT, AIR_ATTRIB_INT, 4 },
+   {  1, "MTLVertexFormatUChar2", PIPE_FORMAT_R8G8_UINT, AIR_ATTRIB_UINT, 2,
+         PIPE_FORMAT_R8G8_USCALED },
+   {  2, "MTLVertexFormatUChar3", PIPE_FORMAT_R8G8B8_UINT, AIR_ATTRIB_UINT, 3,
+         PIPE_FORMAT_R8G8B8_USCALED },
+   {  3, "MTLVertexFormatUChar4", PIPE_FORMAT_R8G8B8A8_UINT, AIR_ATTRIB_UINT, 4,
+         PIPE_FORMAT_R8G8B8A8_USCALED },
+   {  4, "MTLVertexFormatChar2", PIPE_FORMAT_R8G8_SINT, AIR_ATTRIB_INT, 2,
+         PIPE_FORMAT_R8G8_SSCALED },
+   {  5, "MTLVertexFormatChar3", PIPE_FORMAT_R8G8B8_SINT, AIR_ATTRIB_INT, 3,
+         PIPE_FORMAT_R8G8B8_SSCALED },
+   {  6, "MTLVertexFormatChar4", PIPE_FORMAT_R8G8B8A8_SINT, AIR_ATTRIB_INT, 4,
+         PIPE_FORMAT_R8G8B8A8_SSCALED },
    {  7, "MTLVertexFormatUChar2Normalized", PIPE_FORMAT_R8G8_UNORM, AIR_ATTRIB_FLOAT, 2 },
    {  8, "MTLVertexFormatUChar3Normalized", PIPE_FORMAT_R8G8B8_UNORM, AIR_ATTRIB_FLOAT, 3 },
    {  9, "MTLVertexFormatUChar4Normalized", PIPE_FORMAT_R8G8B8A8_UNORM, AIR_ATTRIB_FLOAT, 4 },
    { 10, "MTLVertexFormatChar2Normalized", PIPE_FORMAT_R8G8_SNORM, AIR_ATTRIB_FLOAT, 2 },
    { 11, "MTLVertexFormatChar3Normalized", PIPE_FORMAT_R8G8B8_SNORM, AIR_ATTRIB_FLOAT, 3 },
    { 12, "MTLVertexFormatChar4Normalized", PIPE_FORMAT_R8G8B8A8_SNORM, AIR_ATTRIB_FLOAT, 4 },
-   { 13, "MTLVertexFormatUShort2", PIPE_FORMAT_R16G16_UINT, AIR_ATTRIB_UINT, 4 },
-   { 14, "MTLVertexFormatUShort3", PIPE_FORMAT_R16G16B16_UINT, AIR_ATTRIB_UINT, 6 },
-   { 15, "MTLVertexFormatUShort4", PIPE_FORMAT_R16G16B16A16_UINT, AIR_ATTRIB_UINT, 8 },
-   { 16, "MTLVertexFormatShort2", PIPE_FORMAT_R16G16_SINT, AIR_ATTRIB_INT, 4 },
-   { 17, "MTLVertexFormatShort3", PIPE_FORMAT_R16G16B16_SINT, AIR_ATTRIB_INT, 6 },
-   { 18, "MTLVertexFormatShort4", PIPE_FORMAT_R16G16B16A16_SINT, AIR_ATTRIB_INT, 8 },
+   { 13, "MTLVertexFormatUShort2", PIPE_FORMAT_R16G16_UINT, AIR_ATTRIB_UINT, 4,
+         PIPE_FORMAT_R16G16_USCALED },
+   { 14, "MTLVertexFormatUShort3", PIPE_FORMAT_R16G16B16_UINT, AIR_ATTRIB_UINT, 6,
+         PIPE_FORMAT_R16G16B16_USCALED },
+   { 15, "MTLVertexFormatUShort4", PIPE_FORMAT_R16G16B16A16_UINT, AIR_ATTRIB_UINT, 8,
+         PIPE_FORMAT_R16G16B16A16_USCALED },
+   { 16, "MTLVertexFormatShort2", PIPE_FORMAT_R16G16_SINT, AIR_ATTRIB_INT, 4,
+         PIPE_FORMAT_R16G16_SSCALED },
+   { 17, "MTLVertexFormatShort3", PIPE_FORMAT_R16G16B16_SINT, AIR_ATTRIB_INT, 6,
+         PIPE_FORMAT_R16G16B16_SSCALED },
+   { 18, "MTLVertexFormatShort4", PIPE_FORMAT_R16G16B16A16_SINT, AIR_ATTRIB_INT, 8,
+         PIPE_FORMAT_R16G16B16A16_SSCALED },
    { 19, "MTLVertexFormatUShort2Normalized", PIPE_FORMAT_R16G16_UNORM, AIR_ATTRIB_FLOAT, 4 },
    { 20, "MTLVertexFormatUShort3Normalized", PIPE_FORMAT_R16G16B16_UNORM, AIR_ATTRIB_FLOAT, 6 },
    { 21, "MTLVertexFormatUShort4Normalized", PIPE_FORMAT_R16G16B16A16_UNORM, AIR_ATTRIB_FLOAT, 8 },
@@ -7296,12 +7760,16 @@ static const struct rwa_vertex_format rwa_vertex_formats[] = {
    { 39, "MTLVertexFormatUInt4", PIPE_FORMAT_R32G32B32A32_UINT, AIR_ATTRIB_UINT, 16 },
    { 42, "MTLVertexFormatUChar4Normalized_BGRA", PIPE_FORMAT_B8G8R8A8_UNORM,
          AIR_ATTRIB_FLOAT, 4 },
-   { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1 },
-   { 46, "MTLVertexFormatChar", PIPE_FORMAT_R8_SINT, AIR_ATTRIB_INT, 1 },
+   { 45, "MTLVertexFormatUChar", PIPE_FORMAT_R8_UINT, AIR_ATTRIB_UINT, 1,
+         PIPE_FORMAT_R8_USCALED },
+   { 46, "MTLVertexFormatChar", PIPE_FORMAT_R8_SINT, AIR_ATTRIB_INT, 1,
+         PIPE_FORMAT_R8_SSCALED },
    { 47, "MTLVertexFormatUCharNormalized", PIPE_FORMAT_R8_UNORM, AIR_ATTRIB_FLOAT, 1 },
    { 48, "MTLVertexFormatCharNormalized", PIPE_FORMAT_R8_SNORM, AIR_ATTRIB_FLOAT, 1 },
-   { 49, "MTLVertexFormatUShort", PIPE_FORMAT_R16_UINT, AIR_ATTRIB_UINT, 2 },
-   { 50, "MTLVertexFormatShort", PIPE_FORMAT_R16_SINT, AIR_ATTRIB_INT, 2 },
+   { 49, "MTLVertexFormatUShort", PIPE_FORMAT_R16_UINT, AIR_ATTRIB_UINT, 2,
+         PIPE_FORMAT_R16_USCALED },
+   { 50, "MTLVertexFormatShort", PIPE_FORMAT_R16_SINT, AIR_ATTRIB_INT, 2,
+         PIPE_FORMAT_R16_SSCALED },
    { 51, "MTLVertexFormatUShortNormalized", PIPE_FORMAT_R16_UNORM, AIR_ATTRIB_FLOAT, 2 },
    { 52, "MTLVertexFormatShortNormalized", PIPE_FORMAT_R16_SNORM, AIR_ATTRIB_FLOAT, 2 },
    { 53, "MTLVertexFormatHalf", PIPE_FORMAT_R16_FLOAT, AIR_ATTRIB_FLOAT, 2 },
@@ -7481,13 +7949,29 @@ build_vertex_state(const struct air_shader_info *vinfo,
              d->format, vertex_format_refusal(d->format));
          return false;
       }
+      /* (the K40's, 2026-12-19) the fetched format: the table's, or for a floating-point
+       * member an 8- or 16-bit integer format widened to a float unnormalised, as Metal
+       * converts it (the table's paragraph says where that rule was read) */
+      enum pipe_format fetch = f->pipe;
       if (f->delivers != a->base_type) {
-         say(why, why_size, "vertex attribute %u of %s is %s, which wants %s components, "
-                            "and %s delivers %s ones", a->index, vname,
-             a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
-             attribute_type_name(a->base_type), f->name,
-             attribute_type_name(f->delivers));
-         return false;
+         if (a->base_type == AIR_ATTRIB_FLOAT && f->as_float != PIPE_FORMAT_NONE) {
+            fetch = f->as_float;
+         } else {
+            say(why, why_size, "vertex attribute %u of %s is %s, which wants %s components, "
+                               "and %s delivers %s ones%s", a->index, vname,
+                a->type_name ? a->type_name : (a->name ? a->name : "unnamed"),
+                attribute_type_name(a->base_type), f->name,
+                attribute_type_name(f->delivers),
+                a->base_type == AIR_ATTRIB_FLOAT
+                   ? " (Metal converts an 8- or 16-bit integer format for a floating-point "
+                     "member, and refuses a 32-bit one as this does)"
+                   : f->delivers == AIR_ATTRIB_FLOAT
+                        ? " (Metal feeds an integer member from an integer format of its "
+                          "own signedness only)"
+                        : " (Metal feeds an integer member from an integer format of its "
+                          "own signedness only, whatever the widths)");
+            return false;
+         }
       }
       /* The polite question, asked of the screen rather than assumed: fd6_screen.cc
        * answers it from fd6_vertex_format() != FMT6_NONE, which is the same test
@@ -7495,10 +7979,10 @@ build_vertex_state(const struct air_shader_info *vinfo,
        * maps but that hardware cannot fetch is a sentence here instead of an assertion
        * there.
        */
-      if (!screen->is_format_supported(screen, f->pipe, PIPE_BUFFER, 0, 0,
+      if (!screen->is_format_supported(screen, fetch, PIPE_BUFFER, 0, 0,
                                        PIPE_BIND_VERTEX_BUFFER)) {
          say(why, why_size, "%s cannot fetch %s (%s) as a vertex attribute",
-             screen->get_name(screen), f->name, util_format_short_name(f->pipe));
+             screen->get_name(screen), f->name, util_format_short_name(fetch));
          return false;
       }
       if (d->buffer_index >= RWA_MAX_VERTEX_BUFFERS) {
@@ -7583,7 +8067,7 @@ build_vertex_state(const struct air_shader_info *vinfo,
       }
 
       out->element[loc] = (struct pipe_vertex_element){
-         .src_format = f->pipe,
+         .src_format = fetch,
          .src_offset = (uint16_t)d->offset,
          .src_stride = stride,
          .vertex_buffer_index = d->buffer_index,
@@ -8689,14 +9173,26 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
       on = !(e && e[0] == '0');
    }
    dump_air(bitcode, size, entry);
-   if (!on || !info || !opts || !opts->module_constants || opts->library_wrapper)
+   if (!on || !info || !opts || opts->library_wrapper)
       return translate_disk(device, mem_ctx, bitcode, size, entry, opts, info, error);
    uint64_t h = module_hash(bitcode, size, entry);
+   /* (2026-12-14, S2.5) a caller's own values (rwa_render_create_fc) are part of the key: each set of them is a
+    * translation of its own, and the module's own zeros (module_constants) another */
+   unsigned nc = opts->module_constants ? 0 : opts->num_constants;
+   if (!opts->module_constants) {
+      h ^= 0x9e3779b97f4a7c15ull;
+      for (unsigned i = 0; i < nc; i++)
+         h = (h ^ ((uint64_t)opts->constants[i].index << 32) ^ opts->constants[i].bits) * 0x100000001b3ull;
+   }
 
    pthread_mutex_lock(&device->xlat_lock);
    for (unsigned i = 0; i < device->xlat_count; i++) {
       struct rwa_translated *t = &device->xlat[i];
-      if (t->hash == h && t->size == size && !memcmp(t->bitcode, bitcode, size) &&
+      bool same_constants = t->module_constants == opts->module_constants && t->num_constants == nc;
+      for (unsigned k = 0; same_constants && k < nc; k++)
+         same_constants = t->constants[k].index == opts->constants[k].index &&
+                          t->constants[k].bits == opts->constants[k].bits;
+      if (t->hash == h && same_constants && t->size == size && !memcmp(t->bitcode, bitcode, size) &&
           !strcmp(t->entry ? t->entry : "", entry ? entry : "")) {
          nir_shader *nir = nir_shader_clone(mem_ctx, t->nir);
          air_shader_info_copy(mem_ctx, info, &t->info);
@@ -8722,12 +9218,19 @@ translate_cached(struct rwa_device *device, void *mem_ctx, const void *bitcode, 
             device->xlat_cap = cap;
          }
       }
-      if (device->xlat_count < device->xlat_cap) {
+      /* (2026-12-14, S2.5) the values kept with it, or nothing kept */
+      struct air_constant_value *kept = nc ? ralloc_array(device->xlat_ctx, struct air_constant_value, nc) : NULL;
+      if (device->xlat_count < device->xlat_cap && (kept || !nc)) {
          struct rwa_translated *t = &device->xlat[device->xlat_count++];
          t->hash = h;
          t->size = size;
          t->bitcode = ralloc_memdup(device->xlat_ctx, bitcode, size);
          t->entry = entry ? ralloc_strdup(device->xlat_ctx, entry) : NULL;
+         t->module_constants = opts->module_constants;
+         t->num_constants = nc;
+         t->constants = kept;
+         if (nc)
+            memcpy(kept, opts->constants, nc * sizeof(*kept));
          t->nir = nir_shader_clone(device->xlat_ctx, nir);
          air_shader_info_copy(device->xlat_ctx, &t->info, info);
       }
@@ -8887,14 +9390,15 @@ module_seen(uint64_t *seen, unsigned *count, const void *bitcode, size_t size, c
       seen[(*count)++] = h;
 }
 
-struct rwa_render *
-rwa_render_create(struct rwa_device *device,
-                  const void *vertex_bitcode, size_t vertex_size,
-                  const char *vertex_entry,
-                  const void *fragment_bitcode, size_t fragment_size,
-                  const char *fragment_entry,
-                  const struct rwa_render_shape *shape,
-                  struct rwa_render_info *info, char *why, size_t why_size)
+static struct rwa_render *
+render_create(struct rwa_device *device,
+              const void *vertex_bitcode, size_t vertex_size,
+              const char *vertex_entry,
+              const void *fragment_bitcode, size_t fragment_size,
+              const char *fragment_entry,
+              const struct rwa_render_shape *shape,
+              struct rwa_stage_constants *vertex_given, struct rwa_stage_constants *fragment_given,
+              struct rwa_render_info *info, char *why, size_t why_size)
 {
    if (!shape) {
       say(why, why_size, "a render pipeline with no attachment description");
@@ -9094,13 +9598,17 @@ rwa_render_create(struct rwa_device *device,
       render->finfo.stage = MESA_SHADER_FRAGMENT;
    } else {
       /* (the K40's, 11-17) the module's own constants from the translation's own parse
-       * (air_to_nir_options.module_constants), not a second read with air_module_function_constants */
-      const struct air_to_nir_options fopts = air_pipeline_options(false, device->software);
+       * (air_to_nir_options.module_constants), not a second read with air_module_function_constants
+       * -- (2026-12-14, S2.5) or the caller's own values (rwa_render_create_fc) */
+      struct air_to_nir_options fopts = air_pipeline_options(false, device->software);
+      stage_constants(render->mem_ctx, fragment_given, &fopts);
       /* (the K40's, 11-17: once a process for one module, translate_cached) */
       fs = translate_cached(device, render->mem_ctx, fragment_bitcode, fragment_size, fragment_entry, &fopts,
                             &render->finfo, &error);
       if (!fs) {
          say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
+         if (fragment_given)
+            fragment_given->refused = 1;
          goto fail;
       }
       simd32_stage_log(&render->finfo);
@@ -9148,11 +9656,14 @@ rwa_render_create(struct rwa_device *device,
          say(why, why_size, "%zu bytes is not a vertex shader module", vertex_size);
          goto fail;
       }
-      const struct air_to_nir_options vopts = air_pipeline_options(false, device->software);
+      struct air_to_nir_options vopts = air_pipeline_options(false, device->software);
+      stage_constants(render->mem_ctx, vertex_given, &vopts);
       vs = translate_cached(device, render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
                             &render->vinfo, &error);
       if (!vs) {
          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
+         if (vertex_given)
+            vertex_given->refused = 1;
          goto fail;
       }
       simd32_stage_log(&render->vinfo);
@@ -9164,6 +9675,37 @@ rwa_render_create(struct rwa_device *device,
              render->vinfo.stage < MESA_SHADER_STAGES
                 ? _mesa_shader_stage_to_string(render->vinfo.stage) : "non-vertex");
          goto fail;
+      }
+      /* (2026-12-14, S2.5) a stage folded with a pipeline's own constants: the two stages' varyings checked against
+       * each other (varyings_agree), and the folded stage(s) said refused when they do not agree -- the caller then
+       * makes them from Metal's own specialisation, which agrees with Metal's own other stage */
+      if ((vertex_given || fragment_given) && fragment_bitcode &&
+          !varyings_agree(&render->vinfo, &render->finfo, why, why_size)) {
+         if (vertex_given)
+            vertex_given->refused = 1;
+         if (fragment_given)
+            fragment_given->refused = 1;
+         goto fail;
+      }
+      /* (2026-12-23) the two stages linked by name (link_varyings_by_name): by default the vertex outputs are moved;
+       * with metal_link_names=0 (HAKIOS_METAL_LINK_NAMES=0) the pipelines whose stages disagree are only said (the
+       * first four, then every power of two) */
+      if (fragment_bitcode) {
+         static unsigned said;
+         char first[160] = "";
+         int moved = link_varyings_by_name(vs, &render->vinfo, &render->finfo, device->link_names, first,
+                                           sizeof(first));
+         if (moved != 0) {
+            unsigned n = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+            if (n <= 4 || (n & (n - 1)) == 0)
+               console_line("metal: varyings by name: pipeline %s / %s (#%u): %d vertex output%s %s (first: %s)\n",
+                            vertex_entry ? vertex_entry : "(vertex)", fragment_entry ? fragment_entry : "(fragment)",
+                            n, moved < 0 ? 0 : moved, moved == 1 ? "" : "s",
+                            moved < 0 ? "cannot be placed in 32 slots, left as they were"
+                            : device->link_names ? "moved to the fragment stage's slots"
+                            : "in the wrong slot for the fragment stage, left there (metal_link_names=0)",
+                            first[0] ? first : "-");
+         }
       }
       /*
        * The vertex attributes, which used to be the end of this road: a shader with a
@@ -9357,12 +9899,21 @@ rwa_render_create(struct rwa_device *device,
     * fixed size), rasterized as squares with [[point_coord]] from their top left. The template's point_size was 0
     * and point_size_per_vertex off, so every MTLPrimitiveTypePoint drew nothing (System Check metal.setbytes.many:
     * 2048 points, not one pixel) */
+   /* (2026-12-12, S2.1) and LINES one pixel wide, as Metal draws every line (it has no width to set; alioth_metal.m's
+    * -setLineWidth: says so for any other): line_width was the template's 0, and freedreno a6xx programs exactly that
+    * -- GRAS_SU_CNTL.linehalfwidth = line_width / 2 (fd6_rasterizer.cc) -- so every MTLPrimitiveTypeLine and LineStrip,
+    * and every triangle drawn with MTLTriangleFillModeLines, rasterized NO fragment on the Adreno, silently. llvmpipe
+    * takes MAX2(1, line_width) and softpipe draws thin lines whatever the width, so the PC's sweeps never saw it.
+    * CoreAnimation fills a CAShapeLayer with exactly such lines on Metal -- one per scanline span, edges blended,
+    * the interior not (render_path's Lines branch, pipelines ..._TcmaA2LlnXhf) -- and its circle was never drawn
+    * (ca_metal_probe, 12-12) while the OpenGL ES arm, through st/mesa's line_width of GL's 1, drew it. Line mode,
+    * last pixel and the rest stay GL's: the two arms' lines are the same picture then. */
    render->rast_templ = (struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
          .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
          .multisample = samples > 1, .clip_plane_enable = BITFIELD_MASK(clip_planes),
          .point_size_per_vertex = 1, .point_size = 1.0f, .point_quad_rasterization = 1,
-         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT };
+         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT, .line_width = 1.0f };
    render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->rast_templ);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
@@ -9458,6 +10009,17 @@ rwa_render_create(struct rwa_device *device,
    module_seen(device->seen_vertex, &device->seen_vertex_count, vertex_bitcode, vertex_size, vertex_entry);
    module_seen(device->seen_fragment, &device->seen_fragment_count, fragment_bitcode, fragment_size, fragment_entry);
    device->seen_pipelines++;
+   /* (2026-12-12, S2.0 d) its kind (rwa_device_render_kinds) */
+   device->render_kinds[RWA_RK_PIPELINES]++;
+   if (fragment_bitcode && render->finfo.fbfetch_targets) {
+      device->render_kinds[RWA_RK_FBFETCH]++;
+      if (render->finfo.fbfetch_targets & ~1u)
+         device->render_kinds[RWA_RK_FBFETCH_ABOVE0]++;
+   }
+   if (shape->color_count == 2)
+      device->render_kinds[RWA_RK_MRT2]++;
+   else if (shape->color_count >= 3)
+      device->render_kinds[RWA_RK_MRT3]++;
    {
       uint64_t t_end = os_time_get_nano();
 
@@ -9475,6 +10037,39 @@ fail:
    return NULL;
 }
 
+struct rwa_render *
+rwa_render_create(struct rwa_device *device,
+                  const void *vertex_bitcode, size_t vertex_size,
+                  const char *vertex_entry,
+                  const void *fragment_bitcode, size_t fragment_size,
+                  const char *fragment_entry,
+                  const struct rwa_render_shape *shape,
+                  struct rwa_render_info *info, char *why, size_t why_size)
+{
+   return render_create(device, vertex_bitcode, vertex_size, vertex_entry, fragment_bitcode, fragment_size,
+                        fragment_entry, shape, NULL, NULL, info, why, why_size);
+}
+
+/* (2026-12-14, S2.5) air_metal.h */
+struct rwa_render *
+rwa_render_create_fc(struct rwa_device *device,
+                     const void *vertex_bitcode, size_t vertex_size,
+                     const char *vertex_entry,
+                     const void *fragment_bitcode, size_t fragment_size,
+                     const char *fragment_entry,
+                     const struct rwa_render_shape *shape,
+                     struct rwa_stage_constants *vertex_constants,
+                     struct rwa_stage_constants *fragment_constants,
+                     struct rwa_render_info *info, char *why, size_t why_size)
+{
+   if (vertex_constants)
+      vertex_constants->refused = 0;
+   if (fragment_constants)
+      fragment_constants->refused = 0;
+   return render_create(device, vertex_bitcode, vertex_size, vertex_entry, fragment_bitcode, fragment_size,
+                        fragment_entry, shape, vertex_constants, fragment_constants, info, why, why_size);
+}
+
 /* (the K40's, 11-17) air_metal.h: the frontend's own split of a translation (nir_air.h air_translation_times) */
 void
 rwa_translation_times(uint64_t out[4])
@@ -9489,6 +10084,15 @@ rwa_device_pipeline_modules(struct rwa_device *device, uint64_t out[3])
    out[0] = device ? device->seen_pipelines : 0;
    out[1] = device ? device->seen_vertex_count : 0;
    out[2] = device ? device->seen_fragment_count : 0;
+}
+
+/* (2026-12-12, S2.0 d) air_metal.h */
+unsigned
+rwa_device_render_kinds(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   for (unsigned i = 0; i < n && i < RWA_RK_N; i++)
+      out[i] = device ? device->render_kinds[i] : 0;
+   return RWA_RK_N;
 }
 
 /* (the K40's, 11-17) air_metal.h */
@@ -9529,6 +10133,17 @@ rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n)
       else
          out[i] = device ? __atomic_exchange_n(&device->bind_counts[i], 0, __ATOMIC_RELAXED) : 0;
    }
+   return filled;
+}
+
+/* (2026-12-23) air_metal.h; summed under the caller's lock (rwa_render_draw, bind_stage), so read under it */
+unsigned
+rwa_device_draw_phases(struct rwa_device *device, uint64_t *out, unsigned n)
+{
+   unsigned filled = MIN2(n, (unsigned)RWA_DP_N);
+
+   for (unsigned i = 0; i < filled; i++)
+      out[i] = device ? __atomic_exchange_n(&device->draw_phase[i], 0, __ATOMIC_RELAXED) : 0;
    return filled;
 }
 
@@ -9646,7 +10261,8 @@ attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char 
 unsigned
 rwa_draw_features(void)
 {
-   return RWA_DRAW_INDIRECT | RWA_DRAW_CLEAR_EACH | RWA_DRAW_DEPTH_CLAMP | RWA_DRAW_TILE_RESOLVE;
+   return RWA_DRAW_INDIRECT | RWA_DRAW_CLEAR_EACH | RWA_DRAW_DEPTH_CLAMP | RWA_DRAW_TILE_RESOLVE |
+          RWA_DRAW_RENDER_SIZE;
 }
 
 int
@@ -9662,6 +10278,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "a draw with no description");
       return -1;
    }
+   /* (2026-12-23) HAKIOS_METAL_DRAW_PHASES=1: this draw's phases timed, each from the end of the one before
+    * (rwa_device.draw_phases, RWA_DP_*; the two stages' binding is bind_stage's own two) */
+   const bool phases = device->draw_phases;
+   uint64_t mark = phases ? os_time_get_nano() : 0;
    /* (the K40's, 11-18) A pipeline's first draw waits for its stages' compile -- freedreno's initial variants, on the
     * ir3q threads -- WITHOUT the caller's lock. Inside the draw it waited holding it (ir3_get_shader, from fd6's
     * program emit), and every other thread's Metal call stood behind it: metal_stats "the library's lock held
@@ -9677,6 +10297,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (device->lock)
          device->lock(device->lock_context);
       render->stages_ready = true;
+      if (phases)
+         phase_mark(device, RWA_DP_COMPILE_WAIT, &mark);
    }
    /* The attachments of the pass must be the attachments the pipeline was compiled for:
     * Metal requires the render pass descriptor's colour formats to match the pipeline
@@ -9970,6 +10592,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
+      /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1: the pass's area is the smallest attachment's, each taken at
+       * the size its render surface has (its level of its resource: texture_surface's) -- rwa_device.mixed_sizes */
+      if (device->mixed_sizes) {
+         tw = texture_width(t);
+         th = MAX2(texture_height(t), 1u);
+         w = i == 0 ? tw : MIN2(w, tw);
+         h = i == 0 ? th : MIN2(h, th);
+         continue;
+      }
       if (i == 0) {
          w = tw;
          h = th;
@@ -10007,9 +10638,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       }
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
+      if (device->mixed_sizes) {     /* (S2.1: as the colour attachments above) */
+         tw = texture_width(t);
+         th = MAX2(texture_height(t), 1u);
+      }
       if (draw->color_count == 0) {
          w = tw;        /* a depth-only pass: the depth attachment is the pass's size */
          h = th;
+      } else if (device->mixed_sizes) {
+         w = MIN2(w, tw);
+         h = MIN2(h, th);
       } else if (tw != w || th != h) {
          say(why, why_size, "the depth attachment is %ux%u and colour attachment 0 is %ux%u",
              tw, th, w, h);
@@ -10028,6 +10666,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->lean_att.h = h;
       device->lean_att.gen = device->lean_gen;
    }
+   /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1: the pass's renderTargetWidth / Height, when given and smaller than
+    * its attachments (Metal's rule says it is never larger). Applied after lean_att, which keeps the attachments' own
+    * size, so that its key needs no more than it has. */
+   if (device->mixed_sizes) {
+      if (draw->render_width && draw->render_width < w)
+         w = draw->render_width;
+      if (draw->render_height && draw->render_height < h)
+         h = draw->render_height;
+   }
+   if (phases)
+      phase_mark(device, RWA_DP_CHECKS, &mark);
 
 
    /* Everything each stage declares has to be bound, the same check a dispatch makes.
@@ -10052,6 +10701,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                why_size)) != 0)
          return -1;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_BIND_CHECKS, &mark);
 
    /* The framebuffer, from the caller's own textures. create_surface wants a context,
     * so it is a draw-time cost and not a pipeline one, and it is released again below
@@ -10094,6 +10745,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf = zsurf;
    }
    pipe->set_framebuffer_state(pipe, &fb);
+   if (phases)
+      phase_mark(device, RWA_DP_FRAMEBUFFER, &mark);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -10178,11 +10831,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
-    * width; Metal's is a uint32 and only those bits can match anything.
+    * width; Metal's is a uint32.
+    *
+    * (2026-12-22, issue #11) CLAMPED to 255, as Apple's Metal does (measured: metal2vulkan; System Check
+    * metal.stencil.ref) -- a reference of 259 tests and replaces as 255. It was masked to the low byte, which made 259
+    * a 3. HAKIOS_METAL_STENCIL_CLAMP=0 (rwa_device.stencil_ref_mask): masked, as before.
     */
+   unsigned ref_front = draw->stencil_reference[0], ref_back = draw->stencil_reference[1];
    struct pipe_stencil_ref sref = {
-      .ref_value = { (uint8_t)(draw->stencil_reference[0] & 0xff),
-                     (uint8_t)(draw->stencil_reference[1] & 0xff) } };
+      .ref_value = { (uint8_t)(device->stencil_ref_mask ? ref_front & 0xff : MIN2(ref_front, 255u)),
+                     (uint8_t)(device->stencil_ref_mask ? ref_back & 0xff : MIN2(ref_back, 255u)) } };
    if (!device->bound.stencil_ref_set || memcmp(&device->bound.stencil_ref, &sref, sizeof(sref))) {
       pipe->set_stencil_ref(pipe, sref);
       device->bound.stencil_ref = sref;
@@ -10287,6 +10945,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       pipe->bind_fs_state(pipe, render->fs_cso);
       device->bound.fs = render->fs_cso;
    }
+   if (phases)
+      phase_mark(device, RWA_DP_STATE, &mark);
 
    /*
     * The vertex state, bound on BOTH paths and never NULL.
@@ -10388,6 +11048,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       device->held_vb_known = true;
       pipe->set_vertex_buffers(pipe, nvb, vbs);
    }
+   if (phases)
+      phase_mark(device, RWA_DP_VERTEX_BUFFERS, &mark);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
    struct pipe_sampler_view *sw_fetch[8] = { 0 };   /* (12-09: softpipe's framebuffer fetch, below) */
@@ -10411,6 +11073,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!render->generated_vertex)
          sw_bind_constant_data(device, PIPE_SHADER_VERTEX, render->sw_vs);
    }
+   if (phases)
+      mark = os_time_get_nano();   /* (2026-12-23: the stages' time is bind_stage's own two phases) */
 
    /* clear_color NULL is MTLLoadActionLoad: keep what the attachment holds. A pointer
     * to four floats is MTLLoadActionClear, and the union is filled from them -- as
@@ -10554,7 +11218,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .stride = 0,
          .draw_count = 1,
       };
+      if (phases)
+         phase_mark(device, RWA_DP_REST, &mark);   /* (2026-12-23: the clears, and softpipe's fetch copies) */
       pipe->draw_vbo(pipe, &info, 0, indirect ? &ind : NULL, &sc, 1);
+      if (phases)
+         phase_mark(device, RWA_DP_DRAW_VBO, &mark);
    }
 
    /* Waited for here, on the same grounds as a dispatch: a picture that was never drawn
@@ -10592,6 +11260,10 @@ unbind:
     */
    if (!draw->keep_bound)
       pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   if (phases) {
+      phase_mark(device, RWA_DP_REST, &mark);   /* (2026-12-23: the wait, none for keep_bound, and the unbinding) */
+      device->draw_phase[RWA_DP_DRAWS]++;
+   }
    return rc;
 }
 
@@ -10676,6 +11348,12 @@ rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
          goto out;
       }
       fb.zsbuf = zsurf;
+      /* (2026-12-12, S2.1) HAKIOS_METAL_MIXED_SIZES=1: the depth attachment counts towards the smallest as the colour
+       * ones do above (rwa_render_draw's area); off: the colour attachments' smallest, as before */
+      if (device->mixed_sizes) {
+         fb.width = MIN2(fb.width, texture_width(depth));
+         fb.height = MIN2(fb.height, texture_height(depth));
+      }
       if (clear_depth && format_has_depth(depth->res->format))
          mask |= PIPE_CLEAR_DEPTH;
       if (clear_stencil && format_has_stencil(depth->res->format))
@@ -10726,6 +11404,284 @@ rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, char
    if (texture->imported || !device->pipe->invalidate_resource)
       return 0;     /* (someone else's memory is kept; a driver without the call stores everything) */
    device->pipe->invalidate_resource(device->pipe, texture->res);
+   return 0;
+}
+
+/*
+ * (2026-12-22, issue #11) air_metal.h. A NEW TEXTURE READ AS ZEROS. Apple's new textures read as zeros before their
+ * first write (measured: metal2vulkan fresh_contents.rs); ours get memory freedreno's BO cache or the kernel's kept
+ * buffers held for an earlier owner, with that owner's pixels in it -- only memory new from the kernel is zeroed.
+ * Every level and slice of the resource is set to zero bytes, which every format reads as zero (0.0, 0, depth 0,
+ * stencil 0):
+ *   - by the GPU, Gallium's clear_texture, where fd6 can: one sample, its 2D engine in a batch of its own, flushed by
+ *     itself (fd6_blitter.cc fd6_clear_texture; a separate stencil plane too); several samples, u_blitter's clear draw
+ *     (fd6 hands them to u_default_clear_texture). Either is ordered before any later use of the texture by
+ *     freedreno's tracking of the batch that writes it, and marks the resource written, so a read through a map
+ *     blits it instead of handing back a staging buffer nobody filled (freedreno_resource.c drops PIPE_MAP_READ for
+ *     a resource never written);
+ *   - by the processor through a map, for a compressed format (fd6's 2D engine is not asked to write blocks) and on a
+ *     screen with no clear_texture.
+ * A texture over someone else's memory (an IOSurface) is left as it is. 0, or -1 and why.
+ */
+int
+rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   static const uint8_t zero[16];   /* one texel or block of any format here, as zero bytes */
+
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to set to zero");
+      return -1;
+   }
+   if (texture->imported)
+      return 0;
+
+   struct pipe_context *pipe = texture->device->pipe;
+   struct pipe_resource *res = texture->res;
+   bool by_map = util_format_is_compressed(res->format) || !pipe->clear_texture;
+
+   if (by_map && res->nr_samples > 1) {
+      say(why, why_size, "a %u-sample %s texture cannot be set to zero: this screen has no clear_texture and a "
+                         "multisample texture is not mapped", res->nr_samples, texture->format_name);
+      return -1;
+   }
+   for (unsigned level = 0; level <= res->last_level; level++) {
+      unsigned w = u_minify(res->width0, level), h = u_minify(res->height0, level);
+      unsigned layers = res->target == PIPE_TEXTURE_3D ? u_minify(res->depth0, level) : res->array_size;
+      struct pipe_box box;
+
+      if (!by_map) {
+         /* (clear_texture's box takes the slices in z for every target, a 1D array's too, as st/mesa gives them) */
+         u_box_3d(0, 0, 0, w, h, layers, &box);
+         pipe->clear_texture(pipe, res, level, &box, zero);
+         continue;
+      }
+      /* (a slice at a time, in y for a 1D array as a map takes it: texture_box says why) */
+      for (unsigned z = 0; z < layers; z++) {
+         struct pipe_transfer *xfer = NULL;
+         uint8_t *map;
+
+         if (res->target == PIPE_TEXTURE_1D_ARRAY)
+            u_box_2d(0, z, w, 1, &box);
+         else
+            u_box_3d(0, 0, z, w, h, 1, &box);
+         map = pipe->texture_map(pipe, res, level, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &box, &xfer);
+         if (!map || !xfer) {
+            say(why, why_size, "level %u slice %u of a %s texture could not be mapped to set it to zero", level, z,
+                texture->format_name);
+            return -1;
+         }
+         size_t row = util_format_get_stride(res->format, box.width);
+         unsigned rows = util_format_get_nblocksy(res->format, box.height);
+
+         for (unsigned y = 0; y < rows; y++)
+            memset(map + (size_t)y * xfer->stride, 0, row);
+         pipe->texture_unmap(pipe, xfer);
+      }
+   }
+   return 0;
+}
+
+/*
+ * (2026-12-23, System Check 47 metal.apple.ds.copy and metal.apple.stencil.masks) What one aspect of a depth/stencil
+ * texture's texel is in Metal's blit layout, and whether this texture has it: the bytes a texel takes (0 and why when
+ * it is refused). A Stencil8 attachment is a Depth32Float_Stencil8 underneath (texture_of_shape) whose depth is no
+ * aspect of it.
+ */
+static unsigned
+aspect_bytes(const struct rwa_texture *texture, unsigned aspect, char *why, size_t why_size)
+{
+   enum pipe_format format = texture->res->format;
+
+   if (!format_is_depth_stencil(format)) {
+      say(why, why_size, "%s is a colour format and has no depth or stencil aspect; its texels go through "
+                         "rwa_texture_read and _write", texture->format_name);
+      return 0;
+   }
+   if (texture->res->nr_samples > 1 || texture->tile_only_samples > 1) {
+      say(why, why_size, "an aspect of a multisample %s texture: Metal copies none to or from a buffer",
+          texture->format_name);
+      return 0;
+   }
+   if (aspect == RWA_ASPECT_STENCIL) {
+      if (!format_has_stencil(format)) {
+         say(why, why_size, "the stencil of a %s texture, which has only a depth aspect", texture->format_name);
+         return 0;
+      }
+      return 1;
+   }
+   if (aspect != RWA_ASPECT_DEPTH) {
+      say(why, why_size, "aspect %u is neither the depth (%u) nor the stencil (%u)", aspect, RWA_ASPECT_DEPTH,
+          RWA_ASPECT_STENCIL);
+      return 0;
+   }
+   if (!format_has_depth(format) || texture->shape.pixel_format == METAL_STENCIL8) {
+      say(why, why_size, "the depth of a %s texture, which has only a stencil aspect", texture->format_name);
+      return 0;
+   }
+   switch (format) {
+   case PIPE_FORMAT_Z16_UNORM:
+      return 2;
+   case PIPE_FORMAT_Z32_FLOAT:
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      return 4;
+   default:
+      say(why, why_size, "the depth of %s (%s here), which Metal's blits on this device have no layout for",
+          texture->format_name, util_format_short_name(format));
+      return 0;
+   }
+}
+
+/*
+ * (2026-12-23) air_metal.h. Both directions in one: the texture mapped a slice at a time (freedreno's transfer helper
+ * maps a Z32_FLOAT_S8X24_UINT -- kept as a depth resource and a separate stencil one -- one slice per map, interleaving
+ * the two for it and taking them apart again at the unmap), and each row's aspect copied by Mesa's own packers:
+ *   - a format of one aspect (Z16_UNORM, Z32_FLOAT, S8_UINT) is Metal's layout byte for byte;
+ *   - Z32_FLOAT_S8X24_UINT's depth is the float of each 8-byte texel and its stencil the low byte of the next word
+ *     (util_format's z32_float_s8x24_uint packers write only their own word, so the other aspect stays).
+ * A write of one aspect of a combined format maps for READ and WRITE, so that the other aspect of the region comes
+ * back as it was; of a one-aspect format, for WRITE alone (the region is all replaced).
+ */
+static int
+texture_aspect_copy(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                    const unsigned size[3], unsigned aspect, uint8_t *bytes, size_t stride, size_t image, bool write,
+                    char *why, size_t why_size)
+{
+   struct pipe_context *pipe = texture->device->pipe;
+   enum pipe_format format = texture->res->format;
+   struct pipe_box box;
+
+   if (!bytes) {
+      say(why, why_size, "no bytes to copy an aspect of a texture %s", write ? "from" : "into");
+      return -1;
+   }
+   unsigned per = aspect_bytes(texture, aspect, why, why_size);
+   if (!per || !texture_box(texture, level, layer, origin, size, &box, why, why_size))
+      return -1;
+
+   size_t row = stride ? stride : (size_t)box.width * per;
+   if (row < (size_t)box.width * per) {
+      say(why, why_size, "%zu bytes per row for %u texels of %u bytes each", row, box.width, per);
+      return -1;
+   }
+   size_t slice = image ? image : row * box.height;
+   bool both = format_has_depth(format) && format_has_stencil(format);
+   bool whole = !both || util_format_get_blocksize(format) == per;   /* (this aspect is the texel, byte for byte) */
+   const struct util_format_unpack_description *unpack = util_format_unpack_description(format);
+   const struct util_format_pack_description *pack = util_format_pack_description(format);
+
+   if (!whole && (aspect == RWA_ASPECT_DEPTH ? !unpack->unpack_z_float || !pack->pack_z_float
+                                             : !unpack->unpack_s_8uint || !pack->pack_s_8uint)) {
+      say(why, why_size, "Mesa has no packer for the %s aspect of %s", aspect == RWA_ASPECT_DEPTH ? "depth" : "stencil",
+          texture->format_name);
+      return -1;
+   }
+   unsigned usage = !write ? PIPE_MAP_READ : both ? PIPE_MAP_READ | PIPE_MAP_WRITE
+                                                  : PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE;
+
+   for (int z = 0; z < box.depth; z++) {
+      struct pipe_box one = box;
+      struct pipe_transfer *xfer = NULL;
+
+      one.z = box.z + z;
+      one.depth = 1;
+      uint8_t *map = pipe->texture_map(pipe, texture->res, res_level(texture, level), usage, &one, &xfer);
+      if (!map || !xfer) {
+         say(why, why_size, "the GPU driver would not map a %ux%u region of this %s texture for the processor",
+             box.width, box.height, texture->format_name);
+         return -1;
+      }
+      for (int y = 0; y < box.height; y++) {
+         uint8_t *texels = map + (size_t)y * xfer->stride;
+         uint8_t *caller = bytes + (size_t)z * slice + (size_t)y * row;
+
+         if (whole) {
+            /* (a one-aspect format, or a stencil of S8_UINT: the bytes are Metal's) */
+            if (write)
+               memcpy(texels, caller, (size_t)box.width * per);
+            else
+               memcpy(caller, texels, (size_t)box.width * per);
+         } else if (aspect == RWA_ASPECT_DEPTH) {
+            if (write)
+               pack->pack_z_float(texels, 0, (const float *)caller, 0, box.width, 1);
+            else
+               unpack->unpack_z_float((float *)caller, 0, texels, 0, box.width, 1);
+         } else {
+            if (write)
+               pack->pack_s_8uint(texels, 0, caller, 0, box.width, 1);
+            else
+               unpack->unpack_s_8uint(caller, 0, texels, 0, box.width, 1);
+         }
+      }
+      pipe->texture_unmap(pipe, xfer);
+   }
+   return 0;
+}
+
+int
+rwa_texture_aspect_read(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                        const unsigned size[3], unsigned aspect, void *bytes, size_t stride, size_t image,
+                        char *why, size_t why_size)
+{
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to read an aspect of");
+      return -1;
+   }
+   return texture_aspect_copy(texture, level, layer, origin, size, aspect, bytes, stride, image, false, why,
+                              why_size);
+}
+
+int
+rwa_texture_aspect_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                         const unsigned size[3], unsigned aspect, const void *bytes, size_t stride, size_t image,
+                         char *why, size_t why_size)
+{
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to write an aspect of");
+      return -1;
+   }
+   return texture_aspect_copy(texture, level, layer, origin, size, aspect, (uint8_t *)bytes, stride, image, true,
+                              why, why_size);
+}
+
+/*
+ * (2026-12-23) air_metal.h. freedreno 25.0.7 clears a new UBWC resource's flags itself, but lazily: realloc_bo sets
+ * needs_ubwc_clear for every new one (its memory may be a recycled BO, whose flags the hardware misreads), and the
+ * first batch that WRITES the resource clears them in its prologue (fd_batch_write_prep, fd6_clear_ubwc) -- before
+ * that batch's tile loads, so a pass that loads a new texture is safe. A read before any write is not: sampled, read
+ * back, or a copy's source, it decodes the earlier owner's flags. So here the resource is written once, at once: its
+ * first texel set to zero bytes by clear_texture (fd6's 2D engine in a batch of its own, flushed; u_blitter's clear for
+ * a multisample one), which is a write freedreno clears the flags before. Whether it is UBWC at all is the screen's
+ * answer (PIPE_RESOURCE_PARAM_MODIFIER: DRM_FORMAT_MOD_QCOM_COMPRESSED); any other texture is left alone.
+ */
+int
+rwa_texture_ubwc_clear(struct rwa_texture *texture, char *why, size_t why_size)
+{
+   static const uint8_t zero[16];   /* (one texel of any format here, as rwa_texture_zero's) */
+
+   if (!texture || !texture->res) {
+      say(why, why_size, "no texture to clear the UBWC flags of");
+      return -1;
+   }
+   struct rwa_device *device = texture->device;
+   struct pipe_resource *res = texture->res;
+   uint64_t modifier = 0;
+
+   if (texture->imported || device->software || !device->screen->resource_get_param || !device->pipe->clear_texture ||
+       util_format_is_compressed(res->format))
+      return 0;
+#ifdef DRM_FORMAT_MOD_QCOM_COMPRESSED
+   if (!device->screen->resource_get_param(device->screen, device->pipe, res, 0, 0, 0, PIPE_RESOURCE_PARAM_MODIFIER,
+                                           0, &modifier) ||
+       modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
+      return 0;
+
+   struct pipe_box box;
+
+   u_box_3d(0, 0, 0, 1, 1, 1, &box);
+   device->pipe->clear_texture(device->pipe, res, 0, &box, zero);
+#else
+   (void)modifier;
+#endif
    return 0;
 }
 
@@ -11082,7 +12038,8 @@ rwa_render_arguments(struct rwa_render *render, unsigned stage, struct rwa_argum
  * (the K40's) A texture view: a second texture over the same memory, Metal's
  * -newTextureViewWithPixelFormat: and its textureType:levels:slices: form. The format may change
  * to one of the same texel size and kind -- the sRGB and linear twins SceneKit and CoreAnimation
- * reach for, or a cast between same-size colour formats. The resource is shared by reference;
+ * reach for, or a cast between same-size colour formats -- or (12-18) to a stencil-only one, which
+ * is the texture's stencil aspect (metal_stencil_only). The resource is shared by reference;
  * what changes is the format, target, levels and slices every view and surface of it is made in
  * (view_format, view_target, base_level/levels, base_layer/layers, and the shape Metal is
  * answered from).
@@ -11138,20 +12095,37 @@ rwa_texture_subview(struct rwa_texture *texture, const struct rwa_texture_shape 
       say(why, why_size, "a view needs a texture and the shape it is to have");
       return NULL;
    }
-   const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
-   if (!fmt) {
-      say(why, why_size, "a view as MTLPixelFormat %u, which has no translation here",
-          shape->pixel_format);
-      return NULL;
-   }
    enum pipe_format from = texture->res->format;
-   if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(from) ||
-       util_format_get_blockwidth(fmt->pipe) != util_format_get_blockwidth(from) ||
-       util_format_get_blockheight(fmt->pipe) != util_format_get_blockheight(from) ||
-       util_format_is_depth_or_stencil(fmt->pipe) != util_format_is_depth_or_stencil(from)) {
-      say(why, why_size, "a view of %s as %s: Metal views a texture only as a format of the "
-                         "same texel size and kind", texture->format_name, fmt->name);
-      return NULL;
+   enum pipe_format view_format;
+   const char *view_name;
+   /* (the K40's, 12-18) a stencil-only format views the stencil aspect of whatever the texture is underneath --
+    * Depth32Float_Stencil8, a Stencil8 made as one, or a Stencil8 of its own -- in the resource's own format, sampled
+    * as that aspect (metal_stencil_only, sample_format) */
+   if (metal_stencil_only(shape->pixel_format)) {
+      if (!format_has_stencil(from)) {
+         say(why, why_size, "a view of %s as %s: that texture has no stencil aspect to view",
+             texture->format_name, metal_stencil_only_name(shape->pixel_format));
+         return NULL;
+      }
+      view_format = from;
+      view_name = metal_stencil_only_name(shape->pixel_format);
+   } else {
+      const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
+      if (!fmt) {
+         say(why, why_size, "a view as MTLPixelFormat %u, which has no translation here",
+             shape->pixel_format);
+         return NULL;
+      }
+      if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(from) ||
+          util_format_get_blockwidth(fmt->pipe) != util_format_get_blockwidth(from) ||
+          util_format_get_blockheight(fmt->pipe) != util_format_get_blockheight(from) ||
+          util_format_is_depth_or_stencil(fmt->pipe) != util_format_is_depth_or_stencil(from)) {
+         say(why, why_size, "a view of %s as %s: Metal views a texture only as a format of the "
+                            "same texel size and kind", texture->format_name, fmt->name);
+         return NULL;
+      }
+      view_format = fmt->pipe;
+      view_name = fmt->name;
    }
    unsigned have = texture->shape.type, want = shape->type;
    const char *want_name = texture_type_name(want) ? texture_type_name(want) : "type nobody has";
@@ -11191,8 +12165,8 @@ rwa_texture_subview(struct rwa_texture *texture, const struct rwa_texture_shape 
    view->tile_surface = NULL;
    view->res = NULL;
    pipe_resource_reference(&view->res, texture->res);
-   view->format_name = fmt->name;
-   view->view_format = fmt->pipe;
+   view->format_name = view_name;
+   view->view_format = view_format;
    view->base_level = texture->base_level + base_level;
    view->base_layer = texture->base_layer + base_slice;
    view->levels = levels;

@@ -83,6 +83,10 @@ SEED=xnu-deps/build/mesa-metal/build-seed/src/freedreno/ir3/air_metal_seed
 mkdir -p "$OUT/prebuilt/tools" && cp "$SEED" "$OUT/prebuilt/tools/" && cp tools/mesa/metal/LICENSE.Mesa.rst "$OUT/prebuilt/tools/"
 mkdir -p "$OUT/prebuilt/apps" && cp -R "$SC" "$OUT/prebuilt/apps/SystemCheck.app" && cp "$SCLIC" "$OUT/prebuilt/apps/SystemCheck.LICENSE"
 cp devices/munch/prebuilt/{SILICIUM_UEFI.fd,BootShim.bin,device-tree.dtb} "$OUT/prebuilt/silicium/"
+# Optional untethered dualboot tail (EXPERIMENTAL / UNTESTED on POCO F4 munch); non-fatal if unavailable.
+if bash devices/munch/dualboot/build-tail.sh "$OUT/prebuilt/dualboot-tail.bin" >/dev/null 2>&1; then
+	echo "make-kit: included experimental dualboot-tail.bin (untested on munch)"
+fi
 # Mu-Silicium's Android boot header uses this five-byte dummy ramdisk.
 printf dummy > "$OUT/prebuilt/silicium/ramdisk"
 if [[ -e devices/munch/prebuilt/ramdisk ]]; then

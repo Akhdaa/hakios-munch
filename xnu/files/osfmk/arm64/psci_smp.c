@@ -67,6 +67,8 @@
 #define PSCI_AFFINITY_INFO      0xC4000004u
 #define PSCI_FEATURES           0x8400000au
 #define PSCI_AFFINITY_OFF       1
+#define PSCI_SYSTEM_OFF         0x84000008u
+#define PSCI_SYSTEM_RESET       0x84000009u
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
@@ -283,6 +285,22 @@ void
 psci_smp_cpu_off(void)
 {
 	psci_smp_switch_off(true);
+}
+
+/*
+ * Based on xiongnemo/hakios-alioth f03c934e (osfmk/arm64/psci_smp.c), MIT.
+ * PSCI SYSTEM_OFF / SYSTEM_RESET for lowbatt=1 shutdown (drivers/power/hakios.lowbatt.c).
+ */
+int64_t
+psci_smp_system_off(void)
+{
+	return psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+}
+
+int64_t
+psci_smp_system_reset(void)
+{
+	return psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
 }
 
 static void

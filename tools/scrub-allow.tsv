@@ -2,6 +2,8 @@
 README.md	ee4bf5165cfe35870acfbbfbf69f72846ef0b6a07351df6651907b664c93e23d	Public device model designation.
 devices/munch/drivers/display/munch_dsi.c	e78f8bb08d3844af4ecc6312de2e894a5827fd7629f092330794ee8ccb4330d9	Source identifier, numeric literal or documented format name.
 devices/munch/drivers/display/munch_dsi.c	fe678be346aeeff49a2fc50d60647af3001402181750ce9a3e5665c4f5c31501	Source identifier, numeric literal or documented format name.
+devices/munch/drivers/dsp/hakios.cdsp.c	4686815f9e7f4ca3def451ef8003ee76c376f7f79ab64c58052350b699a55189	FastRPC slot sequence counter named serial, not a device serial.
+devices/munch/drivers/dsp/hakios.cdsp.c	761f7215b82026f07f9cf3ecfa2387437b0f31002dd4386ec3c7b25411de3ad9	FastRPC slot sequence counter named serial, not a device serial.
 devices/munch/drivers/modem/hakios.munch_x55.c	ba920e9eb2720fbdcc287c5990652ef4a3b9a90cf15163b782581f4cc9a80ea1	Numeric constant, test vector or encoded format identifier.
 devices/munch/drivers/modem/hakios.munch_x55.c	de57d2d1321e6c664def2aa094c1914bb62413fd407678e51927e257fd4a5d9d	Numeric constant, test vector or encoded format identifier.
 devices/munch/hosttests/charge_cp_test.c	dfbda14010cc76fbb03a748b8e0c4ac7215ad1d792c56b0b79ff695ce6e0b301	Numeric constant, test vector or encoded format identifier.
@@ -12,11 +14,16 @@ devices/munch/kit/README.md	bd06f1662e2afe625fc54622868956826e3dcf325e1d8d04b7a4
 devices/munch/kit/apps-push.ps1	0baee59765c159f42d55b00d41d0dc783bb37ae383480af62f8bb6567fa21929	Source expression, command template or runtime variable.
 devices/munch/kit/assemble.sh	3207e0f58b07bf842e78faac757ad1e8c93f7f3ec65b412830c2d3566a1f7a12	Source expression, command template or runtime variable.
 devices/munch/kit/assemble.sh	41bb94e14b914b594388bf9200fb232acf89afcd197b7a4bc6bff48092b6bba1	Source expression, command template or runtime variable.
+devices/munch/kit/assemble.sh	4c9dd3d269373fb9a0289cf45b631a9234f2deadc2b47669c2e19286410b9b80	settings.txt example: dt_serial placeholder XXXXXXXX, not a real serial.
 devices/munch/kit/assemble.sh	6b86ee531fa66a950b9c04ec3b30b6249ec683c7e706d3741316362b63716757	Source expression, command template or runtime variable.
+devices/munch/kit/assemble.sh	8aecfc7a5cd66a670ec145438dfe39b7ae0d92a9581dcdd8254b571e90a4d424	settings.txt example: dt_serial placeholder XXXXXXXX, not a real serial.
 devices/munch/kit/assemble.sh	cd58a03750e2a31672da5541e026cb528fa9b5f82f883c67cb9d89803dc64419	Documented argument syntax or example placeholder.
 devices/munch/kit/boot-ios.ps1	9ca4d4a06f88f58f08cfdca55d119cfc9f911116ca99d99a07b5fbe3f2883bea	Source expression, command template or runtime variable.
 devices/munch/kit/dsu.ps1	428ef568a76e75f0ad796aee16fe294ec416368791407569befedbcf8ffe8598	Source expression, command template or runtime variable.
 devices/munch/kit/get-log.bat	704237c51e4a9170c3429997a5349db9de658a22940baedb986cc7a19c3d6917	Redaction expression and replacement text.
+devices/munch/kit/get-log.ps1	140fbcc657d833d15feb21abd0e7a013cf3adf2ed90f5b9f6e4a21b8c3f8c566	The log's own blanking: the patterns it replaces with placeholders.
+devices/munch/kit/get-log.ps1	6d6656bcd52f25ad87c2047627bf1750145f56c6666606b4bd6807e1ac5025e7	The log's own blanking: the patterns it replaces with placeholders.
+devices/munch/kit/get-log.ps1	8485989602eb32ceca983d97bd8ed75ea23d3a5086e5c5da12ab8585d90c8ed8	The log's own blanking: the patterns it replaces with placeholders.
 devices/munch/prebuilt/device-tree.dtb	5a517d2d6329a504009e4ab745676aeac2b4ffb9c4fca706b92dda9d04c42b28	Published board tree; Android serial and chip ID boot arguments are zero-filled.
 devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	05574493b819ed9c45196f3113c0fdda7bc6cc9125520527c7789ff888b2dca4	UEFI module identifier or file GUID.
 devices/munch/uefi/files/Platforms/Xiaomi/munchPkg/Include/RAW.inc	0560196f9f464fd48b92798abeadcd520c9e50aa0bf7e97c7c8c52220a77e753	UEFI module identifier or file GUID.
@@ -115,12 +122,23 @@ prebuilt/SHA256SUMS	d09a97856f33cb1ea642ee579504c16f4b8d82c0591a3c762a182d5a64ac
 prebuilt/hakios-kernel	03e794e8e1d389a6abb9bcd2431eaccf9747271ff8c1234922225718c70441e9	Distributed kernel; compiled constants, format names and instruction bytes.
 prebuilt/loader.efi	6a3c19abc1db01a367bf78863fea288f621683edf31059731a78a77040ffe034	Distributed loader; volume labels and synthetic reference-board identity.
 prebuilt/silicium/device-tree.dtb	5a517d2d6329a504009e4ab745676aeac2b4ffb9c4fca706b92dda9d04c42b28	Published board tree; Android serial and chip ID boot arguments are zero-filled.
+sysimage/fetch-from-ipsw.py	932a34f128af8016d63eb6af94d88381aa2ded4483bbd98c13b0991e305a079b	Apple's public CDN path of the iPhone10,3/10,6 iOS 16.5 (20F66) restore archive, as hakios-alioth uses it.
+tools/air/inline_sampler.ll	1111a88a96f7c1a85983334df3cb5130d85d6830972dee7a6e5e985f4ff95a06	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.ll	817674e810f8469c47ea453ee4594082d9e1e4b67e331e4c67734ec56d922548	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.ll	a709b8a17d7db08976d1736f2bdb4a943006325e56c42541e828c31cff80af67	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.sh	77b4a77bd2ddf8f5599591187bc254317ec522882a5812e36d8d1cc05b5f67b6	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.sh	8f3320f6605b84e3ffecf812b2062c2a5d0cf883347a91107f831e590414b99c	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.sh	a916e8a4ea5cc7703b756933a4f77fcb3b72a9ed9ed9145e279e3e0918901fee	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.sh	b83d0a9541de1794fcbc32520b2966463a234885b55ce9c1625b3f337ccf3c7c	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.sh	cb2e52e812804639e7cd4028e24133f045607a9181d0dd891b2d650c84333a3e	Numeric constant, test vector or encoded format identifier.
+tools/air/inline_sampler.sh	f54234e66c2627aa6b132e66a7a2363e3de58112bf2c934871aed31e496faee7	Numeric constant, test vector or encoded format identifier.
 tools/android/munch-storage-map.c	57ff012edef42165b101af06c94362b1a4c4d8783892da78cc1bc10a5d2f8373	Source identifier, numeric literal or documented format name.
 tools/apfs/dmg.py	4bde0eeba60c9aad749e8f2301c4a890732403ff30995f1d24e1eca0d00903a0	Source identifier, numeric literal or documented format name.
 tools/darwin-write.py	4347b709d2d185d83f88842ed2277ec77a31afd7188a5f2601fcadf0fcd41f1a	Source identifier, numeric literal or documented format name.
 tools/darwin-write.py	c0b5d38218dade312fd1822915eab656a1466c2be5db5e5dc00a84cea082e92b	Source identifier, numeric literal or documented format name.
 tools/hakios-device-test.py	1de21ad59c0475283c22e945764d86fda0d18bb7089c85acd7cba45e27074ee8	Synthetic Git author in test fixture.
 tools/hakios-device-test.py	bd40c3d98ac6928a5da67397fe5de09148660c24030baa33c35872b2f291a411	Synthetic Git author in test fixture.
+tools/make-kit.sh	ab27425a11bce6fcc528747831ee30ea6adc21eb22f9bf6aa140b4021da98561	The scrub itself: the dtb keys whose values the packager overwrites with zeros.
 tools/mesa/air/air_intrinsics.c	1af41e3d4b19236a6c00774154c069a890758490df34d1b892828f84a63e4c28	Numeric constant, test vector or encoded format identifier.
 tools/mesa/alioth-base/fd-nodefer.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Existing upstream notice or public project contact.
 tools/mesa/fd-nodefer.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Existing upstream notice or public project contact.
@@ -208,12 +226,4 @@ xnuloader/loader.c	abb4093dd72a3e4bd3c23c4f51dff59faae073d429510aee7e4e9e0724cf1
 xnuloader/loader.c	b3411652eeb9ff4c3a79efc1bc97eaaf5b643afd5645b11e98ecc8278691cff2	Source identifier, numeric literal or documented format name.
 xnuloader/loader.c	d547bf19e965288c15390891ad114e0353f1f08aa87305cab077fc8ec26e75bb	Documented argument syntax or example placeholder.
 xnuloader/loader.c	e4f4978bc7add3bb3d751a32b5c9f77a637f295d9edffd9719130391d409c1fa	Documented argument syntax or example placeholder.
-sysimage/fetch-from-ipsw.py	932a34f128af8016d63eb6af94d88381aa2ded4483bbd98c13b0991e305a079b	Apple's public CDN path of the iPhone10,3/10,6 iOS 16.5 (20F66) restore archive, as hakios-alioth uses it.
-tools/make-kit.sh	ab27425a11bce6fcc528747831ee30ea6adc21eb22f9bf6aa140b4021da98561	The scrub itself: the dtb keys whose values the packager overwrites with zeros.
-devices/munch/kit/get-log.ps1	6d6656bcd52f25ad87c2047627bf1750145f56c6666606b4bd6807e1ac5025e7	The log's own blanking: the patterns it replaces with placeholders.
-devices/munch/kit/get-log.ps1	8485989602eb32ceca983d97bd8ed75ea23d3a5086e5c5da12ab8585d90c8ed8	The log's own blanking: the patterns it replaces with placeholders.
-devices/munch/kit/get-log.ps1	140fbcc657d833d15feb21abd0e7a013cf3adf2ed90f5b9f6e4a21b8c3f8c566	The log's own blanking: the patterns it replaces with placeholders.
-devices/munch/kit/assemble.sh	8aecfc7a5cd66a670ec145438dfe39b7ae0d92a9581dcdd8254b571e90a4d424	settings.txt example: dt_serial placeholder XXXXXXXX, not a real serial.
-devices/munch/kit/assemble.sh	4c9dd3d269373fb9a0289cf45b631a9234f2deadc2b47669c2e19286410b9b80	settings.txt example: dt_serial placeholder XXXXXXXX, not a real serial.
-devices/munch/drivers/dsp/hakios.cdsp.c	761f7215b82026f07f9cf3ecfa2387437b0f31002dd4386ec3c7b25411de3ad9	FastRPC slot sequence counter named serial, not a device serial.
-devices/munch/drivers/dsp/hakios.cdsp.c	4686815f9e7f4ca3def451ef8003ee76c376f7f79ab64c58052350b699a55189	FastRPC slot sequence counter named serial, not a device serial.
+tools/mesa/metal/ir3-fs-end-nops.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Upstream Mesa copyright header context line (Rob Clark).

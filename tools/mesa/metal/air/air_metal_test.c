@@ -57,11 +57,13 @@
  *   air_metal_test --draw-attrib VERTEXLIB VERTEXFUNCTION FRAGMENTLIB FRAGMENTFUNCTION
  *                  [GATEDVERTEXFUNCTION]
  *   air_metal_test --attrib-sweep VERTEXLIB FRAGMENTLIB FRAGMENTFUNCTION
+ *   air_metal_test --vertex-formats VF.bc VU.bc VI.bc FS.bc   (tools/air/vfmt_*.ll)
  *   air_metal_test --argbufs FILE[.metallib|.bc] [FUNCTION]
  *   air_metal_test --draw-argbuf SETMODULE DIRECTMODULE
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -5330,16 +5332,17 @@ run_draw_argbuf(const char *setpath, const char *directpath)
  * each of these four, so the two readings are both expressible and they EXCHANGE RED
  * AND BLUE. air_metal.c's format table says which reading was taken and why.
  *
- * WHAT THIS MEASURES AND WHAT IT CANNOT. It writes a word with exactly one field set,
- * draws a shader that samples it, and reads which channel came back as 1. That decides
- * everything on this side of the contract: whether the pipe_format this library chose
- * really has the fields the reading claims, and whether the driver's texture unit reads
- * them as it says. It CANNOT decide Apple's convention, because nothing on this machine
- * states the bit positions -- Apple's MTLPixelFormat.h carries no comment on them and
- * Metal.framework's binary carries the names and the values and no layout. So a clean
- * run here means "the reading is implemented exactly", and the reading itself is
- * settled by a boot: red and blue exchanged in the window server's own surfaces is a
- * blue clock on an orange ground, not a subtle shift.
+ * WHAT THIS MEASURES. It writes a word with exactly one field set, draws a shader that
+ * samples it, and reads which channel came back as 1. That decides everything on this
+ * side of the contract: whether the pipe_format this library chose really has the fields
+ * the reading claims, and whether the driver's texture unit reads them as it says.
+ *
+ * (2026-12-22, issue #11) AND APPLE'S SIDE, as far as a word can carry it: four words an
+ * Apple M4 wrote for clears of (0.5, 0.25, 0.75, a), as metal2vulkan recorded them
+ * (air_metal.c packed16_served, evidence 2), sampled here and wanted back as the clear
+ * colours, code for code. Under the other column red and blue come back exchanged --
+ * (0.74, 0.25, 0.52) for a clear of (0.5, 0.25, 0.75) -- so this is the case that fails
+ * when the table is the mirror (HAKIOS_METAL_PACKED16_HIGH=1, which this mode clears).
  *
  * Every texel of the probe texture holds the same word, so no coordinate, no filter and
  * no addressing can change the answer. A unorm field of all ones is exactly 1.0 and a
@@ -5358,23 +5361,44 @@ run_pixel_formats(const char *path, const char *func)
       unsigned shift[4];      /* r, g, b, a: where the field starts */
       unsigned width[4];      /* ... and how wide it is; 0 means the format has none */
    };
+   /* (2026-12-22, issue #11) colours from the LOW end, the first channel of the Metal name
+    * at bit 0 -- the layout metal2vulkan measured on an Apple M4 (its word.rs) */
    static const struct packed16 formats[] = {
-      { 40, "MTLPixelFormatB5G6R5Unorm", "PIPE_FORMAT_R5G6B5_UNORM",
-        "PIPE_FORMAT_B5G6R5_UNORM", { 0, 5, 11, 0 }, { 5, 6, 5, 0 } },
-      { 41, "MTLPixelFormatA1BGR5Unorm", "PIPE_FORMAT_A1R5G5B5_UNORM",
-        "PIPE_FORMAT_A1B5G5R5_UNORM", { 1, 6, 11, 0 }, { 5, 5, 5, 1 } },
-      { 42, "MTLPixelFormatABGR4Unorm", "PIPE_FORMAT_A4R4G4B4_UNORM",
-        "PIPE_FORMAT_A4B4G4R4_UNORM", { 4, 8, 12, 0 }, { 4, 4, 4, 4 } },
-      { 43, "MTLPixelFormatBGR5A1Unorm", "PIPE_FORMAT_R5G5B5A1_UNORM",
-        "PIPE_FORMAT_B5G5R5A1_UNORM", { 0, 5, 10, 15 }, { 5, 5, 5, 1 } },
+      { 40, "MTLPixelFormatB5G6R5Unorm", "PIPE_FORMAT_B5G6R5_UNORM",
+        "PIPE_FORMAT_R5G6B5_UNORM", { 11, 5, 0, 0 }, { 5, 6, 5, 0 } },
+      { 41, "MTLPixelFormatA1BGR5Unorm", "PIPE_FORMAT_A1B5G5R5_UNORM",
+        "PIPE_FORMAT_A1R5G5B5_UNORM", { 11, 6, 1, 0 }, { 5, 5, 5, 1 } },
+      { 42, "MTLPixelFormatABGR4Unorm", "PIPE_FORMAT_A4B4G4R4_UNORM",
+        "PIPE_FORMAT_A4R4G4B4_UNORM", { 12, 8, 4, 0 }, { 4, 4, 4, 4 } },
+      { 43, "MTLPixelFormatBGR5A1Unorm", "PIPE_FORMAT_B5G5R5A1_UNORM",
+        "PIPE_FORMAT_R5G5B5A1_UNORM", { 10, 5, 0, 15 }, { 5, 5, 5, 1 } },
    };
    static const char *const channel[4] = { "red", "green", "blue", "alpha" };
+   /* (2026-12-22) the words an Apple M4 (macOS 27.0.1) stored for a clear of (0.5, 0.25,
+    * 0.75, alpha): metal2vulkan's metal_clears_are_reproduced (clear_value.rs at f6a96b7),
+    * and the codes each channel holds in them -- the clear colour, each channel rounded to
+    * its width (an alpha of 0.5 in one bit is 0 by Metal's rounding to even) */
+   static const struct {
+      unsigned mtl;
+      unsigned word;
+      float alpha;              /* the clear's alpha */
+      unsigned code[4];         /* r, g, b, a in the word */
+      unsigned max[4];          /* ... out of; 0: the format has no such channel */
+   } apple[] = {
+      { 40, 0x8217, 1.0f, { 16, 16, 23, 0 }, { 31, 63, 31, 0 } },
+      { 41, 0x822e, 0.5f, { 16, 8, 23, 0 }, { 31, 31, 31, 1 } },
+      { 42, 0x84b1, 0.1f, { 8, 4, 11, 1 }, { 15, 15, 15, 15 } },
+      { 43, 0xc117, 0.6f, { 16, 8, 23, 1 }, { 31, 31, 31, 1 } },
+   };
 
    /* The library serves these by default now; RWA_PACKED16=0 takes them out of the
-    * picture, and this measurement is about the table and not about that switch, so it
-    * asks for them whatever the environment says.
+    * picture, and HAKIOS_METAL_PACKED16_HIGH=1 serves the mirror of the table (air_metal.c
+    * packed16_high). This measurement is about the table and not about those switches, so
+    * it asks for the table whatever the environment says -- before the library reads them,
+    * which it does once.
     */
    setenv("RWA_PACKED16", "1", 1);
+   unsetenv("HAKIOS_METAL_PACKED16_HIGH");
 
    unsigned cases = 0, exact = 0, wrong = 0, failed_run = 0;
    for (unsigned f = 0; f < COUNT_OF(formats); f++) {
@@ -5458,6 +5482,57 @@ run_pixel_formats(const char *path, const char *func)
          }
       }
    }
+
+   /* (2026-12-22, issue #11) APPLE'S WORDS: each sampled, and wanted back as the codes
+    * the M4 stored -- code / max, which a unorm field decodes to within a rounding of the
+    * float (1e-6, far below the smallest step here, 1/63). A channel the format has not is
+    * 0, or 1 for alpha, as above.
+    */
+   unsigned apple_exact = 0, apple_wrong = 0;
+   for (unsigned f = 0; f < COUNT_OF(apple); f++) {
+      const struct packed16 *p = NULL;
+      for (unsigned k = 0; k < COUNT_OF(formats); k++)
+         if (formats[k].mtl == apple[f].mtl)
+            p = &formats[k];
+      float want[4];
+      for (unsigned k = 0; k < 4; k++)
+         want[k] = apple[f].max[k] ? (float)apple[f].code[k] / (float)apple[f].max[k]
+                                   : (k == 3 ? 1.0f : 0.0f);
+
+      char texspec[32];
+      snprintf(texspec, sizeof(texspec), "%u", apple[f].mtl);
+      probe_fill16 = apple[f].word;
+      probe_fill16_given = true;
+      memset(last_pixel, 0, sizeof(last_pixel));
+      printf("air_metal_test: --pixel-formats %s, the word an Apple M4 stored for a clear "
+             "of (0.5, 0.25, 0.75, %g): 0x%04x\n", p->name, (double)apple[f].alpha,
+             apple[f].word);
+      int rc = run_draw(path, NULL, func, "125", NULL, texspec);
+      cases++;
+      if (rc != 0) {
+         printf("pixfmt: FAIL  %s Apple's word: the draw did not happen\n", p->name);
+         failed_run++;
+         continue;
+      }
+      bool ok = true;
+      for (unsigned k = 0; k < 4; k++)
+         ok = ok && fabsf(last_pixel[k] - want[k]) <= 1e-6f;
+      printf("pixfmt: %s  %s Apple's word 0x%04x -> %g %g %g %g (want %g %g %g %g, the "
+             "clear colour in the format's codes)\n", ok ? "ok  " : "WRONG", p->name,
+             apple[f].word, (double)last_pixel[0], (double)last_pixel[1],
+             (double)last_pixel[2], (double)last_pixel[3], (double)want[0],
+             (double)want[1], (double)want[2], (double)want[3]);
+      if (ok) {
+         exact++;
+         apple_exact++;
+      } else {
+         wrong++;
+         apple_wrong++;
+         if (fabsf(last_pixel[0] - want[2]) <= 1e-6f && fabsf(last_pixel[2] - want[0]) <= 1e-6f)
+            printf("pixfmt:        red and blue exchanged: this table reads %s as %s, and "
+                   "Apple's GPU stores it as %s\n", p->name, p->other, p->taken);
+      }
+   }
    probe_fill16_given = false;
 
    printf("\npixfmt: %u probes over %u packed 16-bit formats: %u put the field in the "
@@ -5467,10 +5542,11 @@ run_pixel_formats(const char *path, const char *func)
           "mode could have changed which channel answered\n");
    printf("pixfmt: a field of all ones is exactly 1.0 and a field of zeros exactly 0.0, "
           "so there is no rounding in these expectations\n");
-   printf("pixfmt: this does NOT settle Apple's convention -- nothing on this machine "
-          "states the bit positions -- it settles that the pipe_format chosen for each "
-          "name has the fields that reading claims. The reading is settled by a boot: "
-          "the other one exchanges red and blue\n");
+   printf("pixfmt: Apple's side: %u of %u words an Apple M4 stored for clears came back "
+          "as their clear colours (%u did not) -- the column of the table is Apple's for "
+          "a processor's bytes; a GPU that disagrees with itself between drawing and "
+          "sampling these formats is not something this machine can see\n", apple_exact,
+          (unsigned)COUNT_OF(apple), apple_wrong);
    return (wrong || failed_run || !exact) ? 1 : 0;
 }
 
@@ -6338,6 +6414,183 @@ run_blend(const char *path, const char *func)
    return (wrong || refused_wrong || thin || !served) ? 1 : 0;
 }
 
+/*
+ * (the K40's, 2026-12-19, issue #11) --vertex-formats: what an integer MTLVertexFormat delivers to a
+ * floating-point [[attribute(n)]] member, and that the pairs Metal itself refuses are still refused.
+ *
+ * Maps' transit pipelines (VectorKit's TransitNodeColorized and TransitNodeRGB) read MTLVertexFormatUChar2 into
+ * a float2 and were refused here ("wants floating-point components, and MTLVertexFormatUChar2 delivers unsigned
+ * integer ones"); Metal converts it, 0..255 and not 0..1 (air_metal.c's vertex format table says where that rule
+ * was read). This draws one quad per case with the same attribute value at all four vertices, through
+ * tools/air/vfmt_v*.ll (the attribute handed on as a flat varying) and vfmt_fs.ll (written out into an RGBA32Float
+ * attachment), and reads all sixteen pixels back: each must be the value Metal's rule gives, to the bit. A
+ * normalised format beside them stays normalised, and an integer member keeps its integer road.
+ *
+ *   air_metal_test --vertex-formats VF.bc VU.bc VI.bc FS.bc     (llvm-as of tools/air/vfmt_{vf,vu,vi,fs}.ll)
+ */
+enum {
+   VF_UCHAR2 = 1, VF_UCHAR4 = 3, VF_CHAR2 = 4, VF_UCHAR2_NORM = 7, VF_USHORT2 = 13, VF_SHORT2 = 16,
+   VF_FLOAT2 = 29, VF_FLOAT4 = 31, VF_INT2 = 33, VF_UINT2 = 37, VF_UCHAR = 45, VF_SHORT = 50,
+};
+
+static int
+run_vertex_formats(const char *vf_path, const char *vu_path, const char *vi_path, const char *fs_path)
+{
+   const char *paths[4] = { vf_path, vu_path, vi_path, fs_path };
+   const char *entries[4] = { "vfmt_float2", "vfmt_uint2", "vfmt_int2", "vfmt_frag" };
+   struct metallib lib[4];
+   const uint8_t *bc[4];
+   size_t bc_size[4];
+   char name[256], why[WHY] = "";
+
+   memset(lib, 0, sizeof(lib));
+   for (unsigned i = 0; i < 4; i++)
+      if (!load_metallib(paths[i], &lib[i]) ||
+          !find_function(&lib[i], entries[i], name, sizeof(name), &bc[i], &bc_size[i]))
+         return 1;
+
+   setenv("RWA_SOFTWARE", "1", 0);
+   struct rwa_device *device = rwa_device_open(why, sizeof(why));
+   if (!device) {
+      printf("air_metal_test: rwa_device_open: %s\n", why);
+      return 1;
+   }
+   printf("air_metal_test: --vertex-formats on \"%s\"\n", rwa_device_name(device));
+
+   const struct rwa_texture_shape ts = {
+      .pixel_format = MTL_RGBA32_FLOAT, .type = MTL_TEXTURE_TYPE_2D, .width = TEX, .height = TEX,
+      .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
+      .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_RENDER_TARGET,
+   };
+   struct rwa_texture *color[1] = { rwa_texture_create(device, &ts, why, sizeof(why)) };
+   if (!color[0]) {
+      printf("air_metal_test: rwa_texture_create (the attachment): %s\n", why);
+      return 1;
+   }
+
+   /* One element: the position, Float4 at offset 0, and the value under test at offset 16 of a 32-byte element,
+    * fetched from buffer index 2 (a stream at an index other than 0, as Maps' are). */
+   enum { STRIDE = 32, VALUE_AT = 16, STREAM = 2 };
+   struct rwa_buffer *stream = rwa_buffer_create(device, 4 * STRIDE, why, sizeof(why));
+   if (!stream) {
+      printf("air_metal_test: rwa_buffer_create (the stream): %s\n", why);
+      return 1;
+   }
+
+   static const struct {
+      const char *what;
+      unsigned module;              /* 0 float2, 1 uint2, 2 int2 */
+      unsigned format;              /* MTLVertexFormat */
+      uint8_t bytes[8];             /* the attribute's bytes, the same at every vertex */
+      float want[2];                /* what the shader must get; NAN: refused */
+   } cases[] = {
+      { "UChar2 (255, 7) into a float2", 0, VF_UCHAR2, { 255, 7 }, { 255.0f, 7.0f } },
+      { "UChar2 (0, 128) into a float2", 0, VF_UCHAR2, { 0, 128 }, { 0.0f, 128.0f } },
+      { "UChar4 (200, 1, 9, 9) into a float2", 0, VF_UCHAR4, { 200, 1, 9, 9 }, { 200.0f, 1.0f } },
+      { "UChar 77 into a float2 (y is Metal's 0)", 0, VF_UCHAR, { 77 }, { 77.0f, 0.0f } },
+      { "Char2 (-128, 127) into a float2", 0, VF_CHAR2, { 0x80, 0x7f }, { -128.0f, 127.0f } },
+      { "UShort2 (65535, 300) into a float2", 0, VF_USHORT2, { 0xff, 0xff, 0x2c, 0x01 }, { 65535.0f, 300.0f } },
+      { "Short2 (-32768, 32767) into a float2", 0, VF_SHORT2, { 0x00, 0x80, 0xff, 0x7f }, { -32768.0f, 32767.0f } },
+      { "Short -2 into a float2", 0, VF_SHORT, { 0xfe, 0xff }, { -2.0f, 0.0f } },
+      { "UChar2Normalized (255, 0) into a float2 (still normalised)", 0, VF_UCHAR2_NORM, { 255, 0 },
+        { 1.0f, 0.0f } },
+      { "UChar2 (255, 7) into a uint2 (the integer road)", 1, VF_UCHAR2, { 255, 7 }, { 255.0f, 7.0f } },
+      { "Char2 (-128, 127) into an int2 (the integer road)", 2, VF_CHAR2, { 0x80, 0x7f }, { -128.0f, 127.0f } },
+      /* and what Metal.framework refuses itself, refused here */
+      { "UInt2 into a float2", 0, VF_UINT2, { 1 }, { NAN, NAN } },
+      { "Int2 into a float2", 0, VF_INT2, { 1 }, { NAN, NAN } },
+      { "Char2 into a uint2", 1, VF_CHAR2, { 1 }, { NAN, NAN } },
+      { "UChar2Normalized into a uint2", 1, VF_UCHAR2_NORM, { 1 }, { NAN, NAN } },
+      { "UChar2 into an int2", 2, VF_UCHAR2, { 1 }, { NAN, NAN } },
+      { "Float2 into an int2", 2, VF_FLOAT2, { 1 }, { NAN, NAN } },
+   };
+   static const float corner[4][4] = {
+      { -1, -1, 0, 1 }, { 1, -1, 0, 1 }, { -1, 1, 0, 1 }, { 1, 1, 0, 1 },
+   };
+   unsigned right = 0, served = 0, refused_right = 0, refusals = 0;
+
+   for (unsigned c = 0; c < COUNT_OF(cases); c++) {
+      bool refuse = isnan(cases[c].want[0]);
+      struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1 };
+
+      shape.color_format[0] = MTL_RGBA32_FLOAT;
+      shape.vertex_attribute[0] = (struct rwa_vertex_attribute){
+         .format = VF_FLOAT4, .offset = 0, .buffer_index = STREAM };
+      shape.vertex_attribute[1] = (struct rwa_vertex_attribute){
+         .format = cases[c].format, .offset = VALUE_AT, .buffer_index = STREAM };
+      shape.vertex_layout[STREAM] = (struct rwa_vertex_layout){
+         .stride = STRIDE, .step_function = MTL_STEP_PER_VERTEX, .step_rate = 1 };
+
+      unsigned m = cases[c].module;
+      why[0] = '\0';
+      struct rwa_render *render = rwa_render_create(device, bc[m], bc_size[m], entries[m], bc[3], bc_size[3],
+                                                    entries[3], &shape, NULL, why, sizeof(why));
+      if (refuse) {
+         refusals++;
+         if (render) {
+            printf("air_metal_test:   %s: BUILT, and Metal refuses it\n", cases[c].what);
+            rwa_render_destroy(render);
+         } else if (!strstr(why, "vertex attribute 1")) {
+            printf("air_metal_test:   %s: refused, but not for the attribute -- %s\n", cases[c].what, why);
+         } else {
+            printf("air_metal_test:   %s: refused -- %s\n", cases[c].what, why);
+            refused_right++;
+         }
+         continue;
+      }
+      served++;
+      if (!render) {
+         printf("air_metal_test:   %s: REFUSED -- %s\n", cases[c].what, why);
+         continue;
+      }
+
+      uint8_t *mem = rwa_buffer_map(stream);
+      memset(mem, 0, 4 * STRIDE);
+      for (unsigned v = 0; v < 4; v++) {
+         memcpy(mem + v * STRIDE, corner[v], sizeof(corner[v]));
+         memcpy(mem + v * STRIDE + VALUE_AT, cases[c].bytes, sizeof(cases[c].bytes));
+      }
+      struct rwa_vertex_stream streams[STREAM + 1] = { 0 };
+      streams[STREAM] = (struct rwa_vertex_stream){ .buffer = stream, .offset = 0 };
+      struct rwa_draw d = {
+         .color = color, .color_count = 1, .primitive = 4 /* MTLPrimitiveTypeTriangleStrip */,
+         .vertex_count = 4, .vertex_streams = streams, .vertex_stream_count = STREAM + 1,
+      };
+      struct index_picture p;
+      if (!index_draw(render, &d, color, 1, &p, cases[c].what)) {
+         rwa_render_destroy(render);
+         continue;
+      }
+      rwa_finish(device, why, sizeof(why));
+
+      unsigned exact = 0;
+      float got[4];
+      for (unsigned i = 0; i < TEX * TEX; i++) {
+         float px[4];
+         memcpy(px, p.word[i], sizeof(px));
+         if (i == 0)
+            memcpy(got, px, sizeof(got));
+         exact += px[0] == cases[c].want[0] && px[1] == cases[c].want[1] && px[2] == 0.0f && px[3] == 1.0f;
+      }
+      bool ok = exact == TEX * TEX;
+      right += ok;
+      printf("air_metal_test:   %s: %s -- the shader got (%.9g, %.9g), %u of 16 pixels (%g, %g, 0, 1)%s\n",
+             cases[c].what, ok ? "right" : "WRONG", (double)got[0], (double)got[1], exact,
+             (double)cases[c].want[0], (double)cases[c].want[1],
+             ok || got[0] == 0.0f || got[0] > 1.0f ? ""
+                : ": a value in [0, 1] is the format read NORMALISED, which Metal does only for the "
+                  "...Normalized formats");
+      rwa_render_destroy(render);
+   }
+   bool all = right == served && refused_right == refusals;
+   printf("air_metal_test: vertex-formats: %u of %u served cases right, %u of %u refused by name: %s\n", right,
+          served, refused_right, refusals,
+          all ? "PASS -- an 8- or 16-bit integer format reaches a floating-point member widened as Metal widens "
+                "it (UChar2 into a float2 is 0..255), and the pairs Metal refuses are refused"
+              : "FAIL");
+   return all ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6386,6 +6639,16 @@ main(int argc, char **argv)
    /* --upload neither (11-21): rwa_texture_write against its three halves */
    if (argc >= 2 && !strcmp(argv[1], "--upload"))
       return run_upload();
+
+   /* --vertex-formats (2026-12-19, issue #11): integer vertex formats into floating-point members, hand-written
+    * modules (tools/air/vfmt_*.ll) */
+   if (argc >= 2 && !strcmp(argv[1], "--vertex-formats")) {
+      if (argc < 6) {
+         fprintf(stderr, "usage: air_metal_test --vertex-formats VF.bc VU.bc VI.bc FS.bc\n");
+         return 2;
+      }
+      return run_vertex_formats(argv[2], argv[3], argv[4], argv[5]);
+   }
 
    /* --surface takes no .metallib at all: it is about memory, not about a shader. */
    if (argc >= 2 && !strcmp(argv[1], "--surface")) {

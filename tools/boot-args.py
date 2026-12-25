@@ -232,98 +232,190 @@ def _sentence(text, limit=150):
 # a description that ends like this was cut in the middle of a sentence: it is not used
 UNFINISHED = re.compile(r"(,|\band|\bor|\bwhich is what|\bthe|\bof|\bto|\bwith|\bin|\bfor|\bis|\bas|\ba|\bby|\bwhere|\bthat|\bnot|\bit|\(\w*)$")
 
-MUNCH_FEATURE_ARGS = {
-    "board_pil_cdsp": "Physical base of the cDSP firmware carveout. The munch device tree gives 0x87800000.",
-    "board_pil_cdsp_size": "Size of the cDSP firmware carveout in bytes. The munch device tree gives 0x01400000.",
-    "cdsp": "Set to 1 to run the six compute DSP checks after root mount. Default off.",
-    "cdsp_again": "Set to 1 to retry startup even if a previously running DSP did not acknowledge stop. Default off.",
-    "cdsp_cached": "Make process memory and apps_mem heap pages cacheable and inner-shareable. Default off. Call buffers, the log ring and check 6 buffers remain non-cacheable.",
-    "cdsp_call_ms": "FastRPC call timeout in milliseconds. Accepts 100–60000, default 5000.",
-    "cdsp_calls": "Number of timed INFO round trips in check 4. Accepts 1–1000, default 100.",
-    "cdsp_cb_mask": "SMMU stream match mask. Default 0x460. Zero requests an exact match.",
-    "cdsp_cb_sid": "SMMU stream ID for the compute context. Default 0x1001.",
-    "cdsp_create_in": "Number of FastRPC INIT_CREATE inputs. Default 6. Select 4 for the mainline Linux layout.",
-    "cdsp_cx": "CX rail corner requested during bring-up. Default 384. Zero skips the vote. A successful vote lasts until reset.",
-    "cdsp_delay": "Delay startup after root mount by 1–600 seconds. Default 0.",
-    "cdsp_fd100": "Start apps_std file numbers at 100. Default off starts at 0.",
-    "cdsp_initmem_mb": "Initial unsigned process memory in MiB. Accepts 1–16, default 4.",
-    "cdsp_ipcc": "Enable cDSP IPCC doorbells. Default off so the audio and sensor DSPs can keep their shared interrupt.",
-    "cdsp_listen": "Seconds to listen for QRTR services during link bring-up. Default 1.",
-    "cdsp_map_align": "Align DSP mappings to their size rounded up to a power of two, capped at 2 MiB. Default 1 for all mappings. 0 uses 4 KiB placement, 2 aligns only process memory and 3 only apps_mem blocks.",
-    "cdsp_msgd": "Enable the unsigned shell’s FARF log. 0 disables it (default), 1 selects filter 0x1f001f, and other values supply a level mask.",
-    "cdsp_pause": "Milliseconds to pause after each new step is announced. Default 500.",
-    "cdsp_quiet": "Send only summaries to the loader log during the checks. Default off.",
-    "cdsp_stage": "Stop after check 1–6 and shut down the DSP. The default runs all six.",
-    "cdsp_uri": "Select calc to open and close the locally supplied calculator skel at check 4 and stop. Default opens the HakiOS HVX skel and continues.",
-    "cdsp_vadsp32": "Return only the low 32 bits of the apps_mem DSP address. Default off returns the whole address.",
-    "cdsp_vapps": "Include the host address in apps_mem heap replies. Default off returns zero.",
-    "cdsp_wait": "Seconds to wait for the DSP ready indication. Default 5.",
-    "bb_state": "1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.",
-    "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
-    # Based on xiongnemo/hakios-alioth d6b3900f (docs/alioth/boot-args.md).
-    "cam_bigout": "1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 1 (since 2026-12-17); 0 turns it off.",
-    "cam_graphlog": "1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0.",
-    "cam_layerlog": "1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0.",
-    "cam_nofence": "1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0.",
-    "cam_noprimary": "On by default (since 2026-12-17): primary capture rect modification is disabled in mediaserverd, giving Magnifier a sized preview without the stitcher. 0 turns it off.",
-    "cam_sinklog": "1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0.",
-    "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
-    "cc_d22": "0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.",
-    "munch_cell": "1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0.",
-    "munch_dsds": "1 turns on dual SIM (as alioth's dualsim=1): the CommCenter DSDS shim, dual SIM capability, a stable label per slot and the second SIM's GW session; 2 also logs CommCenter's label probes; default 0, one SIM.",
-    "munch_cc_trace": "1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0.",
-    "airplane": "1 starts iOS in airplane mode with Wi-Fi kept on (the three settings iOS writes, each only when absent; alioth e6aec69). Default 0.",
-    "haptic_bst_ignore": "1 plays through a boost short circuit flag alone instead of resetting the haptic chip, as Android masks it (alioth eefbb2c). Default 0.",
-    "loader_return_wall": "1 counts loader_return_after on CNTVCT_EL0, which runs on during system sleep, so a test run that slept still ends on time (alioth 03ba485). Default 0.",
-    "lsd_hrn": "0 leaves +[LSHRNSupport deviceConfiguredForHRN] as it is (lsd waits for mobileactivationd, the clipboard and identifierForVendor hang); default 1 answers NO at once (alioth b651072).",
-    "corenfc": "Core NFC service is enabled when nfc=2. Set 0 to disable the service.",
-    "corenfc_ndef": "1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.",
-    # Based on xiongnemo/hakios-alioth ea642d49 (docs/alioth/boot-args.md).
-    "ddr_demand": "1 adjusts the display-on MC0 and SH0 vote to GPU load, CPU load and input. Requires cpufreq=1, ddr=2 and a running CPU governor. kern.hakios.ddr_demand toggles it and kern.hakios.ddr_vote reports the vote. Default 0.",
-    "ddr_low": "Idle display-on memory vote while demand voting is enabled. Range 1 to one below the full boot vote. Default 1024.",
-    "ddr_hold_ms": "Time a busy sample or display wake holds the full memory vote with demand enabled. Clamped to 250–60000 ms. Default 2000.",
-    "ddr_cpu_pct": "Busiest core load in a CPU group that requests full memory bandwidth with demand enabled. Range 10–100 percent. Default 70.",
-    "disp_census": "1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0.",
-    "disp_off_ar": "1 pauses display autorefresh while the panel sleeps. Default 0.",
-    "dsu_boot": "1 loads a plaintext DSU system into RAM for an explicit one-shot boot. Default 0.",
-    "dsu_data": "1 keeps /private/var on DSU HFS+, 2 uses the DSU archive. Requires a verified live DSU map and write plan. Default 0.",
-    "dsu_newfs": "1 permits first-time formatting of a newly claimed DSU HFS+ data area. Default 0.",
-    "var_hfs_new": "1 permits DSU HFS+ formatting when the first block is empty. The loader injects 2 on a fresh claim. Default 0.",
-    "dt_buttons": "0 suppresses the loader's buttons and multi-touch nodes on Munch. Default 1.",
-    "fpd_hfs": "0 disables File Provider eligibility for the Munch RAM or HFS+ data volume. Default 1.",
-    "gov_idle_pct": "Set the CPU load threshold for governor idle waits to 10–90%. Omit to keep the built-in threshold.",
-    "gov_why": "Report why the CPU governor could not take an idle wait. Set 0 to suppress the report.",
-    "haptic_trim": "Override the Munch AW86927 resonance trim (0–63). Omit for the stock trim.",
-    "hfs_fpfs": "0 disables the HFS+ and RAM sync-root compatibility and the two neutral VFS read replies. Default 1.",
-    "iokit_miss": "0 suppresses the bounded IOKit missing-provider class census. Default 1.",
-    "keys_dark_ms": "Poll buttons every 20–100 ms while the panel is blanked. Omit for the normal interval.",
-    "lang": "Seed RAM preferences before launchd, for example zh-Hans or zh-Hant. Default is unset.",
-    "logsave": "Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable.",
-    "logsave_dark_ms": "Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval.",
-    "logsave_rotate": "Rotate logs at the requested size in MiB and compress closed segments. Default 16; 0 writes one file per boot.",
-    "mad_eap": "1 makes the 802.1X client's MobileActivation query return an unavailable result immediately. Default 0.",
-    "mad_fast": "0 disables the immediate unactivated identity reply to apsd. Default 1.",
-    "metal_memoryless": "0 disables the Metal memoryless render-target capability. Default 1.",
-    "nfc": "0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch.",
-    "nfc_poll_v": "1 adds diagnostic NFC-V polling with nfc=2. Default 0.",
-    "otg_fast_ms": "Sample USB host faults every 2–100 ms. Omit for the normal 250 ms interval.",
-    "prox": "1 looks up SEE proximity and enables HID proximity if the service is available. Default 0.",
-    "sensor_dark": "1 samples orientation and light once per second while blanked. Default 0.",
-    "surf_events": "1 enables MiniIOSurface shared events and listener delivery. Default 0.",
-    "tap_to_wake": "0 seeds the switch off, 1 retains the iOS initial setting. By default Munch seeds the switch on if it has no saved value.",
-    "touch_crc0": "1 accepts complete zero-CRC FT3658U frames. 2 also tries shifted or idle-tail frames. Default 0.",
-    "touch_dark_stop": "1 pauses FT3658U reports while blanked and touch detection is disabled. Default 0.",
-    "touch_dummy": "Override the number of SPI dummy bytes in FT3658U report reads. Default 3.",
-    "touch_read_ctrl": "Override the FT3658U report read control byte. Default 0xA0. 0x80 reads without CRC.",
-    "touch_wake": "0 disables wake, 1 allows a tap, 2 requires two taps, and 3 follows the iOS setting. Default 3 on Munch.",
-    "usb_hsphy": "1 reads USB HS PHY tuning. 2 also votes on its existing rail. Default 0.",
-    "usb_idle_ms": "Poll USB every 5–200 ms while detached. Omit to keep the normal interval.",
-    "usb_syslog": "Stream live kernel messages and report the Wi-Fi IPv4 address over paired USB (usb=3, default off).",
-    "usb_live": "1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0.",
-    "usbmsc_quiet": "1 delays commands after attach and reduces health-check traffic. Default 0.",
-    "wifi_leave_quiet": "1 suppresses link-down when a Wi-Fi leave finds no active link. Default 0.",
-    "wifi_ps_dark": "1 enables station power saving while the panel is blanked. Default 0.",
-}
+FEATURE_SECTIONS = [
+    ("Fewer wakeups, idle and power", [
+        ("idle_set", "0 (munch_defaults)", "1 enables the measured idle polling intervals (glink, wifi, sound, mdm, haptic, net, mic, torch, and bt_idle). Use idle_set=1 bt_idle=0 on POCO F4 to keep QCA6390 Bluetooth awake."),
+        ("bt_idle", "0 (with idle_set=0)", "Bluetooth UART worker nap interval in ms while the controller sleeps (IBS). Keep 0 on POCO F4 if QCA6390 fails to acknowledge in-band wake."),
+        ("gov_idle", "100 (munch_defaults)", "CPU governor idle look interval in ms while cores rest at the lowest OPP."),
+        ("gov_idle_pct", "30", "CPU load threshold (10-90%) below which the governor may take idle waits."),
+        ("gov_why", "1", "Report why the CPU governor could not take an idle wait. Set 0 to suppress the report."),
+        ("cpufreq_hwtop", "0 (alioth: 1)", "1 caps each CPU group's frequency table at the clock read back from hardware (fixes inflated average MHz reports)."),
+        ("thermal_hold", "5", "Seconds (0-60) to hold a thermal limit before stepping back up."),
+        ("sleep_clock", "1 (with syssleep=1)", "0 keeps CPU clocks unchanged during system sleep."),
+        ("sleep_census", "0", "1 logs which drivers keep the phone awake while the screen is off."),
+        ("lowbatt", "0 (kit: 1)", "1 enables clean shutdown when battery voltage/SoC runs critically low without a charger."),
+        ("lowbatt_off", "1 (kit: 0)", "With lowbatt=1: 1 powers off via PSCI SYSTEM_OFF, 0 returns to the loader so logs stay fetchable over USB."),
+        ("lowbatt_mv", "3400", "Voltage threshold in mV for low-battery shutdown."),
+        ("lowbatt_reads", "3", "Consecutive low-voltage readings required before shutdown."),
+        ("lowbatt_force_s", "60", "Maximum seconds to wait for clean shutdown before forcing halt."),
+        ("lowbatt_test", "0", "With lowbatt=1: simulates low battery after 60 s (or N s if N >= 2)."),
+        ("ddr_demand", "0", "1 adjusts display-on MC0/SH0 memory votes to GPU/CPU load and touch input (requires cpufreq=1 and ddr=2)."),
+        ("ddr_low", "1024", "Idle display-on memory vote while ddr_demand=1."),
+        ("ddr_hold_ms", "2000", "Minimum hold time (250-60000 ms) for full memory vote while ddr_demand=1."),
+        ("ddr_cpu_pct", "70", "Busiest core load (10-100%) that requests full memory bandwidth while ddr_demand=1."),
+        ("keys_dark_ms", "20", "Poll side/volume buttons every 20-100 ms while the panel is blanked."),
+        ("logsave_dark_ms", "100", "Poll console logs every 200-2000 ms while the panel is blanked."),
+        ("sensor_dark", "0", "1 samples orientation and light once per second while blanked."),
+        ("wifi_ps_dark", "0", "1 enables Wi-Fi station power save while the panel is blanked."),
+        ("touch_dark_stop", "0", "1 pauses FT3658U reads while blanked and touch detection is disabled."),
+        ("usb_idle_ms", "1", "Poll device-side USB every 5-200 ms while detached."),
+        ("blk_wfe", "0", "1 uses WFE in the loader's block mailbox loop."),
+    ]),
+    ("Display, refresh rate and touch", [
+        ("panel_hz", "120 (kit)", "Hardware OLED panel refresh rate (0, 60, 90, 120 Hz). Keep matched with fb_hz."),
+        ("fb_hz", "120 (kit)", "CoreAnimation / software VSync rate (60, 90, 120 Hz). Keep matched with panel_hz."),
+        ("fb_back", "1 (90/120 Hz kit)", "1 reserves an EFI RAM back-buffer for tear-free CPU-composited flips on TE (munch-specific; 0 uses single buffer)."),
+        ("fb_direct", "1", "1 scans out matching CoreAnimation IOSurfaces directly."),
+        ("fb_compose", "0 (kit: 1)", "1 blends two whole-display layers in a single CPU pass."),
+        ("fb_layers_up", "0", "Raise the framebuffer's maximum composited layer count."),
+        ("fr_min", "0 (alioth: 120)", "Raise UIKit frame-rate request ceilings to at least N fps (e.g. 120)."),
+        ("disp_census", "0", "1 logs frame delivery while the panel sleeps and measures wake time."),
+        ("disp_off_ar", "0", "1 pauses display autorefresh while the panel sleeps."),
+        ("dt_buttons", "1", "0 suppresses the loader's buttons and multi-touch nodes on Munch."),
+        ("tap_to_wake", "1", "0 seeds Tap to Wake off, 1 retains iOS default."),
+        ("touch_wake", "3", "0 disables wake, 1 single tap, 2 double tap, 3 follows iOS Tap to Wake setting."),
+        ("touch_crc0", "0", "1 accepts complete zero-CRC FT3658U frames; 2 also accepts shifted/idle-tail frames."),
+        ("touch_skip_zero", "0", "1 ignores empty all-zero touch slots on replacement screens."),
+        ("touch_dummy", "3", "Override SPI dummy byte count in FT3658U report reads."),
+        ("touch_read_ctrl", "0xA0", "Override FT3658U report read control byte (0x80 reads without CRC)."),
+    ]),
+    ("GPU and Metal", [
+        ("gpu_opp", "1", "1 enables full Adreno A650 OPP frequency table (305-670 MHz)."),
+        ("gpu_acd", "0", "1 enables Adreno ACD (Adaptive Clock Distribution)."),
+        ("gpu_hwcg", "0", "1 enables A650 hardware clock gating registers (test road)."),
+        ("gpu_rail_top", "0", "1 caps/votes GPU rail at its top corner."),
+        ("gpugov_pending", "1", "0 restores the old GPU governor idle rule (ignores in-flight GPU work)."),
+        ("gpu_hang_forgive", "1", "0 refuses an app permanently after its first GPU hang; 1 lets it continue after reset (once per minute)."),
+        ("gpu_hang_s", "2", "Seconds (1-120) before the hang watchdog resets a stalled GPU."),
+        ("gpu_switch_wait", "1", "0 restores the 500 ms cap when switching GPU page tables between active apps."),
+        ("gl_wrap_once", "0 (alioth: 1)", "1 hashes static CGImage-backed IOSurfaces once instead of every frame."),
+        ("gl_reopen_sysmem", "1", "0 keeps split OpenGL ES batches in GMEM instead of moving them to sysmem."),
+        ("gl_fbfetch_sysmem", "1", "0 keeps framebuffer-fetch OpenGL ES batches in GMEM."),
+        ("appgl_bundle", "1", "0 disables fallback OpenGLES bundle/symbol lookup for app GL."),
+        ("ca_metal", "0", "1 enables the experimental CoreAnimation Metal compositor in backboardd."),
+        ("ca_frames", "0", "Log CoreAnimation Metal frame statistics."),
+        ("ca_metal_watchdog", "0", "Watchdog for stalled CoreAnimation Metal frames."),
+        ("ca_metal_ycbcr", "0", "Enable YCbCr Metal texture handling in CoreAnimation."),
+        ("metal_plugin", "Maps only", "Metal discovery plug-in: on for Apple Maps by default; 1 enables all allowed apps, 0 disables."),
+        ("metal_procs", "(list)", "Override process allowlist for the Metal plug-in."),
+        ("metal_fd_sync_prog", "1", "0 disables the CP_WAIT_FOR_IDLE before draws whose program changes (stops A650 vertex/fragment deadlock)."),
+        ("metal_fbread_samples", "1", "0 restores 1-sample framebuffer-fetch reads on MSRTT color buffers."),
+        ("metal_split_locals", "1", "0 disables splitting large local arrays in AIR shaders."),
+        ("metal_fp_contract", "0", "1 enables floating-point contraction in Metal shaders."),
+        ("metal_memoryless", "1", "0 disables the Metal memoryless render-target capability."),
+        ("metal_memoryless_pool", "0", "1 pools memoryless Metal textures across passes."),
+        ("metal_tile_unresolve", "1", "0 disables tile unresolve for multisample Metal textures."),
+        ("metal_pred_max", "0", "Max NIR instructions for predicating divergent if-arms (0 = Mesa default; e.g. 16 branches wider arms)."),
+        ("metal_zonly_sysmem", "0", "1 renders large depth-only shadow passes in sysmem instead of tiles."),
+        ("metal_mixed_sysmem", "0", "1 renders mixed attachment Metal passes in sysmem."),
+        ("metal_fs_dbl_max", "0", "Max vec4 register footprint (2-1024) for 128-thread fragment waves."),
+        ("metal_ir3_stats", "0", "1 prints per-shader ir3 compile/cache statistics to the console."),
+        ("metal_draw_mark", "0", "1 writes per-draw progress marks for GPU hang captures."),
+        ("metal_fncache_keep", "0", "Keep compiled Metal function cache entries longer."),
+        ("metal_fnconst_fold", "0", "Enable function-constant folding experiment."),
+        ("gpu_umem", "1", "1 (or K KB when K > 1) allocates large GPU buffers in the program's own task memory instead of the kernel data range; 0 disables."),
+    ]),
+    ("Wi-Fi and Cellular", [
+        ("wifi_file", "1", "1 joins /redwood/fw/network automatically at boot; 0 waits for Settings > Wi-Fi."),
+        ("wifi_rssi_event", "1", "1 sends APPLE80211_M_RSSI_CHANGED on link-up and every 5 s (keeps status bar Wi-Fi bars accurate)."),
+        ("wifi_rssi_bounds", "0", "1 answers wifid's RSSI_BOUNDS (106) request so auto-join accepts known networks."),
+        ("munch_wifi_autojoin", "0 (kit: 1)", "1 enables hk_wifijoin to re-associate known networks through wifid."),
+        ("wifi_leave_quiet", "0", "1 suppresses link-down when a Wi-Fi leave finds no active link."),
+        ("wifi_he", "1", "0 disables Wi-Fi 6 (HE) capability advertisement on Munch."),
+        ("wifi_answers", "1", "0 refuses optional wifid SET_PROPERTY (383) and COUNTRY_CODE (51) requests."),
+        ("wifi_off_wait", "300", "Milliseconds (1-10000) to wait for firmware reply on Wi-Fi off."),
+        ("wifi_mimo", "0 (kit: 1)", "1 enables 2-stream Wi-Fi SMPS (MIMO) capability."), 
+        ("wifi_ht_ampdu", "0 (kit: 3)", "HT A-MPDU length factor (1-3: 16, 32, 64 KB; 0 keeps driver default)."),
+        ("wifi_irq", "0", "1 uses Wi-Fi radio interrupts instead of 100 ms ring polling."),
+        ("munch_wifi_irq", "0", "2 enables MHI IRQ vectors 0-2 to wake the QRTR poller."),
+        ("munch_cell", "0 (kit: 1)", "1 turns on the tested cellular profile (SIM, signal, SMS, calls, airplane mode, NV guard) on the X55."),
+        ("munch_dsds", "0", "1 enables dual SIM (DSDS shim and second slot); 2 also logs label probes."),
+        ("munch_cc_trace", "0", "1 logs CommCenter XPC request names and reply shapes (never values)."),
+        ("airplane", "0", "1 starts iOS in airplane mode with Wi-Fi kept on."),
+        ("bb_state", "0", "1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge."),
+        ("cc_d22", "1", "0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g."),
+    ]),
+    ("Camera and Compute DSP", [
+        ("cam_noprimary", "1", "0 re-enables primary capture rect modification in mediaserverd."),
+        ("cam_bigout", "1", "1-30 scales matching Photo-format video data output from preview every Nth frame; 0 turns off."),
+        ("cam_pieces", "8 (alioth: 32)", "Splits ISP frame rendering into 1-64 worker jobs."),
+        ("cam_gather", "0 (alioth: 1)", "1 processes only preview cells selected for output (2 down to quarter crop width)."),
+        ("cam_stats", "4 (alioth: 8)", "Sample every Nth Bayer cell (1-32) along each axis for camera statistics."),
+        ("cam_graphlog", "0", "1 logs capture graph output destinations, sizes, pixel formats and latency."),
+        ("cam_layerlog", "0", "1 traces preview layer notifications, image queue slots and sizes."),
+        ("cam_nofence", "0", "1 disables fence support in the mediaserverd preview image queue sink."),
+        ("cam_sinklog", "0", "1 traces preview sink enqueue attempts, primary rect and first displayed frame."),
+        ("cdsp", "0", "1 runs the six compute DSP checks after root mount."),
+        ("board_pil_cdsp", "0x87800000", "Physical base of the cDSP firmware carveout."),
+        ("board_pil_cdsp_size", "0x01400000", "Size of the cDSP firmware carveout in bytes."),
+        ("cdsp_again", "0", "1 retries startup even if a previously running DSP did not acknowledge stop."),
+        ("cdsp_cached", "0", "1 makes process memory and apps_mem heap pages cacheable and inner-shareable."),
+        ("cdsp_call_ms", "5000", "FastRPC call timeout in milliseconds (100-60000)."),
+        ("cdsp_calls", "100", "Number of timed INFO round trips in check 4 (1-1000)."),
+        ("cdsp_cb_mask", "0x460", "SMMU stream match mask (0 requests exact match)."),
+        ("cdsp_cb_sid", "0x1001", "SMMU stream ID for the compute context."),
+        ("cdsp_create_in", "6", "Number of FastRPC INIT_CREATE inputs (4 for mainline Linux layout)."),
+        ("cdsp_cx", "384", "CX rail corner requested during bring-up (0 skips the vote)."),
+        ("cdsp_delay", "0", "Delay startup after root mount by 1-600 seconds."),
+        ("cdsp_fd100", "0", "1 starts apps_std file numbers at 100 instead of 0."),
+        ("cdsp_initmem_mb", "4", "Initial unsigned process memory in MiB (1-16)."),
+        ("cdsp_ipcc", "0", "1 enables cDSP IPCC doorbells."),
+        ("cdsp_listen", "1", "Seconds to listen for QRTR services during link bring-up."),
+        ("cdsp_map_align", "1", "Align DSP mappings (0: 4 KiB, 1: all, 2: process memory, 3: apps_mem)."),
+        ("cdsp_msgd", "0", "Enable unsigned shell FARF log (1 uses 0x1f001f, or custom mask)."),
+        ("cdsp_pause", "500", "Milliseconds to pause after each new step is announced."),
+        ("cdsp_quiet", "0", "1 sends only summaries to the loader log during checks."),
+        ("cdsp_stage", "6", "Stop after check 1-6 and shut down the DSP."),
+        ("cdsp_uri", "hvx", "Select calc to test calculator skel at check 4 and stop."),
+        ("cdsp_vadsp32", "0", "1 returns only low 32 bits of apps_mem DSP address."),
+        ("cdsp_vapps", "0", "1 includes host address in apps_mem heap replies."),
+        ("cdsp_wait", "5", "Seconds to wait for the DSP ready indication."),
+    ]),
+    ("Audio, Haptics, NFC and Sensors", [
+        ("amp_lead_ms", "0 (alioth: 40)", "Hold sound start back N ms (0-200) while TFA9874 amplifiers wake so clicks are not clipped."),
+        ("haptic_bst_ignore", "0", "1 plays through a boost short-circuit flag alone instead of resetting the haptic chip."),
+        ("haptic_trim", "stock", "Override the Munch AW86927 resonance trim (0-63)."),
+        ("haptic_cap", "stock (0x80)", "Software cap for AW86927 service gain (1-0x80, clamped to stock). Alioth haptic_bst_vo is AW8697-only and not used on POCO F4."),
+        ("bt_hid", "1", "0 disables Bluetooth HID keyboard/mouse forwarding via libhakios.bthid.dylib."),
+        ("bt_vsc", "1", "0 disables bluetoothd 0xfd48 vendor command rewrite (safe no-op on munch Skywalk H4BC)."),
+        ("bt_rpa", "0", "1 sets LE random address before LE Create Connection (safe no-op on munch Skywalk H4BC)."),
+        ("bt_trace", "0", "1 logs bluetoothd HCI/SMP traffic (safe no-op on munch Skywalk H4BC)."),
+        ("bt_hid_test", "0", "1 injects test Bluetooth keyboard/mouse events when bt_hid is active."),
+        ("nfc", "0 (kit: 2)", "0 disables NFC, 1 runs NCI handshake, 2 starts the reader."),
+        ("corenfc", "1 (with nfc=2)", "0 disables the Core NFC service."),
+        ("corenfc_ndef", "0", "1 enables Core NFC NDEF reader sessions (requires nfc=2)."),
+        ("nfc_poll_v", "0", "1 adds diagnostic NFC-V polling with nfc=2."),
+        ("prox", "0 (kit: 1)", "1 enables SEE proximity and HID proximity if available."),
+    ]),
+    ("Storage, DSU and USB", [
+        ("dsu_boot", "0", "1 loads a plaintext DSU system into RAM for an explicit one-shot boot."),
+        ("dsu_data", "0", "1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map)."),
+        ("dsu_newfs", "0", "1 permits first-time formatting of a newly claimed DSU HFS+ data area."),
+        ("var_hfs_new", "0", "1 permits DSU HFS+ formatting when the first block is empty."),
+        ("fpd_hfs", "1", "0 disables File Provider eligibility for the Munch RAM or HFS+ data volume."),
+        ("hfs_fpfs", "1", "0 disables HFS+ and RAM sync-root compatibility and neutral VFS read replies."),
+        ("usb_hsphy", "0", "1 reads USB HS PHY tuning; 2 also votes on its existing rail."),
+        ("usb_live", "0", "1 publishes USB volumes as separate Files locations (build with LIVEFS=1)."),
+        ("usb_syslog", "0", "Stream live kernel messages and report Wi-Fi IPv4 over paired USB (usb=3)."),
+        ("usbmsc_quiet", "0", "1 delays commands after attach and reduces health-check traffic."),
+        ("otg_fast_ms", "250", "Sample USB host faults every 2-100 ms."),
+        ("usbsh_fork", "1", "0 serves usbsh -l TCP connections sequentially instead of fork()-ing per connection."),
+    ]),
+    ("System and Diagnostics", [
+        ("lang", "(unset)", "Seed RAM preferences before launchd (e.g. zh-Hans, zh-Hant)."),
+        ("logsave", "1", "0 disables capturing the console into RAM-backed /private/var/log/hakios."),
+        ("logsave_rotate", "16", "Rotate logs at N MiB and compress closed segments (0: one file per boot)."),
+        ("loader_return_wall", "0", "1 counts loader_return_after on CNTVCT_EL0 so sleep still counts toward the deadline."),
+        ("lsd_hrn", "1", "0 leaves +[LSHRNSupport deviceConfiguredForHRN] unpatched."),
+        ("mad_eap", "0", "1 makes the 802.1X client's MobileActivation query return unavailable immediately."),
+        ("mad_fast", "1", "0 disables the immediate unactivated identity reply to apsd."),
+        ("iokit_miss", "1", "0 suppresses the bounded IOKit missing-provider class census."),
+        ("surf_events", "0", "1 enables MiniIOSurface shared events and listener delivery."),
+        ("state_shaders", "0 (alioth: 1)", "1 saves compiled shaders and Metal translations inside saved app states."),
+    ]),
+]
+
+MUNCH_FEATURE_ARGS = {name: desc for _, items in FEATURE_SECTIONS for name, _, desc in items}
 
 
 def describe(name, files, texts):
@@ -381,7 +473,7 @@ def lst(found):
     return "".join("%s\t%s\n" % (name, layers(d)) for name, d in sorted(found.items()))
 
 
-def markdown(found, config):
+def markdown(found, config, texts=None):
     groups = collections.defaultdict(list)
     for name, d in found.items():
         groups[group_of(d["kernel"] | d["loader"] | d["user"])].append((name, d))
@@ -395,25 +487,33 @@ def markdown(found, config):
             len(found), sum(1 for d in found.values() if d["kernel"]), sum(1 for d in found.values() if d["loader"]),
             sum(1 for d in found.values() if d["user"])),
         "",
-        "This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file "
-        "that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, "
-        "`docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change "
-        "with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS=\"name=value ...\"`, which checks "
-        "that each name is in this list. What the arguments of the two Metal paths do: "
-        "[Metal on the Adreno](reference/metal.md#boot-arguments).",
+        "## Defaults on POCO F4 (`munch`)",
         "",
-        "Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`).",
+        "The kernel applies `munch_defaults` (`pexpert/gen/bootargs.c`) whenever a key is absent from the command line, "
+        "matching `xiongnemo/hakios-alioth`'s settled daily set except for hardware-specific values (`cpus=8`, `munch_bt=4`, "
+        "`panel_hz=120 fb_hz=120 fb_back=1`, `idle_set=0 amp_lead_ms=0`). Any key set in `settings.txt` overrides the package "
+        "command line at boot without rebuilding.",
         "",
-        "## Munch feature options",
+        "Alioth defaults that are still off by default in `munch` code (can be enabled in `settings.txt`): "
+        "`cpufreq_hwtop=1`, `gl_wrap_once=1`, `fr_min=120`, `cam_pieces=32`, `cam_gather=1`, `cam_stats=8`, "
+        "`state_shaders=1`, and `idle_set=1 bt_idle=0 amp_lead_ms=40` (keeps QCA6390 Bluetooth awake).",
         "",
-        "| Argument | Behavior |",
-        "|---|---|",
+        "Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`). "
+        "Metal reference: [Metal on the Adreno](reference/metal.md#boot-arguments).",
+        "",
     ]
-    lines += ["| `%s` | %s |" % (name, desc) for name, desc in sorted(MUNCH_FEATURE_ARGS.items()) if name in found]
-    lines.append("")
+    for sec_title, items in FEATURE_SECTIONS:
+        present = [(n, df, ds) for n, df, ds in items if n in found]
+        if not present:
+            continue
+        lines += ["## %s" % sec_title, "", "| Boot-arg | Default | What it does |", "|---|---|---|"]
+        for name, default, desc in present:
+            lines.append("| `%s` | %s | %s |" % (name, default, desc.replace("|", "\\|")))
+        lines.append("")
+    lines += ["## Complete source catalogue", ""]
     for group in [g for g, _ in GROUPS if g in groups]:
         rows = sorted(groups[group])
-        lines += ["## %s (%d)" % (group, len(rows)), ""]
+        lines += ["### %s (%d)" % (group, len(rows)), ""]
         if group == "Compute DSP":
             lines += [
                 "<!-- Ported from xiongnemo/hakios-alioth 3b48dc23 (docs/alioth/boot-args.md), MIT. -->",
@@ -421,29 +521,21 @@ def markdown(found, config):
                 "skel open and timed INFO calls, 128-byte HVX and VTCM, and mapped-buffer add and preview. "
                 "The driver records each step with `cdsp:`, releases the process and shuts down the DSP.",
                 "",
-                "Use the phone’s matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` in the local "
-                "`fw-cdsp/` cache. Image assembly stages them in `/fw/cdsp` with the project’s "
+                "Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` in the local "
+                "`fw-cdsp/` cache. Image assembly stages them in `/fw/cdsp` with the project's "
                 "`libhakios_hvx_skel.so`. Set `CDSP=1` to include them in the small RAM image too. "
                 "For `cdsp_uri=calc`, supply `libcalculator_skel.so` in that cache.",
                 "",
-                "On the upstream K40, the first three checks passed on December 10 (ready after 47 ms, CX corner 384, "
-                "SMMU match register 8 and six INIT_CREATE inputs). With 4 KiB placement both skels failed to open. On December 13 size-aligned "
-                "mappings let the HVX skel open and all 14 steps pass, including a 1 MiB add matching the CPU. "
-                "These measurements are from the K40. Hardware verification on munch is pending.",
-                "",
-                "`cdsp_msgd` uses a 64 KiB ring polled every 20 ms. The driver prints at most 25 messages per second "
-                "and 600 per run, up to 240 characters each.",
-                "",
             ]
-        lines += ["| Argument | Layer | Read by | Configuration | Set by |", "|---|---|---|---|---|"]
+        lines += ["| Argument | Layer | Read by | Configuration | Set by | Summary |", "|---|---|---|---|---|---|"]
         for name, d in rows:
             files = sorted(d["kernel"] | d["loader"] | d["user"])
-            lines.append("| `%s` | %s | %s | %s | %s |" % (
+            summary = describe(name, d["kernel"] | d["loader"] | d["user"], texts).replace("|", "\\|") if texts is not None else ""
+            lines.append("| `%s` | %s | %s | %s | %s | %s |" % (
                 name, "".join(x.upper() for x in layers(d)), ", ".join("`%s`" % f for f in files),
-                "`%s`" % config[name] if name in config else "", SET_BY.get(name, "")))
+                "`%s`" % config[name] if name in config else "", SET_BY.get(name, ""), summary))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -463,14 +555,14 @@ def main():
         config[row[2]] = "CONFIG_" + row[0]
 
     if args.markdown:
-        sys.stdout.write(markdown(found, config))
+        sys.stdout.write(markdown(found, config, texts))
     elif args.symbols:
         sys.stdout.write(tsv(rows))
     elif args.lst:
         sys.stdout.write(lst(found))
     elif args.check:
         bad = 0
-        for rel, want in (("docs/boot-args.md", markdown(found, config)), ("configs/boot-args.lst", lst(found)),
+        for rel, want in (("docs/boot-args.md", markdown(found, config, texts)), ("configs/boot-args.lst", lst(found)),
                           ("configs/symbols.tsv", tsv(rows))):
             path = os.path.join(root, rel)
             have = open(path, encoding="utf-8", newline="").read().replace("\r\n", "\n") if os.path.isfile(path) else None

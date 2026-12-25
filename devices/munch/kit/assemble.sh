@@ -588,7 +588,9 @@ if allowlist is None:
     sys.exit("assemble: missing PowerShell boot-argument allowlist")
 allowed = set(re.findall(r"'([a-z0-9_]+)'", allowlist.group(1)))
 # Stage the regular launcher with this kit's Wi-Fi options understood.
-wifi_args = {"wifi_file": wifi_file, "wifi_rssi_event": wifi_rssi_event}
+wifi_args = {"wifi_file": wifi_file, "wifi_rssi_event": wifi_rssi_event, "wifi_rssi_bounds": "1"}
+if wifi_file == "1":
+    wifi_args["munch_wifi_autojoin"] = "1"
 missing = [key for key in wifi_args if key not in allowed]
 if missing:
     i = allowlist.end(1)
@@ -694,7 +696,7 @@ if [ "$SETTINGS_KEEP" = 0 ]; then
 		echo "#   more: docs/boot-args.md in the source"
 		echo "#"
 		echo "#   Optional, off by default: remove the # in front of a line below to turn it on"
-		echo "#   metal_plugin=1: Apple's own Metal discovery finds the port's driver too (System Check's Metal device test)"
+		echo "#   metal_plugin=1: Apple's own Metal discovery also serves allowed apps (Maps is on by default; =0 disables)"
 		echo "#   sleep_census=1: log which parts keep the phone awake while the screen is off (for heat and battery reports)"
 		echo "#   dt_serial=XXXXXXXX: the serial number iOS shows (8-20 of A-Z, 0-9) in place of MCH0REDMIK40S;"
 		echo "#       it changes the UDID too. Keep it in this file only: get-log hides it, never share it"

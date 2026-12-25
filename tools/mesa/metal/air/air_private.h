@@ -60,7 +60,15 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   /* (2026-12-21, HAKIOS_AIR_SPLIT_LOCALS=1) an AIR_PTR_SCRATCH pointer into an alloca that is a local of its own
+    * (air_to_nir.c split_locals): the uint[] its bytes are in, word (offset - local_base) / 4 on. NULL: scratch. */
+   nir_variable *local;
+   unsigned local_base;
 };
+
+/* (2026-12-21) where the addresses of the allocas that are locals of their own begin: far above any scratch (an alloca
+ * of such a local is at most 1 MiB, split_look), so that such an address is never mistaken for a place in scratch */
+#define AIR_SPLIT_BASE 0x40000000u
 
 enum air_val_kind {
    AIR_VAL_NONE,
@@ -219,10 +227,25 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool absent;            /* (2026-12-14, S2.5) left out by its function-constant predicate (fc_gate) */
    } *outputs;
+
+   /* (2026-12-14, S2.5) air_to_nir_options.specialize: the body's values the pipeline's constants decide
+    * (body_known; value -> uint64_t, or the unknown marker), and what that decided: branches and switches, selects,
+    * blocks not translated, arguments and result fields left out */
+   struct hash_table *known;
+   unsigned decided_branches, decided_selects, pruned_blocks, gated_out;
+   bool in_static_init;    /* (run_static_initializers translating one in place) */
 
    unsigned scratch_size;
    unsigned shared_size;
+
+   /* (2026-12-21, HAKIOS_AIR_SPLIT_LOCALS=1) allocas that are locals of their own (air_to_nir.c split_locals): the
+    * functions looked at, the allocas found fit (const struct air_inst *), how many were made, and the next address
+    * in their own range (AIR_SPLIT_BASE on: none of them takes scratch) */
+   struct set *split_looked, *split_fit;
+   unsigned split_made;
+   unsigned split_next;
 
    /* (11-27, HAKIOS_AIR_PTR_SLOTS=1) pointers kept in locals: the place in scratch, and where they point */
    struct air_ptr_slot {
@@ -230,6 +253,10 @@ struct air_ctx {
       struct air_ptr where;    /* .offset unused: the slot keeps it */
    } *ptr_slots;
    unsigned num_ptr_slots;
+   /* (2026-12-22, HAKIOS_AIR_PTR_SLOTS=1) a callee's offset parameter for a pointer into its caller's private memory
+    * whose offset the caller knows while translating (translate_callee): nir_def * of the load_param -> the offset,
+    * for the pointer slots' places alone (air_to_nir.c known_offset). NULL until one is made. */
+   struct hash_table *known_offsets;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
@@ -239,7 +266,21 @@ struct air_ctx {
     * once on the pipeline's function constants (air_to_nir.c fc_evaluate): the resource indices and predicates
     * VideoToolbox's transfer kernels name by a global. fc_failed: a branch the constants did not decide. */
    bool fc_evaluated, fc_failed;
-   struct air_fc_global { bool known, poisoned; uint64_t v; } *fc_globals;
+   struct air_fc_global {
+      bool known, poisoned;
+      uint64_t v;
+      /* (2026-12-14, S2.5) its bytes as the static initializers leave them, field by field (CoreAnimation's
+       * fc_fragment_shader_config struct), and which of them are known: fc_image */
+      uint8_t *img, *img_known;
+      unsigned img_size;
+      bool no_img;
+   } *fc_globals;
+   /* (2026-12-14, S2.5) the static initializers did something fc_run could not follow (a store it could not place or
+    * value), so they are translated whatever the body reads; and the body read a program-scope variable it could not
+    * decide (air_to_nir_options.specialize translates the initializers only then); where those variables end in
+    * scratch */
+   bool fc_effects_unknown, needs_static_init;
+   unsigned globals_scratch_end;
 
    /* (W10 P3.3) a module that uses simdgroup_matrix or simdgroup_async_copy is translated on METAL'S 32-LANE
     * SIMD-group (air_to_nir.c simd32_module): Apple's 8x8 matrices live two elements a lane on 32 lanes and the

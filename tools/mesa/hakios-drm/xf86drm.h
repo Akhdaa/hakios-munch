@@ -115,4 +115,15 @@ int hakios_drm_user_memory(int fd, const void *address, uint64_t size, uint32_t 
 }
 #endif
 
+/*
+ * (2026-12-22) When the GPU began and ended kernel submission `fence`, in ticks of its 19.2 MHz always-on counter
+ * (struct hakios_fence_times in iokit/Kernel/hakios.gpu.cpp): 0 and the two, or -1 when the kernel does not have them
+ * (not done yet, written over, or a kernel without the request).
+ */
+int hakios_drm_fence_times(int fd, uint32_t fence, uint64_t *start, uint64_t *end);
+/* (2026-12-22) this process's own submissions: the kernel fence of the last one (0: none yet), and the first one after
+ * `after` up to `upto` (0 and *first, or -1 when none of the last 256 is in that range) */
+uint32_t hakios_drm_last_fence(void);
+int hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first);
+
 #endif

@@ -1,8 +1,7 @@
-/* Ported from xiongnemo/hakios-alioth, revision 6ea1b8090f88. */
 /*
  * What Mesa's freedreno takes from libdrm's xf86drm.h, for a system without Linux's DRM: the
  * declarations here, the functions in hakios.drm.c, which carry the requests to the kernel's
- * GPU driver (the service HakiosGPU; iokit/Kernel/hakios.gpu.cpp) as calls of its user client.
+ * GPU driver (the service HakiosGPU; drivers/gpu/hakios.gpu.cpp) as calls of its user client.
  * tools/mk-mesa.sh puts both into Mesa's tree, where they are the "libdrm" freedreno is built
  * against. The request numbers and their structures are Linux's (Mesa's include/drm-uapi).
  */
@@ -15,6 +14,10 @@
 #include <sys/types.h>
 
 #include "drm-uapi/drm.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define DRM_NODE_PRIMARY        0
 #define DRM_NODE_RENDER         2
@@ -49,6 +52,34 @@ int drmPrimeFDToHandle(int fd, int surface, uint32_t *handle);
 int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int drmSyncobjDestroy(int fd, uint32_t handle);
 int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t count);
+/* (syncobjs kept in this process, over the kernel's fences: hakios.drm.c) */
+int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count);
+int drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t count);
+int drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled);
+int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned count, int64_t timeout_nsec, unsigned flags,
+    uint32_t *first_signaled);
+int drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t count);
+int drmSyncobjQuery2(int fd, uint32_t *handles, uint64_t *points, uint32_t count, uint32_t flags);
+int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle, uint64_t src_point, uint32_t flags);
+int drmGetNodeTypeFromFd(int fd);
+
+/* Linux's list of DRM devices, which the Vulkan runtime walks: none here (Turnip finds the one GPU itself, tu_knl.cc) */
+#define DRM_NODE_MAX            3
+#define DRM_BUS_PCI             0
+#define DRM_BUS_USB             1
+#define DRM_BUS_PLATFORM        2
+#define DRM_BUS_HOST1X          3
+typedef struct _drmDevice {
+	char **nodes;
+	int available_nodes;
+	int bustype;
+	union { void *pci, *usb, *platform, *host1x; } businfo;
+	union { void *pci, *usb, *platform, *host1x; } deviceinfo;
+} drmDevice, *drmDevicePtr;
+int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices);
+void drmFreeDevices(drmDevicePtr devices[], int count);
+int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device);
+void drmFreeDevice(drmDevicePtr *device);
 int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle);
 int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd);
 int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd);
@@ -60,7 +91,7 @@ void hakios_drm_unmap(int fd, uint32_t handle, void *address);
 
 /*
  * Not libdrm's either: what the memory of an IOSurface would be like as a buffer (the kernel's
- * request and its answer: struct hakios_surface in iokit/Kernel/hakios.gpu.cpp); 0, or -1 with
+ * request and its answer: struct hakios_surface in drivers/gpu/hakios.gpu.cpp); 0, or -1 with
  * errno. The buffer itself is made by drmPrimeFDToHandle(), which freedreno calls with its
  * table of buffers locked, so that a buffer on its way out and the same surface on its way in
  * cannot pass each other.
@@ -73,5 +104,26 @@ struct hakios_drm_surface {
 	uint32_t width, height, pixel_format, planes;   /* and what they are */
 };
 int hakios_drm_surface(int fd, struct hakios_drm_surface *surface);
+/* Not libdrm's: which IOSurface's memory is mapped at BASE in this process, told by whoever maps it (AdrenoMetal's frontend,
+ * tools/m2v), for Turnip's VK_EXT_external_memory_host, which is given only the address: its ID, 0 if nobody said. */
+void hakios_drm_host_surface(const void *base, uint64_t size, uint32_t surface);
+uint32_t hakios_drm_host_surface_at(const void *base, uint64_t size);
+/* Not libdrm's: pages of this process (whole ones) as a buffer, Linux's userptr (the kernel's request 0x7d) */
+int hakios_drm_user_memory(int fd, const void *address, uint64_t size, uint32_t *handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+/*
+ * (2026-12-22) When the GPU began and ended kernel submission `fence`, in ticks of its 19.2 MHz always-on counter
+ * (struct hakios_fence_times in iokit/Kernel/hakios.gpu.cpp): 0 and the two, or -1 when the kernel does not have them
+ * (not done yet, written over, or a kernel without the request).
+ */
+int hakios_drm_fence_times(int fd, uint32_t fence, uint64_t *start, uint64_t *end);
+/* (2026-12-22) this process's own submissions: the kernel fence of the last one (0: none yet), and the first one after
+ * `after` up to `upto` (0 and *first, or -1 when none of the last 256 is in that range) */
+uint32_t hakios_drm_last_fence(void);
+int hakios_drm_first_fence_after(uint32_t after, uint32_t upto, uint32_t *first);
 
 #endif

@@ -40,6 +40,7 @@ audio    bsd/dev/hakios.virtio_sound.c
 audio    bsd/dev/hakios.guard.c
 
 power    bsd/dev/hakios.battery.c
+power    bsd/dev/hakios.lowbatt.c
 power    iokit/Kernel/hakios.battery.cpp
 power    bsd/dev/hakios.cpufreq.c
 power    bsd/dev/hakios.sleep_census.c

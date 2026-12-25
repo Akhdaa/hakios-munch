@@ -203,6 +203,180 @@ model_uname(struct utsname *name)
 	return result;
 }
 
+/*
+ * CoreVideo's OpenGL ES texture cache, for a program with OpenGL ES of its own (app_gl): what it is asked and says,
+ * the first times, and a cache asked for without a context made for the current one. Terraria's Everyplay asserted
+ * on "CVOpenGLESTextureCacheCreate failed: -6661" (kCVReturnInvalidArgument: CoreVideo 20F66 0x1a1e83998 checks the
+ * context, the place for the answer, and that both attribute arguments are dictionaries).
+ */
+extern int CVOpenGLESTextureCacheCreate(const void *allocator, const void *cache_attributes, void *context,
+    const void *texture_attributes, void **cache) __attribute__((weak_import));
+static bool app_gl;
+
+static int
+cv_cache_create(const void *allocator, const void *cache_attributes, void *context, const void *texture_attributes,
+    void **cache)
+{
+	static unsigned told;
+	void *given = context;
+	int result;
+
+	if (app_gl && context == NULL) {
+		Class class = objc_getClass("EAGLContext");
+		void *(*last)(void) = (void *(*)(void))dlsym(RTLD_DEFAULT, "hakios_gl_app_context");
+
+		context = class ? ((void *(*)(Class, SEL))objc_msgSend)(class, sel_registerName("currentContext")) : NULL;
+		if (context == NULL && last != NULL) {
+			context = last();       /* (the one made current last: libhakios.gl.dylib's) */
+		}
+	}
+	result = CVOpenGLESTextureCacheCreate(allocator, cache_attributes, context, texture_attributes, cache);
+	if (app_gl && told++ < 6) {
+		say("CVOpenGLESTextureCacheCreate(attributes %p, context %p%s, texture attributes %p): %d\n", cache_attributes,
+		    given, given != context ? context ? ", made the current one" : ", and none is current" : "", texture_attributes,
+		    result);
+	}
+	return result;
+}
+
+/*
+ * #16 (2026-12-22): media_kit's video output (libmpv's OpenGL renderer; PiliPlus with hardware decoding) looks every
+ * gl* function up by name -- CFBundleGetBundleWithIdentifier("com.apple.opengles"), then
+ * CFBundleGetFunctionPointerForName -- and in an application with OpenGL ES of its own (app_gl) got NULL every time:
+ * "Cannot get OpenGLES function pointer!", libmpv's "not supported", and the application ended. What the two calls
+ * answer for OpenGLES's bundle is said here, the first times (only a log; in an application with app_gl, or with it
+ * wanted lazily). appgl_bundle (the default since 12-23, appgl_bundle=0: off): a bundle not found for
+ * "com.apple.opengles" is made from
+ * OpenGLES.framework's path, and a name that bundle answers NULL for is looked up in OpenGLES's own image (dlopen
+ * RTLD_NOLOAD, dlsym) -- whose gl* exports go through the table libhakios.gl.dylib puts in the thread's slot, the
+ * same functions the application's own gl* calls reach -- and, with OpenGL ES of its own loaded, then in Mesa
+ * (OSMesaGetProcAddress): the names Apple's OpenGLES never had. On this phone (12-22, PiliPlus 2.2.1) the bundle was
+ * found and answered every name but glQueryCounterEXT, glBufferStorageEXT and glBindImageTexture: iOS's OpenGL ES is
+ * 3.0, ours says 3.2 with GL_EXT_disjoint_timer_query and GL_EXT_buffer_storage, and libmpv wants what it is told.
+ */
+#define OPENGLES_DIR            "/System/Library/Frameworks/OpenGLES.framework"
+#define OSMESA                  "/redwood/lib/libOSMesa.8.dylib"
+static bool gl_lazy_wanted;             /* (below) */
+static int appgl_bundle = -1;           /* (-1: the boot-args not read yet) */
+static void *(*osmesa_proc)(const char *);
+
+static bool
+is_opengles_id(CFStringRef identifier)
+{
+	char name[64];
+
+	return identifier != NULL && CFStringGetCString(identifier, name, sizeof(name), kCFStringEncodingUTF8) &&
+	    strcasecmp(name, "com.apple.opengles") == 0;
+}
+
+static bool
+gl_bundle_fix(void)
+{
+	if (appgl_bundle < 0) {
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+
+		(void)sysctlbyname("kern.bootargs", arguments, &size, NULL, 0);
+		/* (12-23: the default -- #16's reporter saw video play with it; appgl_bundle=0 turns it off) */
+		appgl_bundle = strstr(arguments, "appgl_bundle=0") == NULL;
+	}
+	return appgl_bundle == 1;
+}
+
+static CFBundleRef
+gl_bundle_with_identifier(CFStringRef identifier)
+{
+	static unsigned told;
+	static CFBundleRef made;                /* (kept: CFBundleGetBundleWithIdentifier's answer is not owned) */
+	CFBundleRef bundle = CFBundleGetBundleWithIdentifier(identifier);
+	CFBundleRef found = bundle;
+
+	if (!(app_gl || gl_lazy_wanted) || !is_opengles_id(identifier)) {
+		return bundle;
+	}
+	if (bundle == NULL && gl_bundle_fix()) {
+		if (made == NULL) {
+			CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)OPENGLES_DIR,
+			    (CFIndex)strlen(OPENGLES_DIR), true);
+
+			if (url != NULL) {
+				made = CFBundleCreate(NULL, url);
+				CFRelease(url);
+			}
+		}
+		bundle = made;
+	}
+	if (told++ < 3) {
+		say("OpenGLES's bundle asked for by its identifier: %p%s\n", (void *)found, found != NULL ? "" :
+		    bundle != NULL ? ", NOT FOUND: made from its path (appgl_bundle)" :
+		    ", NOT FOUND (appgl_bundle=0: not made from its path)");
+	}
+	return bundle;
+}
+
+static void *
+gl_bundle_function(CFBundleRef bundle, CFStringRef name)
+{
+	static unsigned found_told, missed_told;
+	static void *opengles;
+	void *p = CFBundleGetFunctionPointerForName(bundle, name);
+	char fn[96] = "";
+
+	if (!(app_gl || gl_lazy_wanted) || (p != NULL && found_told >= 2)) {
+		return p;
+	}
+	if (name != NULL) {
+		(void)CFStringGetCString(name, fn, sizeof(fn), kCFStringEncodingUTF8);
+	}
+	if (bundle == NULL) {                   /* (what media_kit asks when the identifier found no bundle) */
+		if (missed_told++ < 8) {
+			say("a function asked of no bundle: %s -> NULL\n", fn);
+		}
+		return p;
+	}
+	if (!is_opengles_id(CFBundleGetIdentifier(bundle))) {
+		return p;
+	}
+	if (p != NULL) {
+		found_told++;
+		say("OpenGLES's bundle: %s -> %p\n", fn, p);
+		return p;
+	}
+	if (gl_bundle_fix() && fn[0] != '\0') {
+		const char *from = "OpenGLES's image";
+
+		if (opengles == NULL) {
+			opengles = dlopen(OPENGLES_DIR "/OpenGLES", RTLD_LAZY | RTLD_NOLOAD);
+		}
+		p = opengles != NULL ? dlsym(opengles, fn) : NULL;
+		/* (12-22, our phone, PiliPlus: the three NULLs were glQueryCounterEXT, glBufferStorageEXT
+		 * and glBindImageTexture -- names Apple's OpenGLES never exports: iOS says OpenGL ES 3.0,
+		 * ours 3.2 with those extensions, so libmpv wants them. Mesa's own entry points, then:
+		 * they act on the context Mesa has current on this thread, which our EAGLContext's
+		 * +setCurrentContext: made it, with the same object names) */
+		if (p == NULL && app_gl) {
+			if (osmesa_proc == NULL) {
+				void *osmesa = dlopen(OSMESA, RTLD_LAZY | RTLD_NOLOAD);
+
+				osmesa_proc = osmesa != NULL ?
+				    (void *(*)(const char *))dlsym(osmesa, "OSMesaGetProcAddress") : NULL;
+			}
+			p = osmesa_proc != NULL ? osmesa_proc(fn) : NULL;
+			from = "Mesa's own";
+		}
+		if (missed_told++ < 8) {
+			say("OpenGLES's bundle: %s -> NULL (its executable loaded: %s); appgl_bundle: %s %p\n",
+			    fn, CFBundleIsExecutableLoaded(bundle) ? "yes" : "no", from, p);
+		}
+		return p;
+	}
+	if (missed_told++ < 8) {
+		say("OpenGLES's bundle: %s -> NULL (its executable loaded: %s; appgl_bundle=0: OpenGLES's image "
+		    "and Mesa not asked)\n", fn, CFBundleIsExecutableLoaded(bundle) ? "yes" : "no");
+	}
+	return p;
+}
+
 /* (dyld's interposing: this library is inserted, DYLD_INSERT_LIBRARIES) */
 __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	const void *replacement, *original;
@@ -210,6 +384,9 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
 	{ (const void *)model_sysctlbyname, (const void *)sysctlbyname },
 	{ (const void *)model_sysctl, (const void *)sysctl },
 	{ (const void *)model_uname, (const void *)uname },
+	{ (const void *)cv_cache_create, (const void *)CVOpenGLESTextureCacheCreate },
+	{ (const void *)gl_bundle_with_identifier, (const void *)CFBundleGetBundleWithIdentifier },
+	{ (const void *)gl_bundle_function, (const void *)CFBundleGetFunctionPointerForName },
 };
 
 /*

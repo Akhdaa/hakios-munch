@@ -108,6 +108,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.version.h>
 #include <vm/vm_kern.h>
@@ -1407,7 +1408,8 @@ to_memory(vm_offset_t start, vm_size_t size)
 	settle();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+/* Ported from xiongnemo/hakios-alioth 5e4d324: cover all 3.5 GB of GPU_ADDRESSES_SIZE (1792 x 2 MB + root/L2). */
+#define SPACE_TABLES            1800
 
 struct gpu_space {
 	const char *name;
@@ -1427,7 +1429,7 @@ struct gpu_space {
 };
 
 /* A 16 KB XNU allocation supplies four 4 KB SMMU tables. */
-static uint64_t *space_spare_tables[512];
+static uint64_t *space_spare_tables[2048];
 static unsigned space_spare_count;
 
 static uint64_t *
@@ -2331,7 +2333,10 @@ step_gmu_queues(void)
  */
 #define HFI_BW_TABLE            3
 #define HFI_PERF_TABLE          4
+#define HFI_ACD_TABLE           7               /* (gpu_acd) vendor's H2F_MSG_ACD_TBL, Linux's HFI_H2F_MSG_ACD */
 #define HFI_START               10
+#define HFI_FEATURE_CTRL        11              /* (gpu_acd) a feature on or off: feature, enable, data */
+#define HFI_FEATURE_ACD         12
 #define HFI_CORE_FW_START       14
 #define HFI_GX_BW_PERF_VOTE     30
 #define HFI_PREPARE_SLUMBER     33
@@ -2351,6 +2356,11 @@ struct hfi_perf_table {
 struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
+};
+/* (gpu_acd) vendor's hfi_acd_table_cmd = Linux's a6xx_hfi_acd_table: 16 levels x a stride of at most 2 */
+struct hfi_acd_table {
+	uint32_t header, version, enable_by_level, stride, levels;
+	uint32_t data[16 * 2];
 };
 
 static uint32_t hfi_number;
@@ -2551,6 +2561,21 @@ static struct block gpu = { "gpu", 0x03d00000, 0x40000 };
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+static const struct gpu_speed *gpu_active_speeds;
+static uint32_t gpu_active_speed_count;
+
+/*
+ * (2026-12-23) For System Check (an app reads them; its gpu.supply and gpu.hangs): which table of speeds and supply
+ * levels the GMU was given -- 1 the phone's own (gpu-opp-table_v2, gpu_opp=1), 0 the old alioth table, 2 another
+ * phone's -- and how many times the GPU has hung since the boot (hakios_gpu_recover: each "THE GPU HAS HUNG", brought
+ * back or not).
+ */
+static uint32_t hakios_gpu_supply = 2, hakios_gpu_hangs;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_supply, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_gpu_supply, 0,
+    "the GPU's speeds and supply levels: 1 the phone's own (gpu_opp=1), 0 the old alioth table, 2 another phone's");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_hangs, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_gpu_hangs, 0,
+    "GPU hangs since the boot");
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -2563,7 +2588,25 @@ static uint32_t core_khz;               /* the 3D core's speed, as asked of the 
 static bool
 step_core_power(void)
 {
-	const struct gpu_speed *speeds = board->speeds;
+	/* Old SM8250 table (370-670 MHz at MIN_SVS-NOM) kept only for explicit gpu_opp=0 A/B comparisons. */
+	static const struct gpu_speed speeds_munch_old[] = {
+		{ 0, 0 }, { 370000, 48 }, { 470000, 80 }, { 570000, 144 }, { 670000, 256 }
+	};
+	/*
+	 * Based on xiongnemo/hakios-alioth b4aa38dc (hakios.adreno.c), MIT.
+	 * Boot-arg gpu_acd=1 (experiment, off by default; with gpu_opp=1): adaptive clocking levels from
+	 * qcom,gpu-pwrlevels-3 (0xa02b5ffd for 305-490 MHz, 0x802b5ffd for 525-670 MHz).
+	 */
+	static const uint32_t munch_dt_acd[] = {
+		0, 0xa02b5ffd, 0xa02b5ffd, 0xa02b5ffd, 0xa02b5ffd, 0x802b5ffd, 0x802b5ffd, 0x802b5ffd
+	};
+	static struct hfi_acd_table acd;
+	uint32_t acd_wanted = 0, opp = 1;
+	const bool is_munch = board == &board_munch;
+	const bool munch_dt = is_munch && (!PE_parse_boot_argn("gpu_opp", &opp, sizeof(opp)) || opp != 0);
+	const struct gpu_speed *speeds = is_munch && !munch_dt ? speeds_munch_old : board->speeds;
+	uint32_t speed_count = is_munch && !munch_dt ?
+	    (uint32_t)(sizeof(speeds_munch_old) / sizeof(speeds_munch_old[0])) : board->speed_count;
 	static struct hfi_perf_table perf;
 	static struct hfi_bw_table bw;
 	uint32_t core_start[2] = { 0, 0 }, start[1] = { 0 }, vote[4] = { 0, 1, 3, HFI_NO_INDEX }, granted = 0, speed = 0;
@@ -2573,9 +2616,9 @@ step_core_power(void)
 	if (!cx_ready() || !gmu_talks) {
 		return false;
 	}
-	vote[2] = board->speed_start;
-	if (board == &board_munch && PE_parse_boot_argn("gpu_level", &speed, sizeof(speed)) &&
-	    speed >= 1 && speed < board->speed_count) {
+	vote[2] = munch_dt ? board->speed_start : speed_count - 1;
+	if (is_munch && PE_parse_boot_argn("gpu_level", &speed, sizeof(speed)) &&
+	    speed >= 1 && speed < speed_count) {
 		vote[2] = speed;
 	}
 	if (!rpmh_resource("gfx.lvl", gfx, &gfx_levels) || !rpmh_resource("cx.lvl", cx, &cx_levels) ||
@@ -2583,7 +2626,9 @@ step_core_power(void)
 		printf("adreno: %u: RPMh's list lacks one of the rails\n", step);
 		return false;
 	}
-	perf.gpu_levels = MIN(board->speed_count, GPU_SPEEDS_MAX);
+	perf.gpu_levels = MIN(speed_count, GPU_SPEEDS_MAX);
+	gpu_active_speeds = speeds;
+	gpu_active_speed_count = perf.gpu_levels;
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		perf.gpu[i].khz = speeds[i].khz;
 		perf.gpu[i].acd = 0xffffffff;           /* no adaptive clocking */
@@ -2592,12 +2637,37 @@ step_core_power(void)
 			return false;
 		}
 	}
+	{
+		/*
+		 * (2026-12-23) boot-arg gpu_rail_top=N (an experiment, off): the top speed (alioth 670 MHz) at RPMh level N
+		 * instead of the table's (NOM 256, gpu_opp=1 NOM_L1 320) -- only upward, at most TURBO_L1 (416). The margin
+		 * test for Yamanote Rush's rare GPU hang (a fixed-function deadlock in identical frames, once in thousands):
+		 * if more supply at the same speed makes it go away, the cause is electrical (droop; the vendor's ACD).
+		 */
+		uint32_t top = 0, last = perf.gpu_levels - 1;
+
+		if (PE_parse_boot_argn("gpu_rail_top", &top, sizeof(top)) && top > speeds[last].level && top <= 416) {
+			if (rail_vote(top, gfx, gfx_levels, mx, mx_levels, &perf.gpu[last].vote)) {
+				printf("adreno: %u: gpu_rail_top=%u: the top speed (%u kHz) at RPMh level %u instead of %u\n", step, top,
+				    perf.gpu[last].khz, top, speeds[last].level);
+			} else {
+				printf("adreno: %u: gpu_rail_top=%u: RPMh has no such level; the table's stays\n", step, top);
+				(void)rail_vote(speeds[last].level, gfx, gfx_levels, mx, mx_levels, &perf.gpu[last].vote);
+			}
+		}
+	}
 	perf.gmu_levels = 2;
 	perf.gmu[1].khz = 200000;
 	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
 	    !rail_vote(48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {  /* "minimum SVS", the vendor's choice */
 		return false;
 	}
+	if (is_munch) {
+		printf("adreno: %u: the speeds and supply levels: %s\n", step, munch_dt ?
+		    "the phone's own (gpu_opp=1: gpu-opp-table_v2, 305-670 MHz at LOW_SVS-NOM_L1)" :
+		    "the old table (370-670 MHz at MIN_SVS-NOM; gpu_opp=1 takes the phone's own)");
+	}
+	hakios_gpu_supply = munch_dt ? 1 : is_munch ? 0 : 2;
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		printf("adreno: %u: 3D core level %u: %u kHz, rail vote %#x\n", step, i, perf.gpu[i].khz, perf.gpu[i].vote);
 	}
@@ -2632,8 +2702,37 @@ step_core_power(void)
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
-	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
-	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
+	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4)) {
+		return false;
+	}
+	if (PE_parse_boot_argn("gpu_acd", &acd_wanted, sizeof(acd_wanted)) && acd_wanted != 0) {
+		if (!munch_dt) {
+			printf("adreno: %u: gpu_acd=%u: the ACD levels are those of the phone's own table: needs gpu_opp=1; no ACD\n",
+			    step, acd_wanted);
+		} else {
+			uint32_t feature[4] = { 0, HFI_FEATURE_ACD, 1, 0 };
+
+			bzero(&acd, sizeof(acd));
+			acd.version = 1;
+			acd.stride = 1;
+			for (unsigned i = 1; i < speed_count && i < 16; i++) {
+				if (munch_dt_acd[i] != 0) {
+					acd.enable_by_level |= 1u << i;
+					acd.data[acd.levels++] = munch_dt_acd[i];
+				}
+			}
+			printf("adreno: %u: gpu_acd=1: the ACD table: levels %#x (%u of them), %#x at the lowest, %#x at the top\n", step,
+			    acd.enable_by_level, acd.levels, acd.data[0], acd.data[acd.levels - 1]);
+			if (hfi_send("the ACD table (gpu_acd=1)", HFI_ACD_TABLE, &acd.header, sizeof(acd) / 4) &&
+			    hfi_send("\"ACD on\" (gpu_acd=1)", HFI_FEATURE_CTRL, feature, 4)) {
+				printf("adreno: %u: gpu_acd=1: THE GMU TOOK THE ACD TABLE AND TURNED ACD ON (the supply's margin as "
+				    "without it: the always-on processor is not told)\n", step);
+			} else {
+				printf("adreno: %u: gpu_acd=1: the GMU did not take ACD; the core goes on without it\n", step);
+			}
+		}
+	}
+	if (!hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
 	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4)) {
 		return false;
 	}
@@ -2680,8 +2779,8 @@ step_core_power(void)
  * written. Like the GMU it reaches memory through the SMMU: stream 0, to which this gives
  * context 0, with tables of ours that hold the ring, the microcode and later what is drawn into.
  * What is written to the core's registers before its processor is started, and in what order,
- * is Linux's a6xx_gpu.c hw_init for this GPU, less what only matters once it draws (clock gating,
- * the protection of registers against user programs' commands, counters).
+ * is Linux's a6xx_gpu.c hw_init for this GPU, less what only matters once it draws (clock gating --
+ * since 12-23 with boot-arg gpu_hwcg=1 --, the protection of registers against user programs' commands, counters).
  */
 #define CORE_STREAM             0
 #define CORE_MATCH              0
@@ -2726,6 +2825,140 @@ step_core_power(void)
 #define UCHE_CLIENT_PF          GPU_WORD(0x0e19)
 #define RB_DBG_ECO_CNTL         GPU_WORD(0x8e04)
 #define PC_DBG_ECO_CNTL         GPU_WORD(0x9e00)
+#define SP_PERFCTR_SP_SEL(i)    GPU_WORD(0xae10 + (i))  /* (a6xx.xml; the countable each SP counter counts) */
+#define RBBM_PERFCTR_SP(i)      GPU_WORD(0x04a6 + 2 * (i))      /* (... and the counters, 64 bits: low word, high) */
+
+/*
+ * (2026-12-23) eight more of the shader processors' counters, 12-19, for the hang watch (gpu_hang_progress). The first
+ * phone run of counters 20-23 (w23-hangwatch, Yamanote Rush): through 30 s of standing still the shader processors
+ * stay busy every cycle with the ALUs working 0 and stalled on the VPC 0 and on the RB 0 -- no shader runs and none
+ * is held up by its outputs: waves waiting on something. What on is what these say: by default stalled on the
+ * texture unit, wave context cycles, fragment and vertex stage wave cycles, waves waiting, idle, in a long sync (sy)
+ * and at a join (a6xx.xml a6xx_sp_perfcounter_select 4, 9, 10, 12, 20, 22, 24, 26). Boot-arg gpu_hang_sp=N[,N...]:
+ * other countables (0-127, up to eight, in this order).
+ */
+static uint32_t hang_sp_sel[8] = { 4, 9, 10, 12, 20, 22, 24, 26 };
+static const char *const hang_sp_names[27] = {
+	"busy", "ALU working", "EFU working", "stalled on the VPC", "stalled on the TP", "stalled on the UCHE",
+	"stalled on the RB", "not executing", "wave contexts", "wave context cycles", "FS stage wave cycles",
+	"FS stage wave samples", "VS stage wave cycles", "VS stage wave samples", "FS stage duration", "VS stage duration",
+	"wave ctrl", "wave load", "wave emit", "wave nop", "wave wait", "wave fetch", "wave idle", "wave end",
+	"wave long sync", "wave short sync", "wave join",
+};
+
+static const uint32_t *
+gpu_hang_sp_sel(void)
+{
+	static bool read;
+
+	if (!read) {
+		char text[64];
+
+		read = true;
+		if (PE_parse_boot_arg_str("gpu_hang_sp", text, sizeof(text))) {
+			const char *p = text;
+			unsigned n = 0;
+
+			text[sizeof(text) - 1] = 0;
+			while (*p != 0 && n < 8) {
+				uint32_t v = 0, digits = 0;
+
+				while (*p >= '0' && *p <= '9') {
+					if (digits++ < 4) {
+						v = v * 10 + (uint32_t)(*p - '0');
+					}
+					p++;
+				}
+				if (digits != 0 && digits <= 3 && v < 128) {
+					hang_sp_sel[n++] = v;
+				}
+				if (*p != 0) {
+					p++;    /* (a comma, or whatever stands between) */
+				}
+			}
+			printf("adreno: gpu_hang_sp: the hang watch's SP counters 12-19 count %u %u %u %u %u %u %u %u\n",
+			    hang_sp_sel[0], hang_sp_sel[1], hang_sp_sel[2], hang_sp_sel[3], hang_sp_sel[4], hang_sp_sel[5],
+			    hang_sp_sel[6], hang_sp_sel[7]);
+		}
+	}
+	return hang_sp_sel;
+}
+
+/*
+ * (2026-12-23) Boot-arg gpu_hang_map=1 (a diagnostic, off): WHO WAITS ON WHOM. Yamanote Rush's hang (NOEP1, gpu_perf_s)
+ * leaves no shader wave at all -- the SP counters read busy and nothing else -- while RBBM_STATUS says the PC, VFD,
+ * HLSQ, VPC, SP and RB (and at times TSE, LRZ, RAS) are busy and the UCHE, TP, CCU, VBIF idle: a deadlock among the
+ * fixed-function blocks. Their own counters say which stalls on which: 48 of them, set at every start of the core
+ * (each block's PERFCTR_*_SEL slots, a6xx.xml; the countables of a6xx_perfcntrs.xml), read with the hang watch's lines
+ * (the ones that moved, since the last line) and, under gpu_perf_s, with each profile line (the same, for a baseline).
+ * Short names: "X>Y" X stalled on Y (Y does not take), "X<Y" X starved by Y (Y gives nothing).
+ */
+static const struct {
+	uint16_t select;        /* the block's PERFCTR_*_SEL(slot) */
+	uint16_t counter;       /* its RBBM_PERFCTR_*(slot): two words, low then high */
+	uint8_t countable;
+	const char *name;
+} hang_map[] = {
+	{ 0x9e34, 0x424, 0, "PC.busy" }, { 0x9e35, 0x426, 1, "PC.work" }, { 0x9e36, 0x428, 2, "PC>VFD" },
+	{ 0x9e37, 0x42a, 3, "PC>TSE" }, { 0x9e38, 0x42c, 4, "PC>VPC" }, { 0x9e39, 0x42e, 5, "PC>UCHE" },
+	{ 0x9e3a, 0x430, 12, "PC<VSC" }, { 0x9e3b, 0x432, 13, "PC<pos" },
+	{ 0xa610, 0x434, 0, "VFD.busy" }, { 0xa611, 0x436, 1, "VFD>UCHE" }, { 0xa612, 0x438, 2, "VFD>VPCalloc" },
+	{ 0xa613, 0x43a, 3, "VFD>SPinfo" }, { 0xa614, 0x43c, 4, "VFD>SPattr" }, { 0xa615, 0x43e, 5, "VFD<UCHE" },
+	{ 0xa616, 0x440, 18, "VFDP>VFD" }, { 0xa617, 0x442, 21, "VFDP<PC" },
+	/*
+	 * (10:4x, the second map) The first hang map (HWCG run) read 100 % on VFD>VPCalloc, VPC.ramfull, HLSQ>SPfs,
+	 * TSE>LRZbary, RB>HLSQ, RB<LRZtile with the SP busy and no wave: the slots that stayed 0 now ask the next
+	 * question -- does HLSQ wait for a VS/FS mode switch (DRAW_MODE_SWITCH_VSFS_SYNC), for FS programming
+	 * (FS_DATA_WAIT_PROGRAMMING), with an empty FS / VS batch; is the VPC's local memory full waiting for
+	 * interpolation to end (LM_FULL_WAIT_FOR_INTP_END), its WIT full; does the RB starve for bary planes; is LRZ
+	 * busy, stalled on the RB's bary planes.
+	 */
+	{ 0xbe10, 0x444, 0, "HLSQ.busy" }, { 0xbe11, 0x446, 20, "HLSQ.vsfs-sync" }, { 0xbe12, 0x448, 3, "HLSQ>SPfs" },
+	{ 0xbe13, 0x44a, 11, "HLSQ.fs-waitprog" }, { 0xbe14, 0x44c, 14, "HLSQ.fsbatch0" }, { 0xbe15, 0x44e, 15, "HLSQ.vsbatch0" },
+	{ 0x9604, 0x450, 24, "VPC.lmfull-intp" }, { 0x9605, 0x452, 22, "VPC.witfull" }, { 0x9606, 0x454, 4, "VPC>HLSQprim" },
+	{ 0x9607, 0x456, 5, "VPC>PC" }, { 0x9608, 0x458, 6, "VPC>SPlm" }, { 0x9609, 0x45a, 23, "VPC.ramfull" },
+	{ 0x8610, 0x466, 2, "TSE>RAS" }, { 0x8611, 0x468, 3, "TSE>LRZbary" }, { 0x8612, 0x46a, 4, "TSE>LRZz" },
+	{ 0x8613, 0x46c, 5, "TSE<PC" },
+	{ 0x8614, 0x46e, 0, "RAS.busy" }, { 0x8615, 0x470, 2, "RAS>LRZ" }, { 0x8616, 0x472, 3, "RAS<TSE" },
+	{ 0x8617, 0x474, 11, "RAS.lrzif" },
+	{ 0x8618, 0x4ea, 0, "LRZ.busy" }, { 0x8619, 0x4ec, 2, "LRZ>RB" }, { 0x861a, 0x4ee, 25, "LRZ>RBbary" },
+	{ 0x861b, 0x4f0, 4, "LRZ>VPC" },
+	{ 0x8e10, 0x4d6, 1, "RB>HLSQ" }, { 0x8e11, 0x4d8, 0, "RB.busy" }, { 0x8e12, 0x4da, 3, "RB.fifo1" },
+	{ 0x8e13, 0x4dc, 9, "RB<baryplane" }, { 0x8e14, 0x4de, 5, "RB<SP" }, { 0x8e15, 0x4e0, 6, "RB<LRZtile" },
+	{ 0x8e16, 0x4e2, 8, "RB<zplane" }, { 0x8e17, 0x4e4, 38, "RB>VPC" },
+};
+#define HANG_MAP_N              (sizeof(hang_map) / sizeof(hang_map[0]))
+static int gpu_hang_map = -1;                   /* -1: the boot-arg not read yet */
+
+static bool
+hang_map_wanted(void)
+{
+	if (gpu_hang_map < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_hang_map", &value, sizeof(value));
+		gpu_hang_map = value != 0;
+	}
+	return gpu_hang_map != 0;
+}
+
+/* (gpu_hang_map=1) the moved ones of two readings, "name delta, ..." into text; returns how many moved */
+static unsigned
+hang_map_say(const uint64_t *now, const uint64_t *before, char *text, size_t size)
+{
+	size_t at = 0;
+	unsigned moved = 0;
+
+	text[0] = 0;
+	for (unsigned i = 0; i < HANG_MAP_N && at < size; i++) {
+		if (now[i] != before[i]) {
+			at += (size_t)snprintf(text + at, size - at, "%s%s %llu", moved != 0 ? ", " : "", hang_map[i].name,
+			    now[i] - before[i]);
+			moved++;
+		}
+	}
+	return moved;
+}
 #define RBBM_SECVID_TSB_TRUSTED_BASE GPU_WORD(0xf800)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
@@ -3094,6 +3327,146 @@ ring_window(void)
 	return true;
 }
 
+/*
+ * (2026-12-23) Boot-arg gpu_hwcg=1 (off by default until phone runs say it helps): the 3D core's hardware clock gating,
+ * as Linux's a6xx_hw_init sets it for this GPU -- a6xx_set_hwcg(gpu, true) with the a650_hwcg table of Linux v6.6
+ * a6xx_gpu.c (offsets: Mesa's a6xx.xml; the same 49 values in FFT-infra/UniXNU-alioth's GpuProbe.cpp): the shader
+ * processors' clock stopped (the GMU's GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL bit 0), the table, that clock back, then
+ * RBBM_CLOCK_CNTL = 0x8aa8aa82 (Linux's clock_cntl_on for all but the A630 / A610 / A702). Until now this driver left
+ * every one of them as the core's reset leaves them: RBBM_CLOCK_CNTL reads 0 at step 17 -- no gating, every clock
+ * running, which is what Linux sets only around its crash dumps (a6xx_set_hwcg(false)). Why it may matter: Yamanote
+ * Rush's GPU hangs (12-18 on) leave the fixed-function blocks busy with no shader wave at all (gpu_perf_s, 12-23),
+ * and they came oftener at 670 MHz than at 370; the gated configuration is the one the vendor's hardware runs.
+ */
+#define GMU_GX_SPTPRAC_CLOCK_CONTROL GMU_WORD(0x0080)
+#define RBBM_CLOCK_CNTL_ON      0x8aa8aa82u
+static const uint32_t a650_hwcg[][2] = {
+	{ 0x00b0, 0x02222222 }, { 0x00b4, 0x02222220 }, { 0x00b8, 0x00000080 }, { 0x00bc, 0x0000f3cf },  /* SP0 */
+	{ 0x00c0, 0x02222222 }, { 0x00c4, 0x22222222 }, { 0x00c8, 0x22222222 }, { 0x00cc, 0x00022222 },  /* TP0 CNTL..4 */
+	{ 0x00d0, 0x11111111 }, { 0x00d4, 0x11111111 }, { 0x00d8, 0x11111111 }, { 0x00dc, 0x00011111 },  /* TP0 DELAY..4 */
+	{ 0x00e0, 0x77777777 }, { 0x00e4, 0x77777777 }, { 0x00e8, 0x77777777 }, { 0x00ec, 0x00077777 },  /* TP0 HYST..4 */
+	{ 0x00f0, 0x22222222 }, { 0x00f4, 0x01002222 }, { 0x00f8, 0x00002220 }, { 0x0100, 0x00040f00 },  /* RB0, CCU0 */
+	{ 0x0104, 0x25222022 }, { 0x0105, 0x00005555 }, { 0x0106, 0x00000011 }, { 0x0107, 0x00445044 },  /* RAC */
+	{ 0x0108, 0x04222222 }, { 0x0111, 0x00002222 }, { 0x0114, 0x00222222 }, { 0x0117, 0x00000002 },  /* TSE_RAS_RBBM, VFD, GPC, HLSQ_2 */
+	{ 0x011b, 0x00002222 }, { 0x0109, 0x00004000 }, { 0x0112, 0x00002222 }, { 0x0115, 0x00000200 },  /* HLSQ; delays */
+	{ 0x011c, 0x00000000 }, { 0x010a, 0x00000000 }, { 0x0113, 0x00000000 }, { 0x0116, 0x04104004 },  /* delay HLSQ; hysts */
+	{ 0x011d, 0x00000000 }, { 0x0120, 0x00000222 }, { 0x0121, 0x00000111 }, { 0x0122, 0x00000777 },  /* hyst HLSQ; TEX_FCHE */
+	{ 0x010b, 0x22222222 }, { 0x0110, 0x00000004 }, { 0x010f, 0x00000002 }, { 0x0533, 0x00000182 },  /* UCHE; ISDB_CNT */
+	{ 0x0044, 0x00000000 }, { 0x0042, 0x00000000 }, { 0x0118, 0x00000222 }, { 0x0119, 0x00000111 },  /* RAC_THRESHOLD, SP_HYST; GMU_GX */
+	{ 0x011a, 0x00000555 },
+};
+static int gpu_hwcg = -1;                       /* -1: the boot-arg not read yet */
+
+static void
+core_clock_gating(void)
+{
+	uint32_t sptprac;
+	bool was = quiet;
+
+	if (gpu_hwcg < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_hwcg", &value, sizeof(value));
+		gpu_hwcg = value != 0;
+	}
+	if (!gpu_hwcg) {
+		return;
+	}
+	if (board->gpu_id != 650) {
+		printf("adreno: %u: gpu_hwcg=1: the table is the A650's; this GPU's is not here, gating stays off\n", step);
+		return;
+	}
+	sptprac = get(&gmu, "gx_sptprac_clock_control", GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	put(&gmu, "gx_sptprac_clock_control: the shader processors' clock stopped", GMU_GX_SPTPRAC_CLOCK_CONTROL,
+	    sptprac & ~1u);
+	quiet = true;
+	for (unsigned i = 0; i < sizeof(a650_hwcg) / sizeof(a650_hwcg[0]); i++) {
+		put(&gpu, "hwcg", GPU_WORD(a650_hwcg[i][0]), a650_hwcg[i][1]);
+	}
+	quiet = was;
+	sptprac = get(&gmu, "gx_sptprac_clock_control", GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	put(&gmu, "gx_sptprac_clock_control: the shader processors' clock back", GMU_GX_SPTPRAC_CLOCK_CONTROL,
+	    sptprac | 1u);
+	put(&gpu, "rbbm_clock_cntl: gating on", RBBM_CLOCK_CNTL, RBBM_CLOCK_CNTL_ON);
+	printf("adreno: %u: gpu_hwcg=1: hardware clock gating on as Linux sets it (%u registers of a650_hwcg; "
+	    "rbbm_clock_cntl now %#x, rbbm_clock_cntl_sp0 %#x)\n", step, (unsigned)(sizeof(a650_hwcg) / sizeof(a650_hwcg[0])),
+	    rd(gpu.base + RBBM_CLOCK_CNTL), rd(gpu.base + GPU_WORD(0x00b0)));
+}
+
+/*
+ * (2026-12-23) Boot-arg gpu_reg=OFF:VALUE[,OFF:VALUE...] (an experiment, nothing by default): up to 8 of the 3D
+ * core's registers (OFF in a6xx.xml's words, hex or decimal, below 0x10000) written last at every start of the core.
+ * For trying the values of registers only the kernel writes (PC_DBG_ECO_CNTL 0x9e00 and its prim-FIFO threshold, ...)
+ * without a new kernel; Mesa's restore IB rewrites the ones it owns at every submission, so those do not stick.
+ */
+static uint32_t
+reg_number(const char **at)
+{
+	const char *p = *at;
+	uint32_t v = 0, base = 10;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		base = 16;
+		p += 2;
+	}
+	for (;; p++) {
+		uint32_t d;
+
+		if (*p >= '0' && *p <= '9') {
+			d = (uint32_t)(*p - '0');
+		} else if (base == 16 && *p >= 'a' && *p <= 'f') {
+			d = (uint32_t)(*p - 'a' + 10);
+		} else if (base == 16 && *p >= 'A' && *p <= 'F') {
+			d = (uint32_t)(*p - 'A' + 10);
+		} else {
+			break;
+		}
+		v = v * base + d;
+	}
+	*at = p;
+	return v;
+}
+
+static void
+core_reg_overrides(void)
+{
+	char text[160];
+	const char *p = text;
+	unsigned n = 0;
+
+	if (!PE_parse_boot_arg_str("gpu_reg", text, sizeof(text))) {
+		return;
+	}
+	text[sizeof(text) - 1] = 0;
+	while (*p != 0 && n < 8) {
+		const char *was = p;
+		uint32_t off = reg_number(&p), value;
+
+		if (p == was || *p != ':') {
+			printf("adreno: %u: gpu_reg: cannot read \"%s\"; stopped\n", step, was);
+			return;
+		}
+		p++;
+		value = reg_number(&p);
+		if (off == 0 || off >= 0x10000) {
+			printf("adreno: %u: gpu_reg: %#x is not a 3D core register; left out\n", step, off);
+		} else {
+			uint32_t before = rd(gpu.base + GPU_WORD(off));
+
+			put(&gpu, "gpu_reg", GPU_WORD(off), value);
+			printf("adreno: %u: gpu_reg: register %#x was %#x, now %#x (reads %#x)\n", step, off, before, value,
+			    rd(gpu.base + GPU_WORD(off)));
+			n++;
+		}
+		while (*p != 0 && *p != ',') {
+			p++;
+		}
+		if (*p == ',') {
+			p++;
+		}
+	}
+}
+
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 /*
@@ -3160,6 +3533,7 @@ step_core_start(void)
 	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
 		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
 	}
+	core_clock_gating();    /* (boot-arg gpu_hwcg=1; Linux's place for a6xx_set_hwcg) */
 	for (unsigned i = 0; i < 4; i++) {
 		put(&gbif, "qsb_side", GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
 	}
@@ -3205,6 +3579,33 @@ step_core_start(void)
 	}
 	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
+	/* (2026-12-23) the shader processors' counters 20-23, which the hang watch reads (hakios_gpu_hung): busy, ALU
+	 * working, stalled on the VPC, stalled on the RB (a6xx.xml PERF_SP_* 0, 1, 3, 6) */
+	put(&gpu, "sp_perfctr_sp_sel 20: busy", SP_PERFCTR_SP_SEL(20), 0);
+	put(&gpu, "sp_perfctr_sp_sel 21: alu working", SP_PERFCTR_SP_SEL(21), 1);
+	put(&gpu, "sp_perfctr_sp_sel 22: stalled on the vpc", SP_PERFCTR_SP_SEL(22), 3);
+	put(&gpu, "sp_perfctr_sp_sel 23: stalled on the rb", SP_PERFCTR_SP_SEL(23), 6);
+	{
+		/* (2026-12-23) and 12-19, what the waves wait on (gpu_hang_sp_sel; boot-arg gpu_hang_sp=N[,N...]) */
+		const uint32_t *sel = gpu_hang_sp_sel();
+
+		for (unsigned i = 0; i < 8; i++) {
+			put(&gpu, "sp_perfctr_sp_sel 12-19: the hang watch's", SP_PERFCTR_SP_SEL(12 + i), sel[i]);
+		}
+	}
+	if (hang_map_wanted()) {
+		/* (2026-12-23, gpu_hang_map=1) the fixed-function blocks' counters: who waits on whom */
+		bool was = quiet;
+
+		quiet = true;
+		for (unsigned i = 0; i < HANG_MAP_N; i++) {
+			put(&gpu, "the hang map's", GPU_WORD(hang_map[i].select), hang_map[i].countable);
+		}
+		quiet = was;
+		printf("adreno: %u: gpu_hang_map=1: %u counters of the PC, VFD, HLSQ, VPC, TSE, RAS, LRZ and RB set (pc_perfctr_pc_sel "
+		    "0 reads %#x)\n", step, (unsigned)HANG_MAP_N, rd(gpu.base + GPU_WORD(hang_map[0].select)));
+	}
+	core_reg_overrides();   /* (boot-arg gpu_reg=OFF:VALUE[,...], an experiment's register values; last, so they stand) */
 	/*
 	 * adreno_blind=1: the command processor is started with its microcode at an address where
 	 * nothing is. All it can do then is ask the SMMU for it, and the SMMU's record of the refusal
@@ -4254,6 +4655,7 @@ static uint32_t gpugov, gov_up = 80, gov_down = 30, gov_down_ms = 150, gov_touch
 #define GPU_GOV_NAP_MS          1000
 /* gpugov_idle=1 uses submission and hardware-input wakes at the lowest level. */
 static uint32_t gov_idle_on, gov_looks, gov_naps, gov_nap_submits, gov_nap_touches, gov_submissions;
+static uint32_t gov_pending_on = 1, gov_pending_full;
 static bool gov_running;
 static uint32_t gov_votes, gov_refused;
 static uint64_t gov_level_us[GPU_SPEEDS_MAX], gpu_busy_total;
@@ -4289,8 +4691,11 @@ dcvs_resumed(void)
 	if (!dcvs_enabled) {
 		return;
 	}
-	for (unsigned i = 1; i < board->speed_count; i++) {
-		if (board->speeds[i].khz == core_khz) {
+	const struct gpu_speed *speeds = gpu_active_speeds != NULL ? gpu_active_speeds : board->speeds;
+	uint32_t scount = gpu_active_speed_count != 0 ? gpu_active_speed_count : board->speed_count;
+
+	for (unsigned i = 1; i < scount; i++) {
+		if (speeds[i].khz == core_khz) {
 			dcvs_index = i;
 			break;
 		}
@@ -4314,7 +4719,7 @@ dcvs_vote(uint32_t index)
 	hfi_quiet = false;
 	if (done) {
 		dcvs_index = index;
-		core_khz = board->speeds[index].khz;
+		core_khz = dcvs_khz[index];
 		dcvs_changes++;
 	}
 	return done;
@@ -4434,7 +4839,7 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 	printf("adreno: gpugov: the GPU's speed follows its load: every %u ms, %s from %u%% busy, down after %u ms "
 	    "under %u%%, the lowest after %u ms with nothing to do, the top for %u ms after a touch; levels", DCVS_EVERY_MS,
 	    gov_jump ? "the top" : "a level up", gov_up, gov_down_ms, gov_down, GPU_GOV_IDLE_MS, gov_touch_ms);
-	for (uint32_t i = 1; i < board->speed_count; i++) {
+	for (uint32_t i = 1; i <= dcvs_high; i++) {
 		printf(" %u", dcvs_khz[i] / 1000);
 	}
 	if (!HakiosGPUGovernorLock(NULL)) {
@@ -4517,8 +4922,15 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		busy_ns = (busy_now - busy_then) * 10000 / 192;        /* (19.2 ticks of the core's counter a microsecond) */
 		pct = span_ns ? (uint32_t)MIN(100, 100 * busy_ns / span_ns) : 0;
 		gov_level_us[dcvs_index] += span_ns / 1000;
-		if (fence_now != fence_then || !hakios_gpu_done(fence_now)) {
+		if (fence_now != fence_then) {
 			idle_since = now;
+		}
+		if (gov_pending_on && !hakios_gpu_done(fence_now)) {
+			idle_since = now;
+			if (!hakios_gpu_done(fence_then) && pct < 100) {
+				pct = 100;
+				gov_pending_full++;
+			}
 		}
 		input_at = hakios_input_activity();
 		if (touch_window != 0 && input_at != 0 && (input_at >= now || now - input_at < touch_window)) {
@@ -4600,6 +5012,12 @@ gpu_gov_start(void)
 	PE_parse_boot_argn("gpugov_jump", &gov_jump, sizeof(gov_jump));
 	PE_parse_boot_argn("gpugov_idle", &gov_idle_on, sizeof(gov_idle_on));
 	gov_idle_on = gov_idle_on == 1;
+	gov_pending_on = 1;
+	PE_parse_boot_argn("gpugov_pending", &gov_pending_on, sizeof(gov_pending_on));
+	gov_pending_on = gov_pending_on != 0;
+	printf("adreno: gpugov: gpugov_pending=%u: %s\n", gov_pending_on,
+	    gov_pending_on ? "the lowest level only with nothing outstanding, and a look through which a submission "
+	    "stayed outstanding counts as busy" : "outstanding work not counted, as before 2026-12-23");
 	if (gov_idle_on) {
 		printf("adreno: gpugov: gpugov_idle=1: at its lowest level, nothing submitted for %u ms and no touch for %u ms, "
 		    "the governor waits for the next submission or a finger (%u ms at most) instead of looking every %u ms\n",
@@ -4618,7 +5036,9 @@ gpu_gov_start(void)
 static void
 dcvs_start(void)
 {
-	uint32_t on = board->speed_count > 2;
+	const struct gpu_speed *speeds = gpu_active_speeds != NULL ? gpu_active_speeds : board->speeds;
+	uint32_t scount = gpu_active_speed_count != 0 ? gpu_active_speed_count : board->speed_count;
+	uint32_t on = scount > 2;
 	thread_t thread;
 
 	PE_parse_boot_argn("gpu_dcvs", &on, sizeof(on));
@@ -4627,10 +5047,10 @@ dcvs_start(void)
 		return;
 	}
 	PE_parse_boot_argn("fb_stats", &dcvs_stats, sizeof(dcvs_stats));
-	dcvs_index = board->speed_start;
-	dcvs_high = board->speed_count - 1;
+	dcvs_high = scount - 1;
+	dcvs_index = MIN(board->speed_start, dcvs_high);
 	for (uint32_t i = 0; i <= dcvs_high; i++) {
-		dcvs_khz[i] = board->speeds[i].khz;
+		dcvs_khz[i] = speeds[i].khz;
 	}
 	if (hakios_soc_is("sm8250")) {
 		uint32_t floor_mhz = 0;
@@ -4935,6 +5355,43 @@ space_load(struct gpu_space *to)
 	return true;
 }
 
+/*
+ * (2026-12-23) Boot-arg gpu_switch_wait=0: the old way of space_switch() below. A switch to another client's tables
+ * waits for the core to finish everything before it; it used to give up after 500 ms, and the submission that wanted
+ * the switch was then not given to the core at all (fence 0: "no other client's space for it", hakios.gpu.cpp's "the
+ * ring is full") -- its work never done, so never drawn, and the client's waits for it ran out. Half a second of work
+ * queued is not a hung GPU: System Check's long metal.stress (8 layers of a dense mesh, ~210 ms of GPU each, 3 in
+ * flight) had the core at it 500 ms when the render server's submission came, 274 s in, and four of its command
+ * buffers then failed ("the GPU did not finish the work within two seconds"; kern.hakios.gpu_hangs 0). By default
+ * the switch now waits as long as the core moves, and gives up only once the hang watch would call it hung
+ * (hakios_gpu_hung(): standing still gpu_hang_s, 2 s by default; the watch brings it back once the lock is free), or
+ * after 30 s in all. A submission not given to the core is counted (kern.hakios.gpu_dropped, for System Check).
+ */
+bool hakios_gpu_hung(void);
+static int gpu_switch_wait = -1;                /* -1: the boot-arg not read yet */
+
+static bool
+gpu_switch_waits(void)
+{
+	if (gpu_switch_wait < 0) {
+		uint32_t value = 1;
+
+		PE_parse_boot_argn("gpu_switch_wait", &value, sizeof(value));
+		gpu_switch_wait = value != 0;
+		if (!gpu_switch_wait) {
+			printf("adreno: gpu_switch_wait=0: a switch to another client's space gives up after 500 ms, and its "
+			    "submission is not done (the old way)\n");
+		}
+	}
+	return gpu_switch_wait != 0;
+}
+
+/* (2026-12-23) clients' submissions the kernel did not give to the core since the boot (hakios_gpu_submit_in: fence 0) */
+static uint32_t hakios_gpu_dropped;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_gpu_dropped, 0,
+    "GPU submissions not given to the GPU since the boot");
+static uint32_t gpu_switch_waited_long;         /* (switches that waited over 500 ms and then went ahead) */
+
 /* The 3D core's context translates through `to` from now on; false: the core did not become idle (nothing changed). */
 static bool
 gpu_space_reset(void)
@@ -4945,7 +5402,8 @@ gpu_space_reset(void)
 static bool
 space_switch(struct gpu_space *to)
 {
-	uint32_t waited = 0;
+	uint32_t waited = 0;            /* (in 100 us) */
+	bool hung = false;
 
 	if (!gpu_space_sync_failed && to == (gpu_space_now != NULL ? gpu_space_now : &core_space)) {
 		return true;
@@ -4954,10 +5412,24 @@ space_switch(struct gpu_space *to)
 		sleep_us(100);
 		waited++;
 	}
+	if (!hakios_gpu_done(gpu_fence) && gpu_switch_waits()) {
+		/* (gpu_switch_wait: on while the core moves; the hang watch's look every 10 ms -- it says nothing until 1 s) */
+		while (!hakios_gpu_done(gpu_fence) && waited < 300000) {
+			if (waited % 100 == 0 && (hung = hakios_gpu_hung())) {
+				break;
+			}
+			sleep_us(100);
+			waited++;
+		}
+		if (hakios_gpu_done(gpu_fence) && gpu_switch_waited_long++ < 8) {
+			printf("adreno: gpu: the core had work for %u ms before another client's space: waited for it "
+			    "(gpu_switch_wait)\n", waited / 10);
+		}
+	}
 	if (!hakios_gpu_done(gpu_fence)) {
 		if (gpu_space_refused++ < 8) {
-			printf("adreno: gpu: the core is still at submission %u after 500 ms: no other client's space for it\n",
-			    gpu_fence);
+			printf("adreno: gpu: the core is still at submission %u after %u ms%s: no other client's space for it\n",
+			    gpu_fence, waited / 10, hung ? ", standing still (the hang watch's)" : "");
 		}
 		return false;
 	}
@@ -5002,6 +5474,10 @@ ring_switch(struct gpu_space *to)
 	}
 }
 
+/* (gpu_hang_forgive) the client last forgiven, and when: a second hang of its within a minute is not forgiven */
+static struct gpu_space *gpu_forgiven_space;
+static uint64_t gpu_forgiven_at;
+
 void
 hakios_gpu_space_free(void *opaque)
 {
@@ -5009,6 +5485,9 @@ hakios_gpu_space_free(void *opaque)
 
 	if (space == NULL) {
 		return;
+	}
+	if (gpu_forgiven_space == space) {
+		gpu_forgiven_space = NULL;
 	}
 	if ((gpu_space_now == space || gpu_space_sync_failed) && gpu_kept && !space_switch(&core_space)) {
 		/* (the core is still in it: its tables stay, for good) */
@@ -5085,9 +5564,22 @@ hakios_gpu_unmap_in(void *space, uint64_t address, uint64_t size)
 
 static uint32_t gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_t *words, uint32_t count);
 
+static uint32_t submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_t count);
+
 /* hakios_gpu_submit() in a client's space (NULL: the shared one): 0, as there, when it cannot be given to the core */
 uint32_t
 hakios_gpu_submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_t count)
+{
+	uint32_t fence = submit_in(space, addresses, words, count);
+
+	if (fence == 0 && gpu_kept) {
+		hakios_gpu_dropped++;           /* (kern.hakios.gpu_dropped; not once the GPU is given back at the end) */
+	}
+	return fence;
+}
+
+static uint32_t
+submit_in(void *space, const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
 	struct gpu_space *to = space != NULL ? space : &core_space;
 
@@ -5188,6 +5680,33 @@ gpu_times(void)
 			gpu_timed_count++;
 		}
 	}
+}
+
+/*
+ * (2026-12-22) When the core began and ended submission `fence`, in ticks of its 19.2 MHz always-on counter (ring_time,
+ * both ends of every submission; the end after the pipeline is idle with gpu_exact=1, the default): for the Metal
+ * driver's GPUStartTime / GPUEndTime, through HakiosGPU's kHakiosFenceTimes. False when that submission is not done
+ * yet, when its slot may have been taken by a later one (GPU_TIMES slots: one started GPU_TIMES on means the ones in
+ * between are done, so a margin of two is kept), or when the two times are not in order. Only reads.
+ */
+bool
+hakios_gpu_fence_times(uint32_t fence, uint64_t *start, uint64_t *end)
+{
+	volatile uint64_t *times;
+	uint32_t done, slot = fence % GPU_TIMES;
+
+	if (core_scratch.memory == 0 || fence == 0) {
+		return false;
+	}
+	times = (volatile uint64_t *)(core_scratch.memory + GPU_TIMES_AT);
+	to_memory(core_scratch.memory, 4096);
+	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	if ((int32_t)(done - fence) < 0 || done - fence >= GPU_TIMES - 2) {
+		return false;
+	}
+	*start = times[2 * slot];
+	*end = times[2 * slot + 1];
+	return *end > *start;
 }
 
 /*
@@ -5316,9 +5835,251 @@ void hakios_gpu_test_hang(void);
 static uint32_t gpu_recoveries;
 static struct { uint32_t after, upto; } gpu_failed[64];
 static unsigned gpu_failed_count;
+
+/*
+ * (2026-12-23) boot-arg gpu_hang_forgive (on by default since 2026-12-24; gpu_hang_forgive=0 refuses the client at
+ * its first hang): THE CLIENT WHOSE WORK HUNG THE GPU GOES ON after it is brought back -- only the submissions that
+ * were lost fail -- at most once a minute per client (a second hang within a minute is refused).
+ */
+static bool
+gpu_hang_forgive(void)
+{
+	static int forgive = -1;
+
+	if (forgive < 0) {
+		uint32_t value = 1;
+
+		PE_parse_boot_argn("gpu_hang_forgive", &value, sizeof(value));
+		forgive = value != 0;
+	}
+	return forgive != 0;
+}
 static uint64_t gpu_recovered_at[3];
 static uint32_t hang_seen[4];
 static uint64_t hang_still_since;
+
+/*
+ * (2026-12-23) boot-arg gpu_hang_s=N (1-120; 2 by default): how long the core may stand still -- the fence, the ring's
+ * read pointer and its place in the first command buffer unmoved -- before it is called hung. Yamanote Rush's hang
+ * stops the core inside one draw command buffer (the second level, which the watch does not follow) with the shader
+ * processors, HLSQ, VPC, VFD, the rasteriser and the RB busy and nothing waiting on memory: a draw that never ends, or
+ * one that takes seconds? With N above 2 the watch waits longer, and once the core has stood still a second it says
+ * every second where it is and what the shader processors did meanwhile (their counters 20-23, step_core_start):
+ * cycles busy, with the ALUs working, stalled on the VPC, stalled on the RB. ALU cycles going on = shaders still
+ * running (a long loop); none = a deadlock. Those lines come whatever N is.
+ */
+static uint32_t
+gpu_hang_window_s(void)
+{
+	static uint32_t seconds;
+
+	if (seconds == 0) {
+		uint32_t value = 2;
+
+		PE_parse_boot_argn("gpu_hang_s", &value, sizeof(value));
+		seconds = value < 1 ? 1 : value > 120 ? 120 : value;
+		if (seconds != 2) {
+			printf("adreno: gpu_hang_s=%u: the GPU is called hung after %u s standing still (2 by default)\n", seconds,
+			    seconds);
+		}
+	}
+	return seconds;
+}
+
+static uint64_t hang_said_at;           /* (when the last "standing still" line was said) */
+static uint64_t hang_counted[12];       /* (the SP counters 20-23, then 12-19, at the last line) */
+static uint64_t hang_map_counted[HANG_MAP_N], perf_map_counted[HANG_MAP_N];    /* (gpu_hang_map=1, at the last lines) */
+
+static void
+hang_map_read(uint64_t *counted)
+{
+	for (unsigned i = 0; i < HANG_MAP_N; i++) {
+		uint32_t at = GPU_WORD(hang_map[i].counter);
+
+		counted[i] = (uint64_t)rd(gpu.base + at + 4) << 32 | rd(gpu.base + at);
+	}
+}
+
+/* (gpu_hang_map=1) one or two lines of the blocks' counters that moved since before[] */
+static void
+hang_map_line(const char *head, const uint64_t *now, const uint64_t *before)
+{
+	static char text[2400];                 /* (both callers hold gpu_gov_mtx) */
+	unsigned moved = hang_map_say(now, before, text, sizeof(text));
+	char *part = text;
+
+	if (moved == 0) {
+		printf("adreno: %s: none of the %u block counters moved\n", head, (unsigned)HANG_MAP_N);
+		return;
+	}
+	/*
+	 * (long printf lines get cut -- the first map's lines lost everything past ~400 bytes: pieces of at most ~280
+	 * characters of counters, split after a comma, ~350 with the head)
+	 */
+	for (unsigned piece = 0; *part != 0 && piece < 12; piece++) {
+		char *cut = strlen(part) > 280 ? strchr(part + 240, ',') : NULL;
+
+		if (cut != NULL) {
+			*cut = 0;
+		}
+		if (piece == 0) {
+			printf("adreno: %s (%u of %u moved): %s%s\n", head, moved, (unsigned)HANG_MAP_N, part, cut != NULL ? "," : "");
+		} else {
+			printf("adreno: %s ...%s%s\n", head, part, cut != NULL ? "," : "");
+		}
+		if (cut == NULL) {
+			break;
+		}
+		part = cut + 1;
+	}
+}
+
+static void
+gpu_hang_progress(uint64_t now)
+{
+	uint64_t second, ns, counted[12];
+
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	if (now - hang_still_since < second || (hang_said_at > hang_still_since && now - hang_said_at < second)) {
+		return;
+	}
+	for (unsigned i = 0; i < 12; i++) {
+		unsigned c = i < 4 ? 20 + i : 12 + (i - 4);
+
+		counted[i] = (uint64_t)rd(gpu.base + RBBM_PERFCTR_SP(c) + 4) << 32 | rd(gpu.base + RBBM_PERFCTR_SP(c));
+	}
+	absolutetime_to_nanoseconds(now - hang_still_since, &ns);
+	if (hang_said_at > hang_still_since) {
+		printf("adreno: gpu: standing still %llu ms: status %#x, first command buffer %u words to go, second at %#llx, %u to "
+		    "go; the shader processors since the last line: busy %llu cycles, ALUs working %llu, stalled on the VPC %llu, "
+		    "on the RB %llu\n", ns / NSEC_PER_MSEC, rd(gpu.base + RBBM_STATUS), rd(gpu.base + CP_IB1_REM_SIZE),
+		    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE),
+		    counted[0] - hang_counted[0], counted[1] - hang_counted[1], counted[2] - hang_counted[2],
+		    counted[3] - hang_counted[3]);
+		/* (2026-12-23) counters 12-19: what the waves wait on (gpu_hang_sp_sel) */
+		char more[400];
+		size_t at = 0;
+
+		more[0] = 0;
+		for (unsigned i = 0; i < 8 && at < sizeof(more); i++) {
+			uint32_t sel = hang_sp_sel[i];
+			char other[24];
+
+			if (sel >= 27) {
+				snprintf(other, sizeof(other), "countable %u", sel);
+			}
+			at += (size_t)snprintf(more + at, sizeof(more) - at, "%s%s %llu", i != 0 ? ", " : "",
+			    sel < 27 ? hang_sp_names[sel] : other, counted[4 + i] - hang_counted[4 + i]);
+		}
+		printf("adreno: gpu:   and since the last line: %s\n", more);
+		if (hang_map_wanted()) {
+			static uint64_t map[HANG_MAP_N];
+
+			hang_map_read(map);
+			hang_map_line("gpu:   the blocks since the last line", map, hang_map_counted);
+			memcpy(hang_map_counted, map, sizeof(hang_map_counted));
+		}
+	} else {
+		if (hang_map_wanted()) {
+			hang_map_read(hang_map_counted);
+			/* (RBBM_STATUS1-3, a6xx.xml 0x211-0x213; 3's bit 24: the SMMU stalled on a fault) */
+			printf("adreno: gpu_hang_map=1: rbbm_status1 %#x, status2 %#x, status3 %#x\n", rd(gpu.base + GPU_WORD(0x0211)),
+			    rd(gpu.base + GPU_WORD(0x0212)), rd(gpu.base + GPU_WORD(0x0213)));
+		}
+		printf("adreno: gpu: standing still %llu ms: status %#x, first command buffer %u words to go, second at %#llx, %u to "
+		    "go (the shader processors' counts follow each second)\n", ns / NSEC_PER_MSEC, rd(gpu.base + RBBM_STATUS),
+		    rd(gpu.base + CP_IB1_REM_SIZE), (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE),
+		    rd(gpu.base + CP_IB2_REM_SIZE));
+	}
+	memcpy(hang_counted, counted, sizeof(hang_counted));
+	hang_said_at = now;
+}
+
+/*
+ * (2026-12-23) boot-arg gpu_perf_s=N (1-60; off by default): A PROFILE OF THE SHADER PROCESSORS. Every N s while the
+ * core has work, the twelve SP counters the hang watch reads -- 20-23: cycles busy, with the ALUs working, stalled on
+ * the VPC, on the RB; 12-19: gpu_hang_sp= (by default stalled on the TP, wave context cycles, FS / VS stage wave
+ * cycles, waves waiting / idle / in a long sync / at a join) -- since the last line, with the time and the core's
+ * speed. Yamanote Rush's scene pass took as long with 16 % fewer fragment-shader instructions (ZALL, 12-23): what do
+ * its shaders spend their cycles on? A line after the counters went back (the core started again) is left out.
+ */
+static uint32_t
+gpu_perf_window_s(void)
+{
+	static uint32_t seconds = UINT32_MAX;
+
+	if (seconds == UINT32_MAX) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_perf_s", &value, sizeof(value));
+		seconds = value > 60 ? 60 : value;
+		if (seconds != 0) {
+			printf("adreno: gpu_perf_s=%u: the shader processors' counters every %u s while the GPU has work\n", seconds,
+			    seconds);
+		}
+	}
+	return seconds;
+}
+
+static uint64_t perf_said_at;
+static uint64_t perf_counted[12];       /* (the SP counters 20-23, then 12-19, at the last line) */
+
+static void
+gpu_perf_line(uint64_t now)
+{
+	uint32_t n = gpu_perf_window_s();
+	uint64_t window, ns, counted[12];
+	bool back = false;
+
+	if (n == 0) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t)n * NSEC_PER_SEC, &window);
+	if (perf_said_at != 0 && now - perf_said_at < window) {
+		return;
+	}
+	for (unsigned i = 0; i < 12; i++) {
+		unsigned c = i < 4 ? 20 + i : 12 + (i - 4);
+
+		counted[i] = (uint64_t)rd(gpu.base + RBBM_PERFCTR_SP(c) + 4) << 32 | rd(gpu.base + RBBM_PERFCTR_SP(c));
+		back = back || counted[i] < perf_counted[i];
+	}
+	if (perf_said_at != 0 && !back) {
+		char more[400];
+		size_t at = 0;
+
+		absolutetime_to_nanoseconds(now - perf_said_at, &ns);
+		more[0] = 0;
+		for (unsigned i = 0; i < 8 && at < sizeof(more); i++) {
+			uint32_t sel = hang_sp_sel[i];
+			char other[24];
+
+			if (sel >= 27) {
+				snprintf(other, sizeof(other), "countable %u", sel);
+			}
+			at += (size_t)snprintf(more + at, sizeof(more) - at, "%s%s %llu", i != 0 ? ", " : "",
+			    sel < 27 ? hang_sp_names[sel] : other, counted[4 + i] - perf_counted[4 + i]);
+		}
+		printf("adreno: gpu perf: %llu ms at %u MHz: busy %llu cycles, ALUs working %llu, stalled on the VPC %llu, on the "
+		    "RB %llu; %s\n", ns / NSEC_PER_MSEC, core_khz / 1000, counted[0] - perf_counted[0],
+		    counted[1] - perf_counted[1], counted[2] - perf_counted[2], counted[3] - perf_counted[3], more);
+	}
+	if (hang_map_wanted()) {
+		static uint64_t map[HANG_MAP_N];
+		bool map_back = false;
+
+		hang_map_read(map);
+		for (unsigned i = 0; i < HANG_MAP_N; i++) {
+			map_back = map_back || map[i] < perf_map_counted[i];
+		}
+		if (perf_said_at != 0 && !back && !map_back) {
+			hang_map_line("gpu perf blocks", map, perf_map_counted);
+		}
+		memcpy(perf_map_counted, map, sizeof(perf_map_counted));
+	}
+	memcpy(perf_counted, counted, sizeof(perf_counted));
+	perf_said_at = now;
+}
 
 bool
 hakios_gpu_hung(void)
@@ -5342,12 +6103,14 @@ hakios_gpu_hung(void)
 		now_seen[1] = rd(gpu.base + CP_RB_RPTR);
 		now_seen[2] = rd(gpu.base + CP_IB1_BASE);
 		now_seen[3] = rd(gpu.base + CP_IB1_REM_SIZE);
+		gpu_perf_line(now);                     /* (gpu_perf_s: the SP counters every N s) */
 		if (hang_still_since == 0 || memcmp(now_seen, hang_seen, sizeof(hang_seen)) != 0) {
 			memcpy(hang_seen, now_seen, sizeof(hang_seen));
 			hang_still_since = now;
 		} else {
-			nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &window);
+			nanoseconds_to_absolutetime((uint64_t)gpu_hang_window_s() * NSEC_PER_SEC, &window);
 			hung = now - hang_still_since >= window;
+			gpu_hang_progress(now);         /* (gpu_hang_s: a line a second while it stands still) */
 		}
 	}
 	return hung;
@@ -5360,12 +6123,13 @@ hakios_gpu_recover(void)
 	uint64_t began = mach_absolute_time(), minute, ns;
 	uint32_t done;
 	struct gpu_space *blamed;
-	bool ok;
+	bool ok, forgiven = false;
 
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
 	if (!gpu_kept || gpu_asleep || !core_runs) {
 		return false;
 	}
+	hakios_gpu_hangs++;                     /* (kern.hakios.gpu_hangs, for System Check) */
 	if (gpu_failed_count == sizeof(gpu_failed) / sizeof(gpu_failed[0]) ||
 	    (gpu_recovered_at[2] != 0 && began - gpu_recovered_at[2] < minute)) {
 		if (gpu_recoveries < 1000) {
@@ -5380,9 +6144,9 @@ hakios_gpu_recover(void)
 	uint32_t next = done == UINT32_MAX ? 1 : done + 1;
 
 	blamed = gpu_fence - done <= FENCE_SPACES ? fence_space[next % FENCE_SPACES] : gpu_space_now;
-	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for 2 s; the work "
-	    "is %s's; bringing it back (%u)\n", gpu_fence, done, blamed != NULL ? "a client" : "the shared space's",
-	    gpu_recoveries + 1);
+	printf("adreno: THE GPU HAS HUNG: submission %u is the last, the core has done %u, nothing has moved for %u s; the work "
+	    "is %s's; bringing it back (%u)\n", gpu_fence, done, gpu_hang_window_s(), blamed != NULL ? "a client" :
+	    "the shared space's", gpu_recoveries + 1);
 	hakios_gpu_report("hung");
 	gpu_irq_off(true);                      /* (11-19: the core is reset and loses its power; gpu_wake_core() takes it again) */
 	step = 0;
@@ -5424,7 +6188,12 @@ hakios_gpu_recover(void)
 	if (ok) {
 		gpu_failed[gpu_failed_count].after = done;
 		gpu_failed[gpu_failed_count++].upto = gpu_fence;
-		if (blamed != NULL) {
+		forgiven = gpu_hang_forgive() && blamed != NULL &&
+		    !(blamed == gpu_forgiven_space && began - gpu_forgiven_at < minute);
+		if (forgiven) {
+			gpu_forgiven_space = blamed;
+			gpu_forgiven_at = began;
+		} else if (blamed != NULL) {
 			blamed->faulted = true;
 		}
 		gpu_timed = gpu_fence;           /* skipped commands never wrote timestamp pairs */
@@ -5440,8 +6209,10 @@ hakios_gpu_recover(void)
 		gpu_recovery_failed = true;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
-	printf("adreno: %s after %llu ms; submissions %u to %u are lost\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
-	    ns / NSEC_PER_MSEC, done + 1, gpu_fence);
+	printf("adreno: %s after %llu ms; submissions %u to %u are lost%s\n", ok ? "THE GPU IS BACK" : "THE GPU DID NOT COME BACK",
+	    ns / NSEC_PER_MSEC, done + 1, gpu_fence, ok && forgiven ? "; its client goes on (gpu_hang_forgive)" :
+	    ok && gpu_hang_forgive() && blamed != NULL ?
+	    "; its client hung it a second time within a minute: refused from now on (gpu_hang_forgive)" : "");
 	return ok;
 }
 
@@ -5612,11 +6383,11 @@ hakios_adreno_minute(void)
 		char line[160];
 		int at;
 
-		for (uint32_t i = 0; i < board->speed_count; i++) {
+		for (uint32_t i = 0; i <= dcvs_high; i++) {
 			all += gov_level_us[i];
 		}
 		at = snprintf(line, sizeof(line), "adreno: gpugov: since the last line:");
-		for (uint32_t i = 1; i < board->speed_count && all != 0 && at < (int)sizeof(line) - 24; i++) {
+		for (uint32_t i = 1; i <= dcvs_high && all != 0 && at < (int)sizeof(line) - 24; i++) {
 			at += snprintf(line + at, sizeof(line) - at, " %u MHz %llu%%", dcvs_khz[i] / 1000, 100 * gov_level_us[i] / all);
 		}
 		printf("%s; %u votes, %u refused%s\n", line, gov_votes, gov_refused, gov_running ? "" : " (STOPPED)");
@@ -5624,6 +6395,11 @@ hakios_adreno_minute(void)
 			printf("adreno: gpugov: gpugov_idle: since the last line %u looks, %u of them after a nap; %u naps ended by "
 			    "a submission, %u by a touch\n", gov_looks, gov_naps, gov_nap_submits, gov_nap_touches);
 		}
+		if (gov_pending_on) {
+			printf("adreno: gpugov: gpugov_pending: %u looks counted busy with a submission outstanding "
+			    "through them\n", gov_pending_full);
+		}
+		gov_pending_full = 0;
 		gov_looks = gov_naps = gov_nap_submits = gov_nap_touches = 0;
 		bzero(gov_level_us, sizeof(gov_level_us));
 		gov_votes = gov_refused = 0;

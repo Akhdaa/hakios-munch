@@ -1284,11 +1284,28 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 
 /* Panel size in the FT3680 super-high-resolution reports (device tree x_max/y_max on redwood). */
 static uint32_t focaltech_max_x = 10800, focaltech_max_y = 24000;
+/* Based on xiongnemo/hakios-alioth 09984276 (hakios.goodix.c), MIT. Boot-arg touch_skip_zero=1 (default 0). */
+static uint32_t touch_skip_zero;
+static uint32_t zero_reports, zero_slots;
 
 static void
 focaltech_report(const uint8_t *report)
 {
 	uint32_t count = report[1] & 0x0f;
+
+	if (touch_skip_zero != 0) {
+		uint8_t any = 0;
+
+		for (uint32_t i = 0; i < FOCALTECH_TOUCH_REPORT_LEN; i++) {
+			any |= report[i];
+		}
+		if (any == 0) {
+			if (zero_reports++ < 4) {
+				printf("focaltech: a report of zeros from end to end: nothing in it, left out (touch_skip_zero=1)\n");
+			}
+			return;
+		}
+	}
 
 	/*
 	 * (touch_lift=1) A report that says no finger is on the glass and has one down or in contact in a slot says two
@@ -1301,6 +1318,10 @@ focaltech_report(const uint8_t *report)
 
 		if (((touch[2] >> 4) & 0x0f) >= FOCALTECH_MAX_TOUCHES) {
 			break;
+		}
+		if (touch_skip_zero != 0 && (touch[0] & 0x0f) == 0 && touch[1] == 0 && (touch[2] & 0x0f) == 0 && touch[3] == 0 &&
+		    (touch[4] & 0xfc) == 0) {
+			continue;
 		}
 		if (event == FOCALTECH_EVENT_DOWN || event == FOCALTECH_EVENT_CONTACT) {
 			seen.bad++;
@@ -1328,6 +1349,13 @@ focaltech_report(const uint8_t *report)
 		    ((uint32_t)touch[4] >> 5);
 		y = ((uint32_t)(touch[2] & 0x0f) << 11) | ((uint32_t)touch[3] << 3) |
 		    (((uint32_t)touch[4] & 0x1c) >> 2);
+		if (touch_skip_zero != 0 && x == 0 && y == 0 && event != FOCALTECH_EVENT_UP) {
+			if (zero_slots++ < 4) {
+				printf("focaltech: slot %u (finger %u, event %u) at 0, 0 in a report counting %u: an empty slot, left out "
+				    "(touch_skip_zero=1)\n", i, id, event, count);
+			}
+			continue;
+		}
 		focaltech_contact_update(id, event, x, y, focaltech_max_x, focaltech_max_y);
 	}
 	(void)count;
@@ -1345,7 +1373,17 @@ focaltech_poll(void)
 {
 	static uint8_t report[FOCALTECH_TOUCH_REPORT_LEN];
 	static unsigned bad;
+	static bool looked;
 
+	if (!looked) {
+		uint32_t value = 0;
+
+		looked = true;
+		if (PE_parse_boot_argn("touch_skip_zero", &value, sizeof(value)) && value != 0) {
+			touch_skip_zero = 1;
+			printf("focaltech: touch_skip_zero=1: slots at 0, 0 (not lifts) and reports of zeros left out\n");
+		}
+	}
 	seen.polls++;
 	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, sizeof(report))) {
 		seen.bad++;

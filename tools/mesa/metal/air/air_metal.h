@@ -647,6 +647,18 @@ void rwa_device_pipeline_times(struct rwa_device *device, uint64_t out[4]);
  * among them, out[2] distinct fragment ones (by their bitcode and entry point) -- how much a translation cache would
  * have saved */
 void rwa_device_pipeline_modules(struct rwa_device *device, uint64_t out[3]);
+/* (2026-12-12, S2.0 d) since the device was opened, render pipelines made by kind, as RWA_RK_* counts in out[0 .. n-1]:
+ * what CoreAnimation's Metal compositor asks of the a6xx -- framebuffer fetch keeps a batch in GMEM and flushes per
+ * overlapping primitive; more colour attachments mean smaller GMEM bins. Answers how many kinds there are. */
+enum {
+   RWA_RK_PIPELINES,          /* render pipelines made */
+   RWA_RK_FBFETCH,            /* ... whose fragment stage reads a colour attachment ([[color(n)]]) */
+   RWA_RK_FBFETCH_ABOVE0,     /* ... of those, one other than attachment 0 */
+   RWA_RK_MRT2,               /* ... with 2 colour attachments */
+   RWA_RK_MRT3,               /* ... with 3 or more */
+   RWA_RK_N
+};
+unsigned rwa_device_render_kinds(struct rwa_device *device, uint64_t *out, unsigned n);
 /* (the K40's, 11-17) every translation's split since the last call, zeroed (all devices, compute too): out[0]
  * translations, out[1] ns reading modules, out[2] ns translating bodies, out[3] ns structurizing / inlining /
  * copying the info out */
@@ -704,6 +716,30 @@ enum {
    RWA_BIND_COUNTS
 };
 unsigned rwa_device_bind_counts(struct rwa_device *device, uint64_t *out, unsigned n);
+
+/* (2026-12-23, Yamanote Rush's frame rate) HAKIOS_METAL_DRAW_PHASES=1 (the K40's metal_draw_phases=1): where a draw's
+ * processor time goes inside rwa_render_draw, by phase, since the last call and zeroed, as RWA_DP_* in out[0 .. n-1]
+ * (a caller built against fewer entries asks for fewer); all 0 with the switch off. Summed under the caller's lock, so
+ * read under it. Answers how many it filled. The title screen spent 3.3 ms in this library for 60 draws and a scene's
+ * command buffer 17-22 ms for ~200; 60 frames a second leave ~20 us a draw. */
+enum {
+   RWA_DP_DRAWS,              /* draws timed to their end (one a check refused adds its time so far, not itself) */
+   RWA_DP_COMPILE_WAIT,       /* ns: a pipeline's first draw waiting for its stages' compile, the caller's lock out */
+   RWA_DP_CHECKS,             /* ns: the draw's counts, indices, vertex streams and attachments checked */
+   RWA_DP_BIND_CHECKS,        /* ns: every resource each stage declares checked bound (check_bindings, _lean) */
+   RWA_DP_FRAMEBUFFER,        /* ns: the attachments' surfaces and set_framebuffer_state */
+   RWA_DP_STATE,              /* ns: viewport, blend, depth/stencil, stencil reference, rasterizer (a variant made at
+                               * its first use), blend colour, scissor, the two shader states bound */
+   RWA_DP_VERTEX_BUFFERS,     /* ns: the vertex elements and buffers */
+   RWA_DP_STAGE_WALK,         /* ns: bind_stage's walk of both stages' resources -- the constant buffers set there
+                               * (set_constant_buffer, a copy's upload included), argument buffers' members looked up,
+                               * sampler views made at a first use, samplers chosen */
+   RWA_DP_STAGE_BIND,         /* ns: bind_stage's binds after the walk: shader buffers, images, views, samplers */
+   RWA_DP_DRAW_VBO,           /* ns: pipe->draw_vbo -- freedreno's state emit and the draw itself */
+   RWA_DP_REST,               /* ns: the pass's clears, the wait (none for keep_bound) and the unbinding */
+   RWA_DP_N
+};
+unsigned rwa_device_draw_phases(struct rwa_device *device, uint64_t *out, unsigned n);
 
 /* (2026-12-10, W10 P7.1) What this library refused or served short so far in this process, counted whatever any
  * switch says; the K40's metal_stats=1 says them on its "stats: refused:" line (looked up, not required). Fills up to
@@ -1145,10 +1181,16 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  *     is legal and is the one exception, because the parameter exists whatever the
  *     predicate says and a pipeline whose constants make it false may configure nothing
  *     there (docs/air.md 3.1, and six of QuartzCore's 46 attributes are such).
- *   - a format whose converted type is not the type the shader declared: an integer
- *     format for a `float` member or a normalised one for a `uint` member. This is what
- *     air_vertex_attribute.base_type is for, and why the frontend keeps INT and UINT
- *     apart although `int4` and `uint4` are the same <4 x i32>.
+ *   - a format whose converted type is not the type the shader declared, by Metal's own
+ *     rule: a 32-bit integer format (Int, UInt and their vectors) for a `float` or
+ *     `half` member, and for an integer member anything but an integer format of its
+ *     own signedness (a normalised or floating-point one, or `char` into a `uint`). This
+ *     is what air_vertex_attribute.base_type is for, and why the frontend keeps INT and
+ *     UINT apart although `int4` and `uint4` are the same <4 x i32>. (The K40's,
+ *     2026-12-19, issue #11: an 8- or 16-bit integer format for a floating-point member
+ *     is SERVED, widened to a float without normalising -- UChar2 into a float2 is
+ *     0..255 -- as Metal.framework's pipeline check allows and VectorKit's transit
+ *     pipelines need; air_metal.c's vertex format table says where that was read.)
  *   - MTLVertexFormatInt1010102Normalized, UInt1010102Normalized, and the two formats
  *     the iOS 16.5 SDK has not got at all (FloatRG11B10 = 54 and FloatRGB9E5 = 55):
  *     every one of those is several channels packed into one word, and the pixel format
@@ -1230,6 +1272,45 @@ struct rwa_render *rwa_render_create(struct rwa_device *device,
 				     const struct rwa_render_shape *shape,
 				     struct rwa_render_info *info, char *why, size_t why_size);
 void rwa_render_destroy(struct rwa_render *render);
+
+/*
+ * (the K40's, 2026-12-14, S2.5) THE SAME TWO WITH THE FUNCTION CONSTANTS THE PIPELINE'S FUNCTIONS WERE GIVEN, for a
+ * driver that folds them itself (alioth_metal.m, boot-arg metal_fnconst_fold=1) instead of having Metal specialise each
+ * variant through MTLCompilerService (a synchronous XPC request, 21-52 ms on the K40). rwa_render_create and
+ * rwa_compute_create take every constant of the module as defined and zero; these take a stage's constants from
+ * `rwa_stage_constants`:
+ *
+ *   - `values`/`count`: the constants the caller SET, each its index in `!air.function_constants` and its value as the
+ *     bits of its type (a vector's component i at bit i x its width -- the memcpy of the value, air_to_nir.c's
+ *     packing). A constant not listed is NOT DEFINED (air.is_function_constant_defined false), which is what Metal's
+ *     own specialisation makes of an optional constant left unset. The order does not matter (sorted here).
+ *   - `refused` (out): 1 when that stage's translation with these values failed -- the caller's cue to ask Metal for
+ *     its own specialisation of that stage instead; 0 otherwise.
+ *
+ * NULL for a stage: the module's own constants, all zero, as the two above. The values are part of the translation
+ * caches' keys, in memory and on disk (translate_cached, translate_disk).
+ */
+struct rwa_constant {
+	unsigned index;
+	uint64_t bits;
+};
+struct rwa_stage_constants {
+	const struct rwa_constant *values;
+	unsigned count;
+	unsigned refused;
+};
+struct rwa_render *rwa_render_create_fc(struct rwa_device *device,
+					const void *vertex_bitcode, size_t vertex_size,
+					const char *vertex_entry,
+					const void *fragment_bitcode, size_t fragment_size,
+					const char *fragment_entry,
+					const struct rwa_render_shape *shape,
+					struct rwa_stage_constants *vertex_constants,
+					struct rwa_stage_constants *fragment_constants,
+					struct rwa_render_info *info, char *why, size_t why_size);
+struct rwa_compute *rwa_compute_create_fc(struct rwa_device *device, const void *bitcode, size_t size,
+					  const char *entry, struct rwa_stage_constants *constants,
+					  struct rwa_compute_info *info, char *why, size_t why_size);
 
 /*
  * One draw into one render pass, which is what MTLRenderPassDescriptor plus one
@@ -1497,6 +1578,13 @@ struct rwa_draw {
 	 * and read back whole by the blit. RWA_DRAW_TILE_RESOLVE. Appended. */
 	unsigned tile_resolve_mask;
 	unsigned tile_samples;
+	/* (2026-12-12, S2.1) MTLRenderPassDescriptor's renderTargetWidth / renderTargetHeight: 0 (Metal's default) is the
+	 * attachments' own size. Read only with HAKIOS_METAL_MIXED_SIZES=1 (rwa_device.mixed_sizes), where a pass's
+	 * attachments may differ in size and the pass is drawn over the smallest of them -- or over these, when given and
+	 * smaller (MTLRenderPass.h: "If non-zero the value must be smaller than or equal to the minimum width of all
+	 * attachments"). RWA_DRAW_RENDER_SIZE. Appended. */
+	unsigned render_width;
+	unsigned render_height;
 };
 
 /* (the K40's) what this library's rwa_render_draw takes beyond the struct's first shape */
@@ -1504,6 +1592,7 @@ struct rwa_draw {
 #define RWA_DRAW_CLEAR_EACH 2u
 #define RWA_DRAW_DEPTH_CLAMP 4u
 #define RWA_DRAW_TILE_RESOLVE 8u
+#define RWA_DRAW_RENDER_SIZE 16u
 unsigned rwa_draw_features(void);
 
 /* (the K40's, 11-16) The contents of an attachment let go: Metal's MTLStoreActionDontCare at a pass's end. The pass
@@ -1511,6 +1600,34 @@ unsigned rwa_draw_features(void);
  * (Gallium's invalidate_resource). A texture over an IOSurface is never let go (someone else shows it). 0, or -1
  * and why. */
 int rwa_texture_discard(struct rwa_device *device, struct rwa_texture *texture, char *why, size_t why_size);
+
+/* (2026-12-22, issue #11) A new texture's every level and slice set to zero bytes, which every format reads as zero:
+ * Apple's new textures read as zeros before their first write, and memory this library is given may hold an earlier
+ * owner's pixels. By the GPU (Gallium's clear_texture) where the screen can, by the processor through a map for a
+ * compressed format; ordered before any later use. A texture over an IOSurface is left alone. Uses the context: the
+ * caller holds whatever lock it holds for the context. 0, or -1 and why. */
+int rwa_texture_zero(struct rwa_texture *texture, char *why, size_t why_size);
+
+/* (2026-12-23) ONE ASPECT OF A DEPTH/STENCIL TEXTURE to or from the caller's bytes, as Metal's blit encoder lays it out
+ * in a buffer (MTLBlitOptionDepthFromDepthStencil / ...StencilFromDepthStencil): RWA_ASPECT_DEPTH a 4-byte float per
+ * texel (Depth16Unorm: its 2-byte word), RWA_ASPECT_STENCIL a byte per texel. Rows `stride` bytes apart (0: packed),
+ * slices `image` apart (0: rows x height). rwa_texture_read and _write refuse these formats because they cannot name
+ * an aspect; this names it. A write keeps the other aspect of a combined format as it was (a read-modify-write of the
+ * region). One-sample textures only. Uses the context, as rwa_texture_read does. 0, or -1 and why. */
+#define RWA_ASPECT_DEPTH 1u
+#define RWA_ASPECT_STENCIL 2u
+int rwa_texture_aspect_read(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                            const unsigned size[3], unsigned aspect, void *bytes, size_t stride, size_t image,
+                            char *why, size_t why_size);
+int rwa_texture_aspect_write(struct rwa_texture *texture, unsigned level, unsigned layer, const unsigned origin[3],
+                             const unsigned size[3], unsigned aspect, const void *bytes, size_t stride, size_t image,
+                             char *why, size_t why_size);
+
+/* (2026-12-23) A new texture with UBWC compression: its compression flags cleared now, not at its first write -- so
+ * that a read before any write decodes cleared flags rather than an earlier owner's. Done by a GPU write freedreno
+ * clears the flags before: its first texel (level 0, slice 0) set to zero bytes, whose contents were undefined. Any
+ * other texture (uncompressed, imported) is left alone. Uses the context. 0, or -1 and why. */
+int rwa_texture_ubwc_clear(struct rwa_texture *texture, char *why, size_t why_size);
 
 /* (the K40's, 11-16) OCCLUSION: Metal's visibility results (setVisibilityResultMode:offset:). A query counts the
  * samples that pass the depth and stencil tests in the draws made on the device between its begin and its end
@@ -1613,6 +1730,14 @@ void rwa_set_trace(void (*fn)(const char *line));
  * hardware's fetch size keeps their vertex reads inside the buffers. */
 void rwa_device_set_index_walk(struct rwa_device *device, unsigned walk);
 int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why_size);
+/* (2026-12-22, the K40's) rwa_fence_wait, and when the GPU began and ended the kernel submission the fence stands for,
+ * in ticks of the GPU's 19.2 MHz always-on counter; both 0 when they are not to be had (software rasterizer, off the
+ * phone, the kernel no longer has them). */
+int rwa_fence_wait_times(struct rwa_device *device, void *fence, char *why, size_t why_size, unsigned after,
+                         uint64_t *start, uint64_t *end);
+/* (2026-12-22) this process's last kernel submission so far, taken when a command buffer starts to run; handed to
+ * rwa_fence_wait_times as `after` so that a buffer of several submissions starts at its first one (0: unknown) */
+unsigned rwa_submit_mark(struct rwa_device *device);
 
 /* (2026-12-10, W11 A1) A fence of rwa_flush asked about without a wait, the reference kept: every
  * submit up to it handed to the kernel first (freedreno merges small submits and sends them only
@@ -1621,7 +1746,9 @@ int rwa_fence_wait(struct rwa_device *device, void *fence, char *why, size_t why
 int rwa_fence_peek(struct rwa_device *device, void *fence);
 
 /* (the K40's) A texture view over the whole of `texture`: a second texture sharing its
- * memory, in shape->pixel_format (one of the same texel size and kind) and shape->type (one
+ * memory, in shape->pixel_format (one of the same texel size and kind -- or, since 12-18, a
+ * stencil-only one, X32_Stencil8 / X24_Stencil8 / Stencil8, over a texture with a stencil
+ * aspect: that aspect, sampled as texture2d<uint> with the value in .r) and shape->type (one
  * Metal allows, rwa_texture_subview); the rest of `shape` is ignored. Destroyed with
  * rwa_texture_destroy, in either order with the texture. NULL and why. */
 struct rwa_texture *rwa_texture_view(struct rwa_texture *texture,

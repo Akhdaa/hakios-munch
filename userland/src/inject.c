@@ -49,6 +49,7 @@
 #include <sys/sysctl.h>
 #include <signal.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hakios.gl.h"
@@ -133,12 +134,24 @@ static uintptr_t (*orig_render_update)(void *server, void *update, unsigned *fla
 
 static unsigned calls_ready, calls_ignore, calls_begin, calls_finish, calls_render;
 static int last_ready = -1, last_ignore = -1;
+/* (2026-12-14, S2.4) ca_frames=1: the display's side of each frame, for the 10 s line -- how often the display said it
+ * was not ready for one (CA waits for it: its framebuffers all in use), how often an update was ignored, and the time in
+ * begin_update / finish_update (the swap) -- the compositor on Metal paused for more than 4 refreshes between frames in
+ * Control Center (12-14) while its frames themselves were short */
+static int frames_on;                           /* frames_start() ran (ca_frames=1, below) */
+static uint64_t disp_ready_n, disp_not_ready, disp_ignored, disp_begin_t, disp_finish_t, disp_finish_max, disp_finish_n;
 
 static int
 my_is_ready(void *display)
 {
 	int ready = orig_is_ready(display);
 
+	if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		__atomic_fetch_add(&disp_ready_n, 1, __ATOMIC_RELAXED);
+		if (!ready) {
+			__atomic_fetch_add(&disp_not_ready, 1, __ATOMIC_RELAXED);
+		}
+	}
 	if (ready != last_ready || calls_ready < 3) {
 		say("hakios: is_ready -> %d (call %u, flags %#llx, b233 %#x)\n", ready, calls_ready,
 		    (unsigned long long)DISPLAY_FLAGS(display), DISPLAY_B233(display));
@@ -153,6 +166,9 @@ my_ignore_update_p(void *display, void *update)
 {
 	int ignore = orig_ignore_update_p(display, update) & 1;
 
+	if (ignore && __atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		__atomic_fetch_add(&disp_ignored, 1, __ATOMIC_RELAXED);
+	}
 	if (ignore != last_ignore || calls_ignore < 3) {
 		uint64_t *q = (uint64_t *)((char *)display + 0x220);
 
@@ -170,8 +186,12 @@ my_ignore_update_p(void *display, void *update)
 static uintptr_t
 my_begin_update(void *display, void *update)
 {
+	uint64_t began = mach_absolute_time();
 	uintptr_t r = orig_begin_update(display, update);
 
+	if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		__atomic_fetch_add(&disp_begin_t, mach_absolute_time() - began, __ATOMIC_RELAXED);
+	}
 	if (calls_begin++ < 6) {
 		say("hakios: begin_update -> %#lx (flags %#llx)\n", r, (unsigned long long)DISPLAY_FLAGS(display));
 	}
@@ -181,8 +201,18 @@ my_begin_update(void *display, void *update)
 static uintptr_t
 my_finish_update(void *display, void *update, unsigned flags)
 {
+	uint64_t began = mach_absolute_time();
 	uintptr_t r = orig_finish_update(display, update, flags);
 
+	if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+		uint64_t took = mach_absolute_time() - began, was = __atomic_load_n(&disp_finish_max, __ATOMIC_RELAXED);
+
+		__atomic_fetch_add(&disp_finish_t, took, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&disp_finish_n, 1, __ATOMIC_RELAXED);
+		while (took > was && !__atomic_compare_exchange_n(&disp_finish_max, &was, took, false, __ATOMIC_RELAXED,
+		    __ATOMIC_RELAXED)) {
+		}
+	}
 	if (calls_finish++ < 6) {
 		say("hakios: finish_update(%#x) -> %#lx\n", flags, r);
 	}
@@ -194,6 +224,42 @@ my_finish_update(void *display, void *update, unsigned flags)
  * Metal and then an OpenGL ES context, which costs a lot and cannot succeed here. One try is enough:
  * without a renderer the server draws with CA::WindowServer::Server::sw_renderer().
  */
+/*
+ * (2026-12-12, S2.0 e2) Boot-arg ca_metal_ycbcr=plane, with ca_metal=1 (off by default): CoreAnimation on Metal takes
+ * a '420v'/'420f' surface (the wallpaper, video, the camera) as two textures, R8 + RG8, and converts in its own shader
+ * (fc_plane_count, fc_has_ycbcr_matrix) -- not as one MTLPixelFormatYCBCR8_420_2P (500) texture, which the Adreno
+ * cannot sample and the Metal driver serves as an RGB copy converted on the processor at every new frame of the
+ * surface. CA chooses 500 because its MetalLimits word (MetalContext +0xa3c) has bit 0x4, set for Apple1 by
+ * new_metal_context (0x18847f944); MetalContext::update_surface and ::image_parameters test that bit, and
+ * four_cc_to_mtl_format is handed the word. So, once EAGLServer::renderer() has made its context (+0x318, the store at
+ * 0x1882e25d4) and that context is CA::OGL::MetalContext (its vtable), the bit is cleared, before the first frame
+ * imports a surface. 20F66 only, every address checked; anything else: left alone, said.
+ */
+#define VT_METAL_CONTEXT        0x1d5b3be38UL   /* vtable for CA::OGL::MetalContext */
+#define SERVER_CONTEXT(server)  (*(void **)((char *)(server) + 0x318))
+#define METAL_LIMITS(context)   ((uint32_t *)((char *)(context) + 0xa3c))
+
+static int ycbcr_planes;                        /* ca_metal_ycbcr=plane, and the Metal device registered here */
+
+static void
+metal_ycbcr_planes(void *server)
+{
+	void *context = SERVER_CONTEXT(server);
+	uint32_t *limits, was;
+
+	if (context == NULL || *(uintptr_t *)context != VT_METAL_CONTEXT + 0x10 + slide) {
+		say("hakios: ca_metal_ycbcr=plane: the compositor's context is not CoreAnimation's Metal one (%s %#lx, unslid): "
+		    "left alone\n", context == NULL ? "none, vtable" : "vtable",
+		    context == NULL ? 0UL : *(uintptr_t *)context - slide);
+		return;
+	}
+	limits = METAL_LIMITS(context);
+	was = *limits;
+	*limits = was & ~0x4u;
+	say("hakios: ca_metal_ycbcr=plane: CoreAnimation's MetalLimits %#x -> %#x: '420v'/'420f' surfaces come as two planes "
+	    "(R8 + RG8, converted in CA's shader), not as format 500 (the driver's processor copy)\n", was, *limits);
+}
+
 static void *
 my_renderer(void *server)
 {
@@ -210,19 +276,183 @@ my_renderer(void *server)
 	} else if (!said) {
 		said = 1;
 		say("hakios: the server has an accelerated renderer (%p)\n", renderer);
+		if (ycbcr_planes) {
+			metal_ycbcr_planes(server);     /* (2026-12-12, S2.0 e2) */
+		}
 	}
 	return renderer;
+}
+
+/*
+ * (2026-12-12, S2.0 a) THE RENDER WATCHDOG: boot-arg ca_metal_watchdog=S (1-120 seconds; off by default), with
+ * ca_metal=1. CoreAnimation on Metal has no way back once its Metal context exists, and a compositor that hangs is not a
+ * crash: the strike counter (alioth_metal.m, /private/var/tmp/ca_metal.strikes) would never learn of it, and the screen
+ * would stay frozen. The Metal driver bounds one wait of its own (-commitAndWaitUntilSubmitted, 10 s); a hang anywhere
+ * else in a frame -- a pipeline wait, -waitUntilCompleted, a lock -- is caught here: a frame of the window server
+ * (render_update, below) that has not returned after S seconds ends backboardd (abort), and the strike it took at its
+ * start stays. Only where the Metal driver registered its device in this process (alioth_ca_metal_is_armed()):
+ * OpenGL ES's compositor is never watched. Before the abort the render thread's pc, lr and frames are said (unslid, for
+ * "ipsw dyld a2s"); while armed, a line every 60 s says how many frames ran and the longest, for choosing S.
+ */
+static uint64_t render_began;                   /* mach time the frame in progress began; 0: none */
+static pthread_t render_thread;                 /* the thread of the last frame begun */
+static uint64_t render_frames, render_longest;  /* since the last 60 s line (mach time) */
+static int render_watched;                      /* the watchdog runs (render_watchdog_start) */
+
+/*
+ * (2026-12-13, S2.4) boot-arg ca_frames=1 (off by default): every frame of the window server timed (render_update,
+ * below) whichever renderer draws it, and a line every 10 s that had frames: how many, how many took longer than 8.3,
+ * 16.7, 33.3 and 100 ms, their time in all and the longest. The owner saw the lock screen stutter with the compositor
+ * on Metal (12-13, cagray); this measures it the same way for OpenGL ES and for Metal.
+ */
+static const char *frames_renderer = "OpenGL ES";
+static uint64_t frames_limits[4];               /* 8.3, 16.7, 33.3 and 100 ms in mach time */
+static uint64_t frames_n, frames_over[4], frames_busy, frames_longest;  /* since the last line (mach time) */
+/* (2026-12-13, S2.4) on Metal, a frame over 100 ms broken down by the Metal driver (its alioth_frame_mark/_say, looked
+ * up when it is loaded): what of its work fell inside that frame. At most 60 such lines. */
+static unsigned (*frames_mark)(uint64_t *, unsigned);
+static void (*frames_say)(const uint64_t *, unsigned, double);
+static unsigned frames_said;
+/* (2026-12-13, S2.4) the pacing: from one frame's start to the next, in 120 Hz periods (up to 12.5, 20.8, 29.2, 37.5 ms,
+ * longer under 1 s) -- whether the compositor keeps every refresh or skips some when a frame runs long */
+static uint64_t frames_gap_limits[5], frames_gaps[5], frames_last_began;
+
+static void
+frames_count(uint64_t took, uint64_t began)
+{
+	uint64_t was = __atomic_load_n(&frames_longest, __ATOMIC_RELAXED);
+
+	if (frames_last_began != 0 && began > frames_last_began && began - frames_last_began < frames_gap_limits[4]) {
+		uint64_t gap = began - frames_last_began;
+		unsigned k = 0;
+
+		while (k < 4 && gap >= frames_gap_limits[k]) {
+			k++;
+		}
+		__atomic_fetch_add(&frames_gaps[k], 1, __ATOMIC_RELAXED);
+	}
+	frames_last_began = began;      /* (the render thread's own: one frame at a time) */
+	__atomic_fetch_add(&frames_n, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&frames_busy, took, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < 4; i++) {
+		if (took > frames_limits[i]) {
+			__atomic_fetch_add(&frames_over[i], 1, __ATOMIC_RELAXED);
+		}
+	}
+	while (took > was && !__atomic_compare_exchange_n(&frames_longest, &was, took, false, __ATOMIC_RELAXED,
+	    __ATOMIC_RELAXED)) {
+	}
 }
 
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
+	uint64_t began = 0, marks[64];
+	unsigned marked = 0;
+
+	if (render_watched || __atomic_load_n(&frames_on, __ATOMIC_ACQUIRE)) {
+		if (frames_mark != NULL && frames_said < 60 && __atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+			marked = frames_mark(marks, sizeof(marks) / sizeof(marks[0]));
+		}
+		began = mach_absolute_time();
+		render_thread = pthread_self();
+		__atomic_store_n(&render_began, began, __ATOMIC_RELEASE);
+	}
 	uintptr_t r = orig_render_update(server, update, flags);
 
+	if (began != 0) {
+		uint64_t took = mach_absolute_time() - began, was = __atomic_load_n(&render_longest, __ATOMIC_RELAXED);
+
+		__atomic_store_n(&render_began, 0, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&render_frames, 1, __ATOMIC_RELAXED);
+		while (took > was && !__atomic_compare_exchange_n(&render_longest, &was, took, false, __ATOMIC_RELAXED,
+		    __ATOMIC_RELAXED)) {
+		}
+		if (__atomic_load_n(&frames_on, __ATOMIC_RELAXED)) {
+			frames_count(took, began);
+			if (marked != 0 && took > frames_limits[3] && frames_say != NULL) {
+				mach_timebase_info_data_t tb;
+
+				mach_timebase_info(&tb);
+				frames_said++;
+				frames_say(marks, marked, (double)took * tb.numer / tb.denom / 1e6);
+			}
+		}
+	}
 	if (calls_render++ < 6) {
 		say("hakios: render_update -> %#lx (flags %#x)\n", r, flags ? *flags : 0);
 	}
 	return r;
+}
+
+/* the hung render thread: its registers and up to 12 frames, walked inside its own stack only (no dladdr: the hung
+ * thread may hold the loader's lock) */
+static void
+say_render_thread(void)
+{
+	pthread_t thread = render_thread;
+	mach_port_t port = thread != NULL ? pthread_mach_thread_np(thread) : MACH_PORT_NULL;
+	arm_thread_state64_t state;
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	char frames[12 * 20 + 1] = "";
+	size_t used = 0;
+
+	if (port == MACH_PORT_NULL ||
+	    thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&state, &count) != KERN_SUCCESS) {
+		say("hakios: ca_metal_watchdog: the render thread's registers could not be read\n");
+		return;
+	}
+	uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(thread), bottom = top - pthread_get_stacksize_np(thread);
+	uintptr_t fp = (uintptr_t)state.__fp;
+
+	for (unsigned i = 0; i < 12 && (fp & 7) == 0 && fp >= bottom && fp + 16 <= top; i++) {
+		uintptr_t next = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1];
+
+		if (ret == 0) {
+			break;
+		}
+		used += (size_t)snprintf(frames + used, sizeof(frames) - used, " %#lx", ret - slide);
+		fp = next > fp ? next : 0;      /* (the chain only ever goes up the stack) */
+	}
+	say("hakios: ca_metal_watchdog: the render thread is at pc %#lx, lr %#lx, called from%s (unslid)\n",
+	    (uintptr_t)state.__pc - slide, (uintptr_t)state.__lr - slide, used != 0 ? frames : " (no frames)");
+}
+
+static void *
+render_watchdog(void *argument)
+{
+	unsigned seconds = (unsigned)(uintptr_t)argument;
+	mach_timebase_info_data_t tb;
+	uint64_t limit, minute, next_line;
+
+	mach_timebase_info(&tb);
+	limit = (uint64_t)seconds * 1000000000ull * tb.denom / tb.numer;
+	minute = 60ull * 1000000000ull * tb.denom / tb.numer;
+	next_line = mach_absolute_time() + minute;
+	pthread_setname_np("hakios.ca_metal_watchdog");
+	for (;;) {
+		uint64_t began, now;
+
+		usleep(250000);
+		began = __atomic_load_n(&render_began, __ATOMIC_ACQUIRE);
+		now = mach_absolute_time();
+		if (began != 0 && now > began && now - began > limit) {
+			say("hakios: ca_metal_watchdog=%u: a frame of the compositor (render_update) has not returned after %.1f s: "
+			    "backboardd is ended (abort) so that the hang counts as a strike (/private/var/tmp/ca_metal.strikes)\n",
+			    seconds, (double)(now - began) * tb.numer / tb.denom / 1e9);
+			say_render_thread();
+			abort();
+		}
+		if (now >= next_line) {
+			uint64_t frames = __atomic_exchange_n(&render_frames, 0, __ATOMIC_RELAXED);
+			uint64_t longest = __atomic_exchange_n(&render_longest, 0, __ATOMIC_RELAXED);
+
+			say("hakios: ca_metal_watchdog=%u: %llu frames in the last 60 s, the longest %.1f ms\n", seconds,
+			    (unsigned long long)frames, (double)longest * tb.numer / tb.denom / 1e6);
+			next_line = now + minute;
+		}
+	}
+	return NULL;
 }
 
 /*
@@ -1751,6 +1981,103 @@ usb_pointer_context_install(void)
 	say("hakios: input: USB pointer context %s\n", usb_pointer_convert_original != NULL ? "ready" : "unavailable");
 }
 
+/*
+ * Ported from xiongnemo/hakios-alioth (devices/redmi-k40/overlays/userland/src/inject.c).
+ * Boot-arg bt_hid (on unless bt_hid=0): Bluetooth keyboards and mice forwarded by
+ * libhakios.bthid.dylib (src/inject_bthid.c) through HAKIOS_TOUCH_DEVICE. Uses finger
+ * kinds 0x01..0x04 so it stays disjoint from wired HAKIOS_USB_* (0x11..0x15).
+ */
+#define BTHID_KIND      0xff000000u
+#define BTHID_KEY       0x01000000u
+#define BTHID_POINTER   0x02000000u
+#define BTHID_SCROLL    0x03000000u
+#define BTHID_PRESENCE  0x04000000u
+static bool bt_hid;
+
+static bool
+boot_word(const char *arguments, const char *word)
+{
+	size_t n = strlen(word);
+
+	for (const char *at = strstr(arguments, word); at != NULL; at = strstr(at + 1, word)) {
+		if ((at == arguments || at[-1] == ' ') && (at[n] == 0 || at[n] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+send_bthid(IOHIDEventSystemClientRef client, IOHIDServiceClientRef *keyboard, IOHIDServiceClientRef *mouse,
+    const struct hakios_touch *t)
+{
+	uint32_t kind = t->finger & BTHID_KIND;
+	IOHIDServiceClientRef *to = kind == BTHID_KEY ? keyboard : mouse;
+	IOHIDEventRef event = NULL;
+	static unsigned keys, moves;
+	static bool tried_context;
+
+	if (kind == BTHID_PRESENCE) {
+		bool is_key = (t->finger & 0xffu) == 1;
+		IOHIDServiceClientRef *of = is_key ? keyboard : mouse;
+
+		if ((t->finger & 0xffu) != 1 && (t->finger & 0xffu) != 2) {
+			return;
+		}
+		if (t->x == 0 && *of != NULL) {
+			IOHIDVirtualServiceClientRemove(*of);
+			CFRelease(*of);
+			*of = NULL;
+			say("hakios: input: the last Bluetooth %s is gone: its service removed\n",
+			    is_key ? "keyboard" : "mouse");
+			return;
+		}
+		if (t->x == 0 || *of != NULL) {
+			return;
+		}
+		kind = is_key ? BTHID_KEY : BTHID_POINTER;
+		to = of;
+	}
+	if (kind != BTHID_KEY && kind != BTHID_POINTER && kind != BTHID_SCROLL) {
+		return;
+	}
+	if (*to == NULL) {
+		if (kind != BTHID_KEY && usb_pointer_context && !tried_context) {
+			tried_context = true;
+			usb_pointer_context_install();
+		}
+		*to = make_service_full(client, kind == BTHID_KEY ? "Bluetooth keyboard" : "Bluetooth mouse",
+		    1, kind == BTHID_KEY ? 6 : 2, false, &service_callbacks, true, "Bluetooth");
+		say("hakios: input: bt_hid=1: a Bluetooth %s service %p\n",
+		    kind == BTHID_KEY ? "keyboard" : "mouse", (void *)*to);
+		if (*to == NULL || (t->finger & BTHID_KIND) == BTHID_PRESENCE) {
+			return;
+		}
+	}
+	if (kind == BTHID_KEY) {
+		event = IOHIDEventCreateKeyboardEvent(NULL, t->time, (t->finger >> 16) & 0xffu, t->finger & 0xffffu,
+		    t->type == HAKIOS_BUTTON_DOWN, 0);
+		if (t->type == HAKIOS_BUTTON_DOWN) {
+			keys++;
+		}
+	} else if (kind == BTHID_POINTER) {
+		moves++;
+		event = IOHIDEventCreateRelativePointerEvent(NULL, t->time, (double)((int)t->x - 32768),
+		    (double)((int)t->y - 32768), 0, t->finger & 0xffffu, 0);
+	} else {
+		event = IOHIDEventCreateScrollEvent(NULL, t->time, (double)((int)t->x - 32768),
+		    (double)((int)t->y - 32768), 0, 0);
+	}
+	if (event != NULL) {
+		IOHIDVirtualServiceClientDispatchEvent(*to, event);
+		CFRelease(event);
+	}
+	if ((kind == BTHID_KEY && t->type == HAKIOS_BUTTON_DOWN && (keys == 1 || keys % 200 == 0)) ||
+	    (kind == BTHID_POINTER && (moves == 1 || moves % 2000 == 0))) {
+		say("hakios: input: bt_hid=1: %u keys and %u pointer events sent so far\n", keys, moves);
+	}
+}
+
 static void
 send_usb_input(IOHIDEventSystemClientRef client, const struct hakios_touch *t)
 {
@@ -1809,7 +2136,7 @@ input_thread(__unused void *arg)
 {
 	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
 	IOHIDEventSystemClientRef client = NULL;
-	IOHIDServiceClientRef screen = NULL, buttons = NULL, light = NULL;
+	IOHIDServiceClientRef screen = NULL, buttons = NULL, light = NULL, bt_keyboard = NULL, bt_mouse = NULL;
 	struct hakios_touch t;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
 	bool wake_unconditional = false;
@@ -1826,6 +2153,7 @@ input_thread(__unused void *arg)
 			light_wanted = has_boot_arg(arguments, "hw=munch") && has_boot_arg(arguments, "slpi=1");
 			prox_wanted = light_wanted && has_boot_arg(arguments, "prox=1");
 			wake_unconditional = has_boot_arg(arguments, "touch_wake=1") || has_boot_arg(arguments, "touch_wake=2");
+			bt_hid = !boot_word(arguments, "bt_hid=0");
 			usb_pointer_context = strstr(arguments, "pointer_ctx=0") == NULL;
 			if (has_boot_arg(arguments, "fbscale=2")) {
 				usb_pointer_scale = 2;
@@ -1883,6 +2211,10 @@ input_thread(__unused void *arg)
 		uint64_t read_at = mach_absolute_time();
 
 		uint32_t kind = t.finger & HAKIOS_USB_INPUT_MASK;
+		if (bt_hid && t.type >= HAKIOS_BUTTON_DOWN && kind >= BTHID_KEY && kind <= BTHID_PRESENCE) {
+			send_bthid(client, &bt_keyboard, &bt_mouse, &t);
+			continue;
+		}
 		if (t.type >= HAKIOS_BUTTON_DOWN && kind >= HAKIOS_USB_KEY && kind <= HAKIOS_USB_PRESENCE) {
 			send_usb_input(client, &t);
 			continue;
@@ -2349,6 +2681,133 @@ orientation_fixes(void)
 	say("hakios: orientation: CoreMotion's in backboardd is the sensor DSP's (kern.hakios.orientation)\n");
 }
 
+/* (2026-12-12, S2.0 a) ca_metal_watchdog=S: the render watchdog (my_render_update) started, when the Metal driver just
+ * loaded (`metal`, its constructor already run) has registered its device in this process */
+static void
+render_watchdog_start(const char *arguments, void *metal)
+{
+	const char *at = strstr(arguments, "ca_metal_watchdog=");
+	int (*armed)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
+	unsigned long seconds;
+	pthread_t thread;
+	pthread_attr_t attr;
+
+	while (at != NULL && at != arguments && at[-1] != ' ') {
+		at = strstr(at + 1, "ca_metal_watchdog=");
+	}
+	if (at == NULL) {
+		return;                 /* (off, the default) */
+	}
+	seconds = strtoul(at + strlen("ca_metal_watchdog="), NULL, 10);
+	if (seconds < 1 || seconds > 120) {
+		say("hakios: ca_metal_watchdog=%lu: not 1-120 s; no watchdog\n", seconds);
+		return;
+	}
+	if (armed == NULL || !armed()) {
+		say("hakios: ca_metal_watchdog=%lu: the Metal driver did not register its device here (%s): no watchdog, "
+		    "OpenGL ES is not watched\n", seconds, metal == NULL ? "not loaded" : armed == NULL ?
+		    "a driver without alioth_ca_metal_is_armed" : "strikes, or a failed start; its line says");
+		return;
+	}
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	render_watched = 1;
+	if (pthread_create(&thread, &attr, render_watchdog, (void *)(uintptr_t)seconds) != 0) {
+		render_watched = 0;
+		say("hakios: ca_metal_watchdog=%lu: no thread for it: no watchdog\n", seconds);
+	} else {
+		say("hakios: ca_metal_watchdog=%lu: a frame of the compositor on Metal that runs longer than %lu s ends "
+		    "backboardd (a strike)\n", seconds, seconds);
+	}
+	pthread_attr_destroy(&attr);
+}
+
+/* (2026-12-13, S2.4) ca_frames=1: the line every 10 s (frames_count above), only for 10 s that had frames */
+static void *
+frames_thread(void *argument)
+{
+	mach_timebase_info_data_t tb;
+
+	(void)argument;
+	mach_timebase_info(&tb);
+	pthread_setname_np("hakios.ca_frames");
+	for (;;) {
+		uint64_t n, over[4], busy, longest, gaps[5];
+
+		sleep(10);
+		for (unsigned i = 0; i < 5; i++) {
+			gaps[i] = __atomic_exchange_n(&frames_gaps[i], 0, __ATOMIC_RELAXED);
+		}
+		/* (2026-12-14) the display's side (my_is_ready .. my_finish_update) */
+		uint64_t rd = __atomic_exchange_n(&disp_ready_n, 0, __ATOMIC_RELAXED);
+		uint64_t nrd = __atomic_exchange_n(&disp_not_ready, 0, __ATOMIC_RELAXED);
+		uint64_t ign = __atomic_exchange_n(&disp_ignored, 0, __ATOMIC_RELAXED);
+		uint64_t bt = __atomic_exchange_n(&disp_begin_t, 0, __ATOMIC_RELAXED);
+		uint64_t ft = __atomic_exchange_n(&disp_finish_t, 0, __ATOMIC_RELAXED);
+		uint64_t fn = __atomic_exchange_n(&disp_finish_n, 0, __ATOMIC_RELAXED);
+		uint64_t fmax = __atomic_exchange_n(&disp_finish_max, 0, __ATOMIC_RELAXED);
+		n = __atomic_exchange_n(&frames_n, 0, __ATOMIC_RELAXED);
+		busy = __atomic_exchange_n(&frames_busy, 0, __ATOMIC_RELAXED);
+		longest = __atomic_exchange_n(&frames_longest, 0, __ATOMIC_RELAXED);
+		for (unsigned i = 0; i < 4; i++) {
+			over[i] = __atomic_exchange_n(&frames_over[i], 0, __ATOMIC_RELAXED);
+		}
+		if (n == 0) {
+			continue;
+		}
+		double ms = (double)tb.numer / tb.denom / 1e6;
+		/* (2026-12-14) the clock time at the window's end: these lines have no time of their own on the console, and a
+		 * window has to be matched to what was on the screen then (rounds/frames-tour.ps1 says its phases by the clock) */
+		time_t now = time(NULL);
+		struct tm at;
+		char when[16] = "?";
+
+		if (localtime_r(&now, &at) != NULL) {
+			strftime(when, sizeof(when), "%H:%M:%S", &at);
+		}
+		say("hakios: ca_frames=1 (%s) %s: %llu frames in the last 10 s; over 8.3 ms %llu, over 16.7 ms %llu, over 33.3 ms "
+		    "%llu, over 100 ms %llu; %.0f ms in all, %.2f ms each, the longest %.1f ms; from a frame's start to the next "
+		    "1 refresh %llu, 2 %llu, 3 %llu, 4 %llu, more %llu; the display: ready asked %llu, not ready %llu, updates "
+		    "ignored %llu, begin_update %.1f ms, finish_update %llu x %.2f ms (the longest %.1f)\n", frames_renderer, when,
+		    (unsigned long long)n, (unsigned long long)over[0], (unsigned long long)over[1],
+		    (unsigned long long)over[2], (unsigned long long)over[3], (double)busy * ms, (double)busy * ms / n,
+		    (double)longest * ms, (unsigned long long)gaps[0], (unsigned long long)gaps[1], (unsigned long long)gaps[2],
+		    (unsigned long long)gaps[3], (unsigned long long)gaps[4], (unsigned long long)rd, (unsigned long long)nrd,
+		    (unsigned long long)ign, (double)bt * ms, (unsigned long long)fn, fn ? (double)ft * ms / fn : 0.0,
+		    (double)fmax * ms);
+	}
+	return NULL;
+}
+
+static void
+frames_start(const char *renderer)
+{
+	static const double limits_ms[4] = { 8.333, 16.667, 33.333, 100.0 };
+	mach_timebase_info_data_t tb;
+	pthread_t thread;
+	pthread_attr_t attr;
+
+	mach_timebase_info(&tb);
+	static const double gaps_ms[5] = { 12.5, 20.833, 29.167, 37.5, 1000.0 };
+
+	for (unsigned i = 0; i < 4; i++) {
+		frames_limits[i] = (uint64_t)(limits_ms[i] * 1e6 * tb.denom / tb.numer);
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		frames_gap_limits[i] = (uint64_t)(gaps_ms[i] * 1e6 * tb.denom / tb.numer);
+	}
+	frames_renderer = renderer;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&thread, &attr, frames_thread, NULL) != 0) {
+		say("hakios: ca_frames=1: no thread for it: frames not timed\n");
+	} else {
+		__atomic_store_n(&frames_on, 1, __ATOMIC_RELEASE);
+		say("hakios: ca_frames=1: the window server's frames timed (%s), a line every 10 s that had frames\n", renderer);
+	}
+	pthread_attr_destroy(&attr);
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -2408,10 +2867,41 @@ hakios_init(void)
 		if (strstr(arguments, "metal_watch=1") != NULL || strstr(arguments, "ca_metallib=") != NULL) {
 			watch_metallib_lookups(arguments);
 		}
+				/*
+		 * (2026-12-06, work/notes/system-metal-1206.md stage S2) Boot-arg ca_metal=1: the port's Metal driver loaded
+		 * into the window server before CoreAnimation starts -- its own constructor decides (a strike counter in
+		 * /private/var/tmp/ca_metal.strikes: after two failed starts it registers nothing and CoreAnimation stays on
+		 * OpenGL ES, as without the boot-arg). Off by default: OpenGL ES, as before.
+		 */
+		const char *renderer = "OpenGL ES";     /* (for ca_frames=1's line) */
+
 		if (has_boot_arg(arguments, "ca_metal=1")) {
 			void *metal = dlopen("/redwood/lib/libhakios.metal.dylib", RTLD_NOW);
+			int (*on_metal)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
 
-			say("hakios: ca_metal=1: Metal library %s\n", metal != NULL ? "loaded" : "unavailable");
+			say("hakios: ca_metal=1: the Metal driver %s\n", metal != NULL ? "loaded into the window server" :
+			    "NOT loaded (an image without METAL=1?): OpenGL ES");
+			if (on_metal != NULL && on_metal()) {
+				renderer = "Metal";
+				/* (2026-12-13, S2.4) ca_frames=1's long-frame breakdown, from the driver (absent: none) */
+				frames_mark = (unsigned (*)(uint64_t *, unsigned))dlsym(metal, "alioth_frame_mark");
+				frames_say = (void (*)(const uint64_t *, unsigned, double))dlsym(metal, "alioth_frame_say");
+			}
+			render_watchdog_start(arguments, metal);
+			/* (2026-12-12, S2.0 e2) ca_metal_ycbcr=plane: CA's YCbCr surfaces as two planes (metal_ycbcr_planes) --
+			 * (2026-12-14, the owner's word, after the camera's colours were checked) the DEFAULT with ca_metal=1;
+			 * ca_metal_ycbcr=copy keeps the RGBA8 copy converted on the processor */
+			if (!has_boot_arg(arguments, "ca_metal_ycbcr=copy")) {
+				int (*armed)(void) = metal != NULL ? (int (*)(void))dlsym(metal, "alioth_ca_metal_is_armed") : NULL;
+
+				ycbcr_planes = armed != NULL && armed();
+				say("hakios: ca_metal_ycbcr=plane: %s\n", ycbcr_planes ? "CoreAnimation's MetalLimits bit 0x4 is to be "
+				    "cleared once its Metal context is made" : "the Metal driver did not register its device here: "
+				    "nothing done");
+			}
+		}
+		if (has_boot_arg(arguments, "ca_frames=1")) {
+			frames_start(renderer);         /* (2026-12-13, S2.4) */
 		}
 		opengl_es();
 		window_server_fixes();

@@ -95,6 +95,7 @@ extern void hakios_usb_quiesce(void);
 extern void hakios_nfc_quiesce(void) __attribute__((weak));
 extern void hakios_otg_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
+extern volatile int hakios_lowbatt_off __attribute__((weak)); /* drivers/power/hakios.lowbatt.c */
 void loader_checkpoint(uint64_t n);
 
 /* Also referenced from the early exception vector in start.s. */
@@ -505,6 +506,20 @@ loader_return(void)
 		RETURN_TRACE("cdsp_quiesce");
 	}
 #endif
+#if defined(GENERIC_PSCI_SMP)
+	if (&hakios_lowbatt_off != NULL && hakios_lowbatt_off) {
+		char lb_line[160];
+		int64_t lb_status;
+
+		loader_log_puts("\nlowbatt: everything quiet: the system off (PSCI SYSTEM_OFF)\n");
+		lb_status = psci_smp_system_off();
+		snprintf(lb_line, sizeof(lb_line), "lowbatt: SYSTEM_OFF refused (%lld): a reset instead (PSCI SYSTEM_RESET)\n", (long long)lb_status);
+		loader_log_puts(lb_line);
+		lb_status = psci_smp_system_reset();
+		snprintf(lb_line, sizeof(lb_line), "lowbatt: SYSTEM_RESET refused too (%lld): back to the loader\n", (long long)lb_status);
+		loader_log_puts(lb_line);
+	}
+#endif
 	if (hakios_munch_display_quiesce != NULL) {
 		hakios_munch_display_quiesce();         /* the display engine back on Silicium's framebuffer */
 		RETURN_TRACE("display_quiesce");
@@ -602,7 +617,7 @@ extern void hakios_munch_torch_stop(void) __attribute__((weak));       /* the PO
 static void
 loader_return_wake_panel(void)
 {
-	if (hakios_munch_panel_power != NULL) {
+	if (hakios_munch_panel_power != NULL && !(&hakios_lowbatt_off != NULL && hakios_lowbatt_off)) {
 		(void)hakios_munch_panel_power(true);
 	}
 	if (hakios_munch_torch_stop != NULL) {

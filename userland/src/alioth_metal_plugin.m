@@ -47,6 +47,11 @@
 
 #define METAL_COMPILER   "/redwood/lib/libhakios.air.dylib"
 #define METAL_PROCS_FILE "/redwood/etc/metal-procs"
+/*
+ * Based on xiongnemo/hakios-alioth 5769f161 (alioth_metal_plugin.m), MIT.
+ * Programs given the Metal plug-in by default (Maps draws with VectorKit/Metal only).
+ */
+#define METAL_PROCS_DEFAULT "Maps"
 
 /* Metal's private base class: only its name is used here (the subclass test Metal makes); the driver declares more */
 @interface _MTLDevice : NSObject
@@ -133,11 +138,17 @@ plugin_decide(void)
 		return;
 	}
 	(void)sysctlbyname("kern.bootargs", args, &args_size, NULL, 0);
-	if (!metal_allow_arg(args, "metal_plugin", value, sizeof(value)) || strcmp(value, "1") != 0) {
-		plugin_say("declined", "no metal_plugin=1 among the boot-args");
-		return;
+	/* On by default for METAL_PROCS_DEFAULT and metal_procs=; metal_plugin=1 also enables app rules; =0 disables. */
+	bool full = false;
+
+	if (metal_allow_arg(args, "metal_plugin", value, sizeof(value))) {
+		if (strcmp(value, "1") != 0) {
+			plugin_say("declined", "metal_plugin is not 1 among the boot-args (metal_plugin=0: off)");
+			return;
+		}
+		full = true;
 	}
-	/* a program named by the owner: metal_procs=NAME,NAME or /redwood/etc/metal-procs (none by default) */
+	/* a program named by the owner: metal_procs=NAME,NAME or /redwood/etc/metal-procs; Apple Maps by default */
 	if (!metal_allow_arg(args, "metal_procs", value, sizeof(value))) {
 		value[0] = '\0';
 	}
@@ -147,8 +158,16 @@ plugin_decide(void)
 		file[got > 0 ? got : 0] = '\0';
 		close(fd);
 	}
-	if (metal_listed(name, value, ',') || metal_listed(name, file, '\n')) {
+	if (metal_listed(name, METAL_PROCS_DEFAULT, ',')) {
+		snprintf(why, sizeof(why), "%s is one of the programs given the device by default (%s; metal_plugin=0: none)",
+		    name, METAL_PROCS_DEFAULT);
+	} else if (metal_listed(name, value, ',') || metal_listed(name, file, '\n')) {
 		snprintf(why, sizeof(why), "%s is named in metal_procs= or %s", name, METAL_PROCS_FILE);
+	} else if (!full) {
+		plugin_say("declined", "neither a program given the device by default (" METAL_PROCS_DEFAULT ") nor one named "
+		    "in metal_procs= or " METAL_PROCS_FILE "; an application has the device its own library registers "
+		    "(metal_plugin=1: Metal's discovery hands it to the applications the rules allow as well)");
+		return;
 	} else {
 		/* the applications' rules, inject_alioth_metal.c's */
 		answer = metal_allow_application(args, bundle_id, sizeof(bundle_id), why, sizeof(why));
