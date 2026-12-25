@@ -7,9 +7,7 @@
 
 The stock iOS 16.5 (`20F66`) user space on the **Xiaomi POCO F4 / Redmi K40S** (`munch`, Qualcomm Snapdragon 870 /
 **SM8250-AC**, Adreno 650, UFS), running on Apple's open-source Darwin kernel (XNU `xnu-8796.121.2`) with our own
-boot loader and drivers. Built on [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and adapted from
-[xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth); this phone's code lives under
-[devices/munch/](devices/munch/).
+boot loader and drivers.
 
 **By default nothing is flashed (a RAM boot).** The loader goes into RAM through `fastboot boot` from a computer,
 iOS runs from RAM for one session, and a reboot brings the phone back to Android with its data untouched; the kit's
@@ -202,8 +200,7 @@ Community & port updates: [Telegram](https://t.me/ProjectIseng).
 ## Credits
 
 [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and its team (kernel port, loader, common drivers, user space
-and `hakios-metal`), [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth) (Redmi K40 / POCO F3 port:
-GPU, Metal, display, camera, `bt_hid`, `usbsh_fork`, `w25-umem`, and experimental dual-boot code adapted here),
+and `hakios-metal`), [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth) (Redmi K40 / POCO F3 port),
 [dekefake/hackios-op8pro](https://github.com/dekefake/hackios-op8pro) (OnePlus 8 Pro port: X55, MHI and Sahara),
 [dumpcode404/xiaomi_sm8250_kernel_e404_fork](https://github.com/dumpcode404/xiaomi_sm8250_kernel_e404_fork) (POCO F4
 Android kernel reference), [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), Mesa (`freedreno`,
