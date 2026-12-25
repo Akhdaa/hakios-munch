@@ -392,6 +392,7 @@ FEATURE_SECTIONS = [
         ("dsu_data", "0", "1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map)."),
         ("dsu_newfs", "0", "1 permits first-time formatting of a newly claimed DSU HFS+ data area."),
         ("var_hfs_new", "0", "1 permits DSU HFS+ formatting when the first block is empty."),
+        ("sysapps_rescan", "0", "1 rescans and re-registers /Applications/*.app when the system image changes on a kept data volume; 2 rescans every boot."),
         ("fpd_hfs", "1", "0 disables File Provider eligibility for the Munch RAM or HFS+ data volume."),
         ("hfs_fpfs", "1", "0 disables HFS+ and RAM sync-root compatibility and neutral VFS read replies."),
         ("usb_hsphy", "0", "1 reads USB HS PHY tuning; 2 also votes on its existing rail."),

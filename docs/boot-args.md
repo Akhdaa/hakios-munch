@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **983 arguments**: 718 read by the kernel, 43 by the loader, 291 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **984 arguments**: 718 read by the kernel, 43 by the loader, 292 by user space (one is read in more than one place).
 
 ## Defaults on POCO F4 (`munch`)
 
@@ -183,6 +183,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `dsu_data` | 0 | 1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map). |
 | `dsu_newfs` | 0 | 1 permits first-time formatting of a newly claimed DSU HFS+ data area. |
 | `var_hfs_new` | 0 | 1 permits DSU HFS+ formatting when the first block is empty. |
+| `sysapps_rescan` | 0 | 1 rescans and re-registers /Applications/*.app when the system image changes on a kept data volume; 2 rescans every boot. |
 | `fpd_hfs` | 1 | 0 disables File Provider eligibility for the Munch RAM or HFS+ data volume. |
 | `hfs_fpfs` | 1 | 0 disables HFS+ and RAM sync-root compatibility and neutral VFS read replies. |
 | `usb_hsphy` | 0 | 1 reads USB HS PHY tuning; 2 also votes on its existing rail. |
@@ -940,7 +941,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  | 1 permits DSU HFS+ formatting when the first block is empty. |
 
-### User space (341)
+### User space (342)
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
@@ -1262,6 +1263,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `sound_dump` | K | `hakios.munch_amp.c` | `CONFIG_SOUND_DUMP` |  |  |
 | `state_shaders` | U | `ipainstall.m` | `CONFIG_STATE_SHADERS` |  | 1 saves compiled shaders and Metal translations inside saved app states. |
 | `switcher_wallpaper` | U | `inject_sb.c` | `CONFIG_SWITCHER_WALLPAPER` |  |  |
+| `sysapps_rescan` | U | `ipainstall.m` | `CONFIG_SYSAPPS_RESCAN` |  | 1 rescans and re-registers /Applications/*.app when the system image changes on a kept data volume; 2 rescans every boot. |
 | `tap_to_wake` | U | `inject_sb.c` | `CONFIG_TAP_TO_WAKE` |  | 0 seeds Tap to Wake off, 1 retains iOS default. |
 | `tel_old` | U | `hk_telephony.m` | `CONFIG_TEL_OLD` |  |  |
 | `torch_idle` | K | `hakios.munch_torch.c` | `CONFIG_TORCH_IDLE` |  |  |
