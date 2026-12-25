@@ -1,123 +1,108 @@
-# HakiOS for the POCO F4 (`munch`)
+# iOS 16 on the POCO F4 / Redmi K40S (`munch`)
 
-HakiOS on the **Xiaomi POCO F4** (`munch`, also sold as the Redmi K40S): Qualcomm Snapdragon 870 (**SM8250-AC**),
-Adreno 650, UFS. Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) with an iOS 16.5 user space, built on
-[HakiOS](https://github.com/oosexgang/hakios-xnu-kernel).
+> **Issues and fixes are welcome.** Found a bug, have a question, or know how something should be fixed? Please
+> open an [issue](https://github.com/Akhdaa/hakios-xiaomi-munch/issues). Include your phone model, RAM, region,
+> Android/firmware version, and your `reserved-memory` list when reporting boot or hardware issues — leave out
+> serial numbers, IMEIs, Wi-Fi names/passwords, and Bluetooth/MAC addresses.
 
-It runs from RAM: the phone is started with `fastboot boot`, nothing is flashed, no partition is written, and a
-reboot gives the phone back to Android. This is a research bench with known defects, not a daily system.
+The stock iOS 16.5 (`20F66`) user space on the **Xiaomi POCO F4 / Redmi K40S** (`munch`, Qualcomm Snapdragon 870 /
+**SM8250-AC**, Adreno 650, UFS), running on Apple's open-source Darwin kernel (XNU `xnu-8796.121.2`) with our own
+boot loader and drivers. Built on [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and adapted from
+[xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth); this phone's code lives under
+[devices/munch/](devices/munch/).
 
-**Latest release: [munch kit 1.4.1](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.4.1)**.
-How to use it: [The kit](#the-kit-the-easy-way).
+**By default nothing is flashed (a RAM boot).** The loader goes into RAM through `fastboot boot` from a computer,
+iOS runs from RAM for one session, and a reboot brings the phone back to Android with its data untouched; the kit's
+`start.bat` starts iOS this way. The system image can also be stored as an Android DSU image (a file Android keeps
+in its own storage, with no repartitioning).
 
-`main` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes the port needed in the
-common tree.
+**Optionally, without a computer (experimental, untested on POCO F4):** an untethered `boot_a` dual-boot port from
+`hakios-alioth` is included behind `LOADER_BOOTPART=1` ([docs/dualboot.md](docs/dualboot.md)). It has **not** been
+tested on POCO F4 hardware yet; the default boot remains strictly RAM-only.
 
-## The kit (the easy way)
-
-[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**, the prebuilt kernel, our userland and a
-Mu-Silicium build, half of a bootable package. The other half is made on your computer, from the iOS 16.5 IPSW (from
-Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
-
-1. Unzip the kit, connect the phone in Android with USB debugging on, and run `assemble.bat` (Windows with WSL) or
-   `bash assemble.sh` (Linux). It first asks about a partition backup, sensors, cellular, System Check, Sileo and
-   Wi-Fi. Already have the iOS 16.5 IPSW? Drop it on `assemble.bat`, or drag it into the window when asked.
-2. Run `start.bat` in the `ios-munch` folder it makes. With Sileo in the package it asks at each boot whether to
-   use it.
-3. To go back to Android, slide to power off (hold the side button for two seconds) and start the phone again.
-
-| Folder | What it is |
-|---|---|
-| `ios-munch/` | The package: `start.bat` boots iOS, `get-log.bat` saves the log, `settings.txt` adds boot options (its last lines list optional ones: remove the `#` to turn one on). It holds Apple's files, your phone's firmware and your Wi-Fi password. |
-| `munch-backups/` | The backup of your phone's partitions as `.img` files, made only if you ask for it. They are read from the phone and never written back by the kit. They can hold your IMEI, addresses and calibration. |
-
-Keep both to yourself. Details: [devices/munch/kit/README.md](devices/munch/kit/README.md).
-
-Experimental and not tested, outside the default RAM boot: booting the system from storage instead of RAM,
-[tools/storage-boot](tools/storage-boot/README.md) (a file on `/data`), [tools/ufs-boot](tools/ufs-boot/README.md)
-(HakiOS's base design, a `darwin` partition), and untethered `boot_a` dual boot
-([docs/dualboot.md](docs/dualboot.md), `LOADER_BOOTPART=1`, untested on POCO F4).
-
-### What you need
-
-Kit assembly needs Linux or Windows with WSL, about 20 GB of free space, and a rooted POCO F4 with an unlocked bootloader.
-The [kit guide](devices/munch/kit/README.md#what-you-need) lists the requirements and assembly steps.
-
-### From the repository, without a release
-
-1. **Download a dev build.** Sign in to GitHub, open the successful [dev run](https://github.com/Akhdaa/hakios-xiaomi-munch/actions/workflows/dev.yml)
-   for the commit you want, and download the artifact `munch-dev`. It holds `munch-kit-dev-<commit>.zip`, with the
-   seven-character commit ID in its name. Unpack both zips and follow the kit instructions above. Artifacts last 14 days.
-2. **Build a kit on your computer.** In a clean checkout on Linux or WSL, install the Linux build packages, ldid, 7-Zip
-   with APFS support, and Theos with its Linux toolchain and iPhoneOS16.5.sdk. The [dev workflow](.github/workflows/dev.yml)
-   has the setup commands. Run `METAL=1 bash devices/munch/kit/build-kit.sh ../kit-out`. The script fetches the public
-   build inputs and leaves `munch-kit-<version>.zip` in `../kit-out/`. A phone is needed only at assembly time.
-3. **Build each part by hand.** Follow the kernel, loader and userland steps in the [munch build guide](devices/munch/README.md#what-you-need).
+iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
+[munch kit 1.4.1](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.4.1)**.
 
 ## What works
 
-"Works" means seen working on the phone in a RAM run, not only built. Details and measurements, part by part:
-[devices/munch/README.md](devices/munch/README.md).
+"Works" means seen working on the phone in a RAM run, not only built. Part-by-part details and measurements:
+[devices/munch/README.md](devices/munch/README.md). Every boot argument: [docs/boot-args.md](docs/boot-args.md).
 
-| Part | State | In short |
+| Area | State | Details |
 |---|---|---|
-| Boot | works | `fastboot boot`, then the system image to RAM (about 100 s) |
-| Display | works | 120 Hz by default in the kit (`PANEL_HZ=60` for 60 Hz); brightness, Auto-Brightness and Night Shift. The slider does not follow Auto-Brightness, as on hakios-alioth |
-| Touch, buttons | works | 10 fingers; power and volume |
-| CPU | works | all 8 cores; the clocks follow the load |
-| GPU | works | Adreno 650 through Mesa (OpenGL ES), 305 to 670 MHz; `gpu_umem=1` (on by default) puts large client buffers in task memory with 3.5 GB GPU VA space (`SPACE_TABLES=1800`). System Check's GPU tab: 83 of 83 pass |
+| Boot | works | `fastboot boot`, then the system image uploaded to RAM (about 100 s) |
+| Display | works | 120 Hz by default in the kit (`PANEL_HZ=60` for 60 Hz); brightness, Auto-Brightness and Night Shift. The slider does not follow Auto-Brightness, as on `hakios-alioth` |
+| Accessibility | works | AssistiveTouch, Control Center, Bold Text, Night Shift, Auto-Brightness and Tap to Wake (on by default; Settings > Accessibility > Touch) |
+| Input | works | 10-finger touch screen, power and volume buttons |
+| CPU | works | all 8 cores; clocks follow the load (`cpufreq_hwtop=1` optional in `settings.txt`) |
+| GPU | works | Adreno 650 through Mesa (freedreno): OpenGL ES 1/2/3, GLKit, SceneKit, SpriteKit, Core Image. System Check's GPU tab: 83 of 83 pass. `gpu_umem=1` (on by default) puts large client buffers in task memory with 3.5 GB GPU VA space (`SPACE_TABLES=1800`) |
 | Metal | works | in installed apps (`metal=1`), with `metal_fd_sync_prog=1` on by default (program-switch idle wait for the A650 GPU hang). System Check's Metal tab passes with `metal_plugin=1` in `settings.txt`. The desktop stays on OpenGL ES (`fb_compose=1` optional) |
-| Wi-Fi | works | QCA6390; joins a network from Settings |
-| Bluetooth | works | earbuds and speakers pair and play sound (kit takes iOS's audio plug-in from your IPSW); `bt_hid=1` forwards Bluetooth keyboards/mice via `libhakios.bthid.dylib` (AssistiveTouch for pointer); BD_ADDR validation falls back to a serial hash without reading `/mnt/vendor/persist`. Other devices see the phone as "iPhone" |
-| Sound, microphone | works | both speakers; Voice Memos records |
-| Camera | works | wide and front in Camera.app; the ultra-wide is not started. Magnifier opens but its picture is not live yet |
+| Wi-Fi | works | QCA6390; joins a configured network at boot (`wifi_file=1`) or from Settings > Wi-Fi; `wifi_rssi_bounds=1`, `munch_wifi_autojoin=1`, `wifi_mimo=1`, and `wifi_ht_ampdu=3` configurable in `settings.txt` |
+| Bluetooth | works | earbuds and speakers pair and play sound (kit takes iOS's audio plug-in from your IPSW). `bt_hid=1` forwards Bluetooth keyboards and mice via `libhakios.bthid.dylib` (turn on AssistiveTouch for the pointer). BD_ADDR validation falls back to a serial hash without reading `/mnt/vendor/persist`. Other devices see the phone as "iPhone" |
+| Sound, microphone | works | both speakers (`amp_lead_ms=40` optional in `settings.txt` for TFA9874 wake); Voice Memos records |
+| Camera | works | wide and front in Camera.app; ultra-wide is not started. Magnifier opens (`cam_noprimary=1`, `cam_bigout=1` on by default; live picture still in progress) |
 | Flashlight | works | from Control Center, with its levels |
 | Haptics | works | Awinic AW86927 (`haptic_cap` software gain cap; `alioth`'s AW8697 `haptic_bst_vo` is not used on POCO F4) |
-| Sensors | works | light, motion, gyroscope, compass and rotation; proximity (`prox=1`) starts its service but finds no sensor in SEE yet |
+| Sensors | works | ambient light, motion, gyroscope, compass and rotation; proximity (`prox=1`) starts its service but finds no sensor in SEE yet |
 | Battery | works | level and charging (`munch_charge=1`); optional low-battery shutdown protection (`lowbatt=1`); slow from a computer's port |
-| Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
-| Thermal | partial | the prime core and the GPU slow down when hot; the stop at 105 °C is not yet seen |
-| Cellular | partial | X55, one SIM, with iOS's own CommCenter: the LTE icon and signal bars, Settings > Cellular, and mobile data (the kernel runs the data session beside CommCenter, `munch_cc_kernel_data=1`). Calls and SMS do not work yet. Dual SIM (`munch_dsds=1`) is off by default and not tested with this data path. The modem needs a cold start (power the phone fully off first) and its first start still fails now and then |
-| Location | works | the X55's GPS feeds Location Services (Maps, the compass's position) |
-| Weather | works | the forecast from Open-Meteo in the Weather app and its widget |
-| IPA Installer | works | installs an app from a file picked with Choose File |
-| Sileo | works | with the `JB=1` image (Procursus bootstrap); `start.bat` asks at each boot whether to use it |
-| Deep sleep | no | idle cores wait; no system suspend. `sleep_census=1` logs what keeps the phone awake |
-| USB to a computer as an iPhone | no | the paired-USB image (`USB_IPHONE=mux`) froze the phone within minutes; kits are built without it |
-| Compute DSP | not tried | `cdsp=1` (off by default) needs the cDSP firmware pulled from Android; the driver builds |
+| Cellular | partial | X55, one SIM, with iOS's own CommCenter: LTE icon, signal bars, Settings > Cellular, and mobile data (`munch_cc_kernel_data=1`). Calls and SMS do not work yet. Dual SIM (`munch_dsds=1`) is off by default and untested with this data path. Cold start is recommended |
+| Location, Weather | works | X55 GPS feeds Location Services (Maps, compass); Weather uses Open-Meteo |
+| NFC | partial | NXP SN100 answers and the reader comes up (`nfc=2`); Core NFC reader sessions (`corenfc`); reading real cards not yet verified on this phone |
 | Passcode | works | set, change and unlock with a passcode (`MUNCH_PASSCODE=1` image) |
-| NFC | partial | NXP SN100 answers and the reader comes up (`nfc=2`); Core NFC reader sessions for apps (`corenfc`); reading cards and tags not yet tried on this phone |
-| Tap to Wake | works | on by default; Settings > Accessibility > Touch > Tap to Wake |
-| Apple ID, Face ID | no | no Apple services; there is no Secure Enclave |
-| Data across reboots | no, by design | everything lives in RAM |
+| Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
+| Thermal | partial | prime core and GPU slow down when hot; the 105 °C stop is not yet seen |
+| Apps, Sileo | works | IPA installer and Wi-Fi push at boot (`apps-push.ps1`); Sileo with the `JB=1` image (Procursus bootstrap) |
+| DSU | works | optional system image on Android's DSU storage (no repartitioning), via `start.bat` |
+| Untethered dual boot | untested | experimental `boot_a` dual-boot port from `hakios-alioth` ([docs/dualboot.md](docs/dualboot.md), `LOADER_BOOTPART=1`); **not tested on POCO F4 hardware** |
+| Data across reboots | no, by design | everything lives in RAM by default |
 
-Known problems: the music panel on the lock screen flickers (MediaRemoteUI crashes and is started again); a tear
-line can show while things move fast; about five minutes after the screen locks, iOS's background work keeps the
-small cores busy and the phone warm while the screen stays off.
+Companion apps bundled or supported by the kit: [System Check](https://github.com/xiongnemo/ios-system-check),
+[Map](https://github.com/xiongnemo/ios-map), and [LocalSend](https://github.com/localsend/localsend) (built by
+[ios-alioth-devtools](https://github.com/xiongnemo/ios-alioth-devtools)).
 
-Early reset: a system before commit 23eb6c1 could reset to Android about 6 to 12 seconds after the kernel started, in
-some boots only. The likely cause is the camera giving back SMMU match registers that another driver (the sound or the
-sensors' DSP) had taken since. With the fix 21 boots on 30 November, watched for 5 minutes each, all stayed up, some of
-them in the very order in which an earlier one had reset.
+## Metal
 
-## What is here
+iOS's own Metal framework stays; what sits underneath is this port's:
 
-| Path | What |
-|---|---|
-| `devices/munch/` | the device: drivers (display, touch, camera, torch, modem, Wi-Fi, audio, Bluetooth), configuration, UEFI platform sources, firmware script |
-| `hakios-metal/` | the Metal driver for the Adreno, through the kernel's GPU driver, with its host tests |
-| `userland/src/HakiosMetalCA.m` | the CoreAnimation plug-in that puts the desktop on Metal |
-| `drivers/`, `xnuloader/`, `xnu/`, `userland/`, `tools/` | HakiOS's common tree with the changes this port needed |
+- **The device.** Installed apps get an `MTLDevice` from `/redwood/lib/libhakios.metal.dylib`: command buffers, render
+  and compute encoders, buffers, textures, IOSurfaces and drawables. With `metal_plugin=1` Apple's own discovery finds
+  the same driver.
+- **The shaders.** Metal AIR bitcode is translated into Mesa NIR (`tools/mesa/metal/air`) and compiled for Adreno 650
+  by Mesa's `ir3` compiler, with results cached on disk.
+- **The GPU work.** Encoders replay into Mesa 25.0.7's Gallium `freedreno` driver (`/redwood/lib/libhakios.air.dylib`),
+  drawing in tiles in GMEM and submitting through the kernel's GPU driver.
 
-## Not here, by design
+Key Metal/GPU updates ported from `hakios-alioth` (through `95b156b`):
 
-- No file of iOS. The user space is laid out from an iPhone X IPSW (iOS 16.5, 20F66) you get yourself.
-- No firmware of Qualcomm's or Xiaomi's. It comes off your own phone (`devices/munch/pull-firmware.sh`).
-- No serial numbers, MAC addresses, IMEI, or sensor and modem calibration. The Mu-Silicium build and the device tree
-  under `devices/munch/prebuilt/` are here, as in hakios-alioth; the tree's serial number and chip ID are zeroed.
-- No keys, no activation, no Apple services (Apple ID, iCloud, App Store), no DRM circumvention.
-- No writes to the phone's storage: no `fastboot flash`, no partition written. The modem's file systems, once
-  cellular gets that far, are to be served read only.
+- **`metal_fd_sync_prog=1` (on by default):** waits for GPU idle before draws whose program changes, fixing the A650
+  vertex/fragment overlap hang (`metal_fd_sync_prog=0` turns it off).
+- **`gpu_hang_forgive=1` (on by default):** resets a hung GPU after about 2 s and lets the app continue drawing.
+- **`gpu_umem=1` (on by default):** allocates large GPU buffers (`>= 1 MB`, or `gpu_umem=K` KB) in the app's own task
+  memory instead of the kernel's data range, and raises per-client GPU VA space to 3.5 GB (`SPACE_TABLES=1800`).
+
+All `metal_*` switches are documented in [docs/boot-args.md](docs/boot-args.md).
+
+## Not yet
+
+- **Compositor on Metal:** the home screen stays on OpenGL ES by default (`fb_compose=1` is available as an option in
+  `settings.txt`).
+- **Deep sleep:** idle cores wait, with no system suspend yet. `sleep_census=1` logs what keeps the phone awake.
+- **USB to a computer as an iPhone:** the paired-USB image (`USB_IPHONE=mux`) froze the phone within minutes; kits are
+  built without it.
+- **Compute DSP:** `cdsp=1` (off by default) needs the cDSP firmware pulled from Android; the driver builds, not tried
+  on the phone yet.
+- **Cellular calls, SMS and dual SIM:** mobile data works on one SIM; calls, SMS and `munch_dsds=1` are not working or
+  untested yet.
+- **Untethered dual boot from `boot_a`:** ported and build-checked, but **not tested on POCO F4 hardware**
+  ([docs/dualboot.md](docs/dualboot.md)).
+- **AirDrop: not supported.** The QCA6390 firmware has no monitor mode, so Apple's AWDL protocol cannot be built on it.
+  Use [LocalSend](https://github.com/localsend/localsend) over Wi-Fi instead.
+- **Apple ID, Face ID:** no Apple services and no Secure Enclave.
+- **Known visual glitches:** the lock-screen music panel flickers (MediaRemoteUI restarts); a tear line can show
+  during fast motion; background work can warm the small cores after the screen locks.
+
+Early reset note: builds before commit `23eb6c1` could reset to Android 6–12 s after kernel start in some boots
+(SMMU match registers released by the camera driver). That fix passed 21 consecutive 5-minute boots.
 
 ## The phone it is developed on
 
@@ -129,33 +114,75 @@ yours:
 | Model | POCO F4, `22021211RG` (Global), `hwc=GLOBAL` |
 | Memory, storage | 8 GB RAM, 256 GB UFS |
 | Android on it | HyperOS 4, the Ki project's port (ID) by `@lukzy_kyy` (not Xiaomi's own build for munch) |
+| Android kernel reference | [`dumpcode404/xiaomi_sm8250_kernel_e404_fork`](https://github.com/dumpcode404/xiaomi_sm8250_kernel_e404_fork) |
 | Modem firmware | `2.5.1.c1-14.1-0324_0657_6488b87c` (Android's baseband version) |
 | `reserved-memory` | as in [`prebuilt/device-tree.dtb`](devices/munch/prebuilt/device-tree.dtb): `removed_region@80b00000` (0x5300000 long), then `pil_gpu_region@8681a000`, `pil_slpi_region@88c00000`, `pil_adsp_region@8bb00000`, `cont_splash_region@9c000000` among the others |
 
 What is fitted to this phone so far:
 
-- The device tree the boot stage hands the kernel is this phone's (`devices/munch/prebuilt/device-tree.dtb`), not
-  your phone's. With it are the Mu-Silicium build it boots (`prebuilt/SILICIUM_UEFI.fd`, `prebuilt/BootShim.bin`).
-- Three drivers put their firmware at addresses taken from this phone's `reserved-memory`: the GPU's zap shader
-  (`pil_gpu_region`, `0x8681a000`), the sensor DSP (`pil_slpi_region`, `0x88c00000`) and the audio DSP
-  (`pil_adsp_region`, `0x8bb00000`). Firmware can move these regions: if the kernel stops early or a part does not
-  start on your phone, compare yours. Taking them from your own phone is planned.
-- The display: Silicium's framebuffer at `0x9c000000` (`cont_splash_region`; 1080 x 2400, 4320 bytes a row).
+- The device tree handed to the kernel is this phone's (`devices/munch/prebuilt/device-tree.dtb`), with serial number
+  and chip ID zeroed, paired with `prebuilt/SILICIUM_UEFI.fd` and `prebuilt/BootShim.bin`.
+- Three drivers load firmware at addresses from this phone's `reserved-memory`: `pil_gpu_region` (`0x8681a000`),
+  `pil_slpi_region` (`0x88c00000`), and `pil_adsp_region` (`0x8bb00000`). If your firmware places these elsewhere,
+  compare yours with `adb shell ls /proc/device-tree/reserved-memory/` (no root needed).
+- The display framebuffer sits at `0x9c000000` (`cont_splash_region`; 1080 × 2400, 4320 bytes/row).
 
-To compare yours, in Android: `adb shell ls /proc/device-tree/reserved-memory/` lists the regions with their
-addresses (no root needed); with root, `adb shell su -c 'cat /sys/firmware/fdt' > fdt.bin` gives the whole tree
-(`dtc -I dtb -O dts fdt.bin`). Don't share that file as it is: its `/chosen` node has your phone's serial number.
+## Getting a package you can boot
 
-**If you try it on your own phone and something goes wrong, please
-[open an issue](https://github.com/Akhdaa/hakios-xiaomi-munch/issues).** Say which phone it is (model, RAM, region,
-ROM and firmware version) and what happened, and attach your `reserved-memory` list. Leave out anything personal:
-the serial number, IMEI, Wi-Fi names and passwords, Bluetooth and MAC addresses.
+[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**: prebuilt kernel, userland,
+and Mu-Silicium UEFI (one half). The other half is built on your computer from Apple's iOS 16.5 IPSW (6.2 GB) and your
+own phone's firmware (root, read only).
 
-This section follows [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s.
+### What you need
+
+Linux or Windows with WSL, about 20 GB of free space, an Internet connection, and a rooted POCO F4 with an unlocked
+bootloader and USB debugging enabled. Full details: [devices/munch/kit/README.md](devices/munch/kit/README.md#what-you-need).
+
+1. Unzip the kit, connect the phone in Android with USB debugging on, and run `assemble.bat` (Windows with WSL) or
+   `bash assemble.sh` (Linux). Already have the iOS 16.5 IPSW? Drop it on `assemble.bat` or drag it in when asked.
+2. Run `start.bat` in the `ios-munch` folder it creates (option `1` boots strictly in RAM). With Sileo included it
+   asks at each boot whether to use it.
+3. To return to Android, hold the side button for two seconds, slide to power off, and start the phone again.
+
+| Folder | What it is |
+|---|---|
+| `ios-munch/` | Boot package: `start.bat` boots iOS, `get-log.bat` fetches logs, `settings.txt` adds boot options (remove `#` on optional lines to enable them). Holds Apple's files, your phone's firmware, and your Wi-Fi password. |
+| `munch-backups/` | Optional read-only partition backups as `.img` files (created only if you ask). Can hold your IMEI, addresses, and calibration. |
+
+Keep both folders private.
+
+### From the repository, without a release
+
+1. **Download a dev build.** Sign in to GitHub, open a successful
+   [dev run](https://github.com/Akhdaa/hakios-xiaomi-munch/actions/workflows/dev.yml), and download the `munch-dev`
+   artifact (`munch-kit-dev-<commit>.zip`, kept for 14 days). Unpack and run `assemble` as above.
+2. **Build a kit on your computer.** Install the build packages, `ldid`, 7-Zip with APFS support, and Theos with
+   `iPhoneOS16.5.sdk` (see [.github/workflows/dev.yml](.github/workflows/dev.yml)), then run
+   `METAL=1 bash devices/munch/kit/build-kit.sh ../kit-out`.
+3. **Build each part by hand.** Follow [devices/munch/README.md](devices/munch/README.md#what-you-need).
+
+## What is here
+
+| Path | What |
+|---|---|
+| `devices/munch/` | Device drivers (display, touch, camera, torch, modem, Wi-Fi, audio, Bluetooth), configuration, UEFI platform sources, host tests, firmware/kit scripts, and experimental dualboot |
+| `hakios-metal/` | Metal driver for Adreno through the kernel's GPU driver, with host tests |
+| `userland/src/HakiosMetalCA.m` | CoreAnimation plug-in for Metal desktop rendering |
+| `drivers/`, `xnuloader/`, `xnu/`, `userland/`, `tools/` | HakiOS common tree with the changes this port needs |
+
+## Not in this repository
+
+- No file of iOS (user space is assembled from your own copy of the iOS 16.5 IPSW).
+- No firmware of Qualcomm's or Xiaomi's (pulled read-only from your own phone by `pull-firmware.sh`).
+- No serial numbers, MAC addresses, IMEIs, or sensor/modem calibration (`device-tree.dtb` has serial/chip ID zeroed).
+- No keys, no activation, no Apple services (Apple ID, iCloud, App Store), no DRM circumvention.
+- No writes to the phone's storage in the default RAM boot.
+
+Experimental and not tested outside the default RAM boot: [tools/storage-boot](tools/storage-boot/README.md) (a file on
+`/data`), [tools/ufs-boot](tools/ufs-boot/README.md) (a `darwin` partition), and untethered `boot_a` dual boot
+([docs/dualboot.md](docs/dualboot.md)).
 
 ## Building and running
-
-What you need and the full steps: [devices/munch/README.md](devices/munch/README.md#what-you-need). In short:
 
 ```sh
 make munch_defconfig DEVICE=munch
@@ -165,27 +192,27 @@ make kernel JOBS=12
 XL_SECS=1800 ./xl run
 ```
 
-Every kernel argument: [docs/boot-args.md](docs/boot-args.md). From Windows without WSL, `tools/mk-winboot.sh`
-makes a folder with `boot-ios.bat`. HakiOS's general guides: [docs/](docs/index.md).
+Full boot-argument reference: [docs/boot-args.md](docs/boot-args.md). General HakiOS guides: [docs/](docs/index.md).
+From Windows without WSL, `tools/mk-winboot.sh` creates a folder with `boot-ios.bat`.
 
 ## Documentation
 
-Documentation of the port: [Telegram](https://t.me/ProjectIseng).
+Community & port updates: [Telegram](https://t.me/ProjectIseng).
 
 ## Credits
 
-[HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and its team (the kernel port, loader, common drivers,
-user space and hakios-metal), [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth) (the POCO F3 / K40
-port: GPU, Metal, display and camera code this port is adapted from),
-[dekefake/hackios-op8pro](https://github.com/dekefake/hackios-op8pro) (the OnePlus 8 Pro port: X55, MHI and Sahara),
-[Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), Mesa
-(freedreno, ir3), Apple's open-source releases (xnu and friends), and Qualcomm's and Xiaomi's published Linux
-kernel sources for the hardware details.
+[HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and its team (kernel port, loader, common drivers, user space
+and `hakios-metal`), [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth) (Redmi K40 / POCO F3 port:
+GPU, Metal, display, camera, `bt_hid`, `usbsh_fork`, `w25-umem`, and experimental dual-boot code adapted here),
+[dekefake/hackios-op8pro](https://github.com/dekefake/hackios-op8pro) (OnePlus 8 Pro port: X55, MHI and Sahara),
+[dumpcode404/xiaomi_sm8250_kernel_e404_fork](https://github.com/dumpcode404/xiaomi_sm8250_kernel_e404_fork) (POCO F4
+Android kernel reference), [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), Mesa (`freedreno`,
+`ir3`), Apple's open-source releases (`xnu` and friends), and Qualcomm's/Xiaomi's published Linux kernel sources.
 
 ## Licenses
 
-The XNU patch and the files derived from it are under the Apple Public Source License 2.0 ([LICENSE.APSL](LICENSE.APSL)),
-the rest under MIT ([LICENSE](LICENSE)), as the file headers say. Third parties: [NOTICE](NOTICE),
+The XNU patch and files derived from it are under the Apple Public Source License 2.0 ([LICENSE.APSL](LICENSE.APSL));
+the rest is under MIT ([LICENSE](LICENSE)), as file headers state. Third parties: [NOTICE](NOTICE),
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [COMPLIANCE.md](COMPLIANCE.md). What is and is not distributed:
 [LEGAL.md](LEGAL.md). None of this is legal advice.
 
