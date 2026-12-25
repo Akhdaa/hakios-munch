@@ -6,9 +6,17 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 D=${APPLEID_DEPS:-$ROOT/xnu-deps/build/appleid}
-SDK=${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk
-CC="$ROOT/xnu-deps/host/bin/xnu-clang"
-CXX="$ROOT/xnu-deps/host/bin/xnu-clang++"
+THEOS_DIR=${THEOS:-$HOME/theos}
+SDK="$THEOS_DIR/sdks/iPhoneOS16.5.sdk"
+LD64=""
+for cand in "$ROOT/xnu-deps/host/bin/ld64" "$THEOS_DIR/toolchain/linux/iphone/bin/ld" "$(command -v ld64.lld 2>/dev/null || true)"; do
+	if [ -x "$cand" ]; then LD64="$cand"; break; fi
+done
+[ -n "$LD64" ] || { echo "mk-nacd-deps.sh: no Mach-O ld64/ld64.lld found" >&2; exit 1; }
+LIBTOOL=$(command -v llvm-libtool-darwin || command -v "$THEOS_DIR/toolchain/linux/iphone/bin/libtool" || command -v libtool || true)
+[ -n "$LIBTOOL" ] || { echo "mk-nacd-deps.sh: no libtool/llvm-libtool-darwin found" >&2; exit 1; }
+CC=$(command -v clang)
+CXX=$(command -v clang++)
 AR=$(command -v llvm-ar || command -v ar)
 JOBS=$(nproc 2>/dev/null || echo 4)
 P="$D/prefix"
@@ -36,11 +44,11 @@ fetch_sha "$D/unicorn-2.1.1" "https://github.com/unicorn-engine/unicorn.git" "$U
 
 if [ ! -f "$P/lib/libunicorn_arm64.a" ]; then
 	echo "mk-nacd-deps.sh: building Unicorn 2.1.1 ARM64 (strict W^X)..."
-	python3 - "$D/unicorn-2.1.1" "$P" "$SDK" "$CC" "$AR" "$JOBS" <<'PY'
+	python3 - "$D/unicorn-2.1.1" "$P" "$SDK" "$CC" "$LD64" "$LIBTOOL" "$AR" "$JOBS" <<'PY'
 import os, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
-src_orig, prefix, sdk, cc_bin, ar_bin, jobs = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+src_orig, prefix, sdk, cc_bin, ld64_bin, libtool_bin, ar_bin, jobs = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
 
 def replace_once(path, old, new, label):
     txt = path.read_text(encoding="utf-8")
@@ -139,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix="unicorn-ios-arm64-", dir=str(prefix.par
         "  esc=$(printf \"%s\" \"$a\" | sed \"s/'/'\\\\\\\\''/g\")\n"
         "  out=\"$out '$esc'\"\n"
         "done\n"
-        f"eval \"exec {cc_bin} -arch arm64 -miphoneos-version-min=16.0 -isysroot '{sdk}' $out\"\n",
+        f"eval \"exec {cc_bin} -target arm64-apple-ios16.5 -isysroot '{sdk}' --ld-path='{ld64_bin}' -w $out\"\n",
         encoding="utf-8",
     )
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -150,8 +158,12 @@ with tempfile.TemporaryDirectory(prefix="unicorn-ios-arm64-", dir=str(prefix.par
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_SYSTEM_NAME=iOS",
         "-DCMAKE_SYSTEM_PROCESSOR=arm64",
+        "-DCMAKE_OSX_ARCHITECTURES=arm64",
+        f"-DCMAKE_OSX_SYSROOT={sdk}",
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=16.5",
         f"-DCMAKE_C_COMPILER={wrapper}",
         f"-DCMAKE_AR={ar_bin}",
+        f"-Dlib_tool={libtool_bin}",
         "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
         "-DBUILD_SHARED_LIBS=OFF",
         "-DUNICORN_BUILD_TESTS=OFF",
@@ -187,7 +199,7 @@ fi
 if [ ! -f "$P/lib/libipa_nac_ios.a" ]; then
 	echo "mk-nacd-deps.sh: building iOSStore NAC subset (arm64 iOS 16.5)..."
 	IPA_CPP="$D/iOSStore/app/src/main/cpp"
-	IPA_CXXFLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $SDK -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I$IPA_CPP -isystem $P/include"
+	IPA_CXXFLAGS="-target arm64-apple-ios16.5 -isysroot $SDK -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -I$IPA_CPP -isystem $P/include"
 	IPA_SRCS="core/bytes.cpp core/compress.cpp core/crypto.cpp core/crypto_aes.cpp core/crypto_p256.cpp core/crypto_rsa.cpp core/der.cpp core/error.cpp core/fmt.cpp core/fs.cpp core/http.cpp core/io.cpp core/json.cpp core/log.cpp core/operation.cpp core/strings.cpp core/timeutil.cpp core/url.cpp core/zip.cpp emu/unicorn_engine.cpp assets/apfs.cpp assets/decmpfs.cpp assets/dyld_cache.cpp assets/dyld_export.cpp assets/lzbitmap.cpp assets/lzfse.cpp assets/sap_aea.cpp assets/sap_archive.cpp assets/sap_remote.cpp assets/sap_system_os.cpp sap/arm64_compat.cpp sap/machfixups.cpp sap/machimage.cpp sap/sap_images.cpp sap/sap_machine.cpp sap/sap_prelinked.cpp sap/sap_shims.cpp sap/sap_util.cpp"
 	IPA_OBJS=""
 	for rel in $IPA_SRCS; do
