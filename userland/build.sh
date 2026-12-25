@@ -584,7 +584,9 @@ if [ "${APPLEID:-0}" = 1 ]; then
 		SAPD_DIR="$HOME/hakios-build/sapd"
 	fi
 	AID=${APPLEID_DEPS:-../xnu-deps/build/appleid}
-	[ -f "$AID/prefix/lib/libapple_auth.a" ] || { echo "build.sh: APPLEID=1 needs $AID (tools/mk-appleid-deps.sh)" >&2; exit 1; }
+	if [ -z "$PREBUILT" ]; then
+		[ -f "$AID/prefix/lib/libapple_auth.a" ] || { echo "build.sh: APPLEID=1 needs $AID (tools/mk-appleid-deps.sh)" >&2; exit 1; }
+	fi
 	mkdir -p root/lib root/sbin root/share/appleid
 	for hook in akd16:anisette16 appleaccount16:appleaccount16 keychain16:keychain16 store16:store16 icloud16:icloud16 \
 	    apns16:apns16 compat16:compat16; do
@@ -597,15 +599,26 @@ if [ "${APPLEID:-0}" = 1 ]; then
 	    -install_name /redwood/lib/libhakios.fairplay.dylib -o obj/libhakios.fairplay.dylib src/appleid/inject_fairplay.c
 	cp obj/libhakios.fairplay.dylib root/lib/
 	$DYN -miphoneos-version-min=16.0 -fobjc-arc -framework Foundation -lobjc -o obj/munch_anisetted_launch src/appleid/munch_anisetted_launch.m
-	xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.0 -std=c++20 -fobjc-arc -O2 \
-	    -DMUNCH_FAIRPLAY="${MUNCH_FAIRPLAY:-1}" \
-	    -I"$AID/prefix/include" -I"$AID/apple-auth/include" -I"$AID/apple-auth/src" -o obj/munch_anisetted src/munch_anisetted.mm \
-	    "$AID/apple-auth/src/store/core.cpp" "$AID/prefix/lib/libapple_auth.a" "$AID/prefix/lib/libmbedtls.a" \
-	    "$AID/prefix/lib/libmbedx509.a" "$AID/prefix/lib/libmbedcrypto.a" -framework Foundation -framework Security -framework CoreFoundation
-	"${LDID:-ldid}" -S obj/munch_anisetted
+	if [ -n "$PREBUILT" ]; then
+		[ -f ../prebuilt/userland/munch_anisetted ] || { echo "build.sh: APPLEID=1 with PREBUILT=1 needs ../prebuilt/userland/munch_anisetted" >&2; exit 1; }
+		cmp -s ../prebuilt/userland/munch_anisetted obj/munch_anisetted || cp ../prebuilt/userland/munch_anisetted obj/munch_anisetted
+	else
+		xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.0 -std=c++20 -fobjc-arc -O2 \
+		    -DMUNCH_FAIRPLAY="${MUNCH_FAIRPLAY:-1}" \
+		    -I"$AID/prefix/include" -I"$AID/apple-auth/include" -I"$AID/apple-auth/src" -o obj/munch_anisetted src/munch_anisetted.mm \
+		    "$AID/apple-auth/src/store/core.cpp" "$AID/prefix/lib/libapple_auth.a" "$AID/prefix/lib/libmbedtls.a" \
+		    "$AID/prefix/lib/libmbedx509.a" "$AID/prefix/lib/libmbedcrypto.a" -framework Foundation -framework Security -framework CoreFoundation
+		"${LDID:-ldid}" -S obj/munch_anisetted
+	fi
 	install -m 0755 obj/munch_anisetted obj/munch_anisetted_launch root/sbin/
 	install -m 0644 org.munch.anisetted.plist root/LaunchDaemons/
-	if [ -f "$AID/prefix/lib/libipa_nac_ios.a" ] && [ -f "$AID/prefix/lib/libunicorn_arm64.a" ]; then
+	if [ -n "$PREBUILT" ]; then
+		if [ -f ../prebuilt/userland/munch_nacd ]; then
+			cmp -s ../prebuilt/userland/munch_nacd obj/munch_nacd || cp ../prebuilt/userland/munch_nacd obj/munch_nacd
+			install -m 0755 obj/munch_nacd root/sbin/
+			install -m 0644 org.munch.nacd.plist root/LaunchDaemons/
+		fi
+	elif [ -f "$AID/prefix/lib/libipa_nac_ios.a" ] && [ -f "$AID/prefix/lib/libunicorn_arm64.a" ]; then
 		xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.5 -std=c++20 -fobjc-arc -O2 \
 		    -I"$AID/iOSStore/app/src/main/cpp" -isystem "$AID/prefix/include" \
 		    -o obj/munch_nacd src/appleid/munch_nacd.mm \

@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y build-essential clang lld llvm flex bison m4 perl python3 python3-venv autoconf \
-            automake libtool gawk git curl xz-utils lz4 meson ninja-build zip unzip cpio bc pkg-config python3-dev \
+            automake libtool gawk git curl xz-utils lz4 cmake meson ninja-build zip unzip cpio bc pkg-config python3-dev \
             uuid-dev libbsd-dev libbz2-dev libcrypt-dev libexpat1-dev libffi-dev libfl-dev liblz4-dev libmd-dev \
             libncurses-dev libplist-dev libssl-dev libxml2-dev libxxhash-dev zlib1g-dev
           sudo update-alternatives --set awk /usr/bin/gawk
@@ -85,6 +85,7 @@ jobs:
       - name: Build and inspect the kit
         env:
           METAL: '1'
+          APPLEID: '1'
         run: |
           # Build outside the account's home so compiler paths are suitable for shipping.
           git clone -q --no-checkout "$GITHUB_WORKSPACE" /tmp/munch-src
@@ -94,7 +95,7 @@ jobs:
           bash devices/munch/kit/build-kit.sh /tmp/munch-out "$version"
           kit="munch-kit-$version"
           unzip -Z1 "/tmp/munch-out/$kit.zip" > /tmp/kit-members
-          for file in kernel-munch.bin userland/libhakios.metal.dylib userland/libhakios.air.dylib; do
+          for file in kernel-munch.bin userland/libhakios.metal.dylib userland/libhakios.air.dylib userland/munch_anisetted userland/munch_nacd userland/libhakios.anisette16.dylib userland/libhakios.appleaccount16.dylib userland/libhakios.fairplay.dylib; do
             grep -Fx "$kit/prebuilt/$file" /tmp/kit-members
           done
       - name: Build logs

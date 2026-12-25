@@ -49,6 +49,11 @@ run config make munch_defconfig DEVICE=munch
 if [[ -z ${KIT_PREPARED_REF:-} ]]; then
     run sources make kernel-sources DEVICE=munch
     run deps bash xnu-deps/setup.sh
+    if [[ ${APPLEID:-0} == 1 ]]; then
+        run appleid-deps bash tools/mk-appleid-deps.sh
+        run nacd-deps bash tools/mk-nacd-deps.sh
+        user_flags+=(APPLEID=1)
+    fi
     # munch_whole_thread calls lx_start. Without this object the weak stub returns ENXIO.
     run wifi bash tools/mk-ath11k.sh
     [[ -s xnu-deps/build/ath11k/out/ath11k.o ]] || die "missing QCA6390 Wi-Fi driver object"
@@ -63,6 +68,11 @@ if [[ -z ${KIT_PREPARED_REF:-} ]]; then
     for file in libOSMesa.8.dylib libhakios.gl.dylib libhakios.metal.dylib libhakios.air.dylib; do
         [[ -s userland/obj/$file ]] || die "userland did not build $file"
     done
+    if [[ ${APPLEID:-0} == 1 ]]; then
+        for file in munch_anisetted munch_anisetted_launch munch_nacd libhakios.anisette16.dylib libhakios.appleaccount16.dylib libhakios.fairplay.dylib; do
+            [[ -s userland/obj/$file ]] || die "userland did not build $file"
+        done
+    fi
 fi
 check_revision
 run package env KIT_OUT_DIR="$out" bash tools/make-kit.sh "$version" "$PWD"
