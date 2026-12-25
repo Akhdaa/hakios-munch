@@ -15,7 +15,7 @@ iOS runs from RAM for one session, and a reboot brings the phone back to Android
 in its own storage, with no repartitioning).
 
 **Optionally, without a computer (experimental, untested on POCO F4):** an untethered `boot_a` dual-boot port from
-`hakios-alioth` is included behind `LOADER_BOOTPART=1` ([docs/dualboot.md](docs/dualboot.md)). It has **not** been
+`hakios-alioth` is included behind `LOADER_BOOTPART=1` ([docs/munch/dualboot.md](docs/munch/dualboot.md)). It has **not** been
 tested on POCO F4 hardware yet; the default boot remains strictly RAM-only.
 
 iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
@@ -24,7 +24,7 @@ iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
 ## What works
 
 "Works" means seen working on the phone in a RAM run, not only built. Part-by-part details and measurements:
-[devices/munch/README.md](devices/munch/README.md). Every boot argument: [docs/boot-args.md](docs/boot-args.md).
+[docs/munch/status.md](docs/munch/status.md) and [devices/munch/README.md](devices/munch/README.md). Device docs: [docs/munch/](docs/munch/README.md). Every boot argument: [docs/boot-args.md](docs/boot-args.md).
 
 | Area | State | Details |
 |---|---|---|
@@ -51,7 +51,7 @@ iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
 | Thermal | partial | prime core and GPU slow down when hot; the 105 °C stop is not yet seen |
 | Apps, Sileo | works | IPA installer and Wi-Fi push at boot (`apps-push.ps1`); Sileo with the `JB=1` image (Procursus bootstrap) |
 | DSU | works | optional system image on Android's DSU storage (no repartitioning), via `start.bat` |
-| Untethered dual boot | untested | experimental `boot_a` dual-boot port from `hakios-alioth` ([docs/dualboot.md](docs/dualboot.md), `LOADER_BOOTPART=1`); **not tested on POCO F4 hardware** |
+| Untethered dual boot | untested | experimental `boot_a` dual-boot port from `hakios-alioth` ([docs/munch/dualboot.md](docs/munch/dualboot.md), `LOADER_BOOTPART=1`); **not tested on POCO F4 hardware** |
 | Data across reboots | no, by design | everything lives in RAM by default |
 
 Companion apps bundled or supported by the kit: [System Check](https://github.com/xiongnemo/ios-system-check),
@@ -92,7 +92,7 @@ All `metal_*` switches are documented in [docs/boot-args.md](docs/boot-args.md).
 - **Cellular calls, SMS and dual SIM:** mobile data works on one SIM; calls, SMS and `munch_dsds=1` are not working or
   untested yet.
 - **Untethered dual boot from `boot_a`:** ported and build-checked, but **not tested on POCO F4 hardware**
-  ([docs/dualboot.md](docs/dualboot.md)).
+  ([docs/munch/dualboot.md](docs/munch/dualboot.md)).
 - **AirDrop: not supported.** The QCA6390 firmware has no monitor mode, so Apple's AWDL protocol cannot be built on it.
   Use [LocalSend](https://github.com/localsend/localsend) over Wi-Fi instead.
 - **Apple ID, Face ID:** no Apple services and no Secure Enclave.
@@ -178,7 +178,7 @@ Keep both folders private.
 
 Experimental and not tested outside the default RAM boot: [tools/storage-boot](tools/storage-boot/README.md) (a file on
 `/data`), [tools/ufs-boot](tools/ufs-boot/README.md) (a `darwin` partition), and untethered `boot_a` dual boot
-([docs/dualboot.md](docs/dualboot.md)).
+([docs/munch/dualboot.md](docs/munch/dualboot.md)).
 
 ## Building and running
 
