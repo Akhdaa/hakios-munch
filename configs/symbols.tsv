@@ -123,7 +123,6 @@ CAM_FAKE	arg	cam_fake	Cameras	k	hakios.camera.c
 CAM_FAKE_FPS	arg	cam_fake_fps	Cameras	k	hakios.camera.c	
 CAM_FRAMES	arg	cam_frames	Cameras	k	hakios.camera.c	
 CAM_GAIN	arg	cam_gain	Cameras	k	hakios.camera.c	
-CAM_GATHER	arg	cam_gather	User space	u	camera_device.c	1 processes only preview cells selected for output (2 down to quarter crop width).
 CAM_GRAPHLOG	arg	cam_graphlog	User space	u	inject_media.c	1 logs capture graph output destinations, sizes, pixel formats and latency.
 CAM_IMX582	arg	cam_imx582	Cameras	k	hakios.camera.c	Select the Munch IMX582 rear sensor at 4000x3000 with cam=5
 CAM_KEEP_MB	arg	cam_keep_mb	Cameras	k	hakios.camera.c	
@@ -133,7 +132,6 @@ CAM_NOFENCE	arg	cam_nofence	User space	u	inject_media.c	1 disables fence support
 CAM_NOPRIMARY	arg	cam_noprimary	User space	u	inject_media.c	0 re-enables primary capture rect modification in mediaserverd.
 CAM_PATTERN	arg	cam_pattern	Cameras	k	hakios.camera.c	
 CAM_PHY_BASE	hex	cam_phy_base	User space	k	hakios.munch_camera.c	
-CAM_PIECES	arg	cam_pieces	User space	u	camera_device.c	Splits ISP frame rendering into 1-64 worker jobs.
 CAM_PROFILE	arg	cam_profile	User space	u	camera_device.c	Report per-stage timing for camera frames
 CAM_RAILS	arg	cam_rails	User space	k	hakios.munch_camera.c	
 CAM_RGB	arg	cam_rgb	User space	u	camera_device.c	Enable the RGB run renderer and the live preview and QoS comparisons
@@ -142,7 +140,6 @@ CAM_SENSOR	arg	cam_sensor	Cameras	k	hakios.camera.c
 CAM_SETTLE	arg	cam_settle	Cameras	k	hakios.camera.c	
 CAM_SHUTTER	arg	cam_shutter	Cameras	k	hakios.camera.c	
 CAM_SINKLOG	arg	cam_sinklog	User space	u	inject_media.c	1 traces preview sink enqueue attempts, primary rect and first displayed frame.
-CAM_STATS	arg	cam_stats	User space	u	camera_device.c	Sample every Nth Bayer cell (1-32) along each axis for camera statistics.
 CAM_TONE	arg	cam_tone	User space	u	camera_device.c	Blend a contrast curve into sRGB gamma (0–100, default 0)
 CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c	
 CBLOG	arg	cblog	User space	u	inject.c	CoreBrightness's own words on the console
@@ -714,7 +711,7 @@ PROF_AFTER	arg	prof_after	User space	k	hakios_prof.c
 PROF_NAME	arg	prof_name	User space	k	hakios_prof.c	
 PROF_SECS	arg	prof_secs	User space	k	hakios_prof.c	
 PROF_US	arg	prof_us	User space	k	hakios_prof.c	
-PROX	arg	prox	NFC and sensors	ku	hakios.munch_slpi.c,inject.c	1 enables SEE proximity and HID proximity if available.
+PROX	arg	prox	NFC and sensors	k	hakios.munch_slpi.c	1 enables SEE proximity and HID proximity if available.
 PSCI_PROBE	arg	psci_probe	CPU, memory and boot	k	loader_return.c	
 RAMFS_KEEP_MB	arg	ramfs_keep_mb	User space	k	ramfs.c	
 RAMFS_MB	arg	ramfs_mb	User space	k	ramfs.c	

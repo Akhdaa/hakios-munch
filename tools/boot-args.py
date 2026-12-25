@@ -234,17 +234,17 @@ UNFINISHED = re.compile(r"(,|\band|\bor|\bwhich is what|\bthe|\bof|\bto|\bwith|\
 
 FEATURE_SECTIONS = [
     ("Fewer wakeups, idle and power", [
-        ("idle_set", "0 (munch_defaults)", "1 enables the measured idle polling intervals (glink, wifi, sound, mdm, haptic, net, mic, torch, and bt_idle). Use idle_set=1 bt_idle=0 on POCO F4 to keep QCA6390 Bluetooth awake."),
-        ("bt_idle", "0 (with idle_set=0)", "Bluetooth UART worker nap interval in ms while the controller sleeps (IBS). Keep 0 on POCO F4 if QCA6390 fails to acknowledge in-band wake."),
+        ("idle_set", "1 (munch_defaults)", "1 enables the measured idle polling intervals (glink, wifi, sound, mdm, haptic, net, mic, torch, and bt_idle). Use idle_set=1 bt_idle=0 on POCO F4 to keep QCA6390 Bluetooth awake."),
+        ("bt_idle", "0 (munch_defaults)", "Bluetooth UART worker nap interval in ms while the controller sleeps (IBS). Keep 0 on POCO F4 if QCA6390 fails to acknowledge in-band wake."),
         ("gov_idle", "100 (munch_defaults)", "CPU governor idle look interval in ms while cores rest at the lowest OPP."),
         ("gov_idle_pct", "30", "CPU load threshold (10-90%) below which the governor may take idle waits."),
         ("gov_why", "1", "Report why the CPU governor could not take an idle wait. Set 0 to suppress the report."),
-        ("cpufreq_hwtop", "0 (alioth: 1)", "1 caps each CPU group's frequency table at the clock read back from hardware (fixes inflated average MHz reports)."),
+        ("cpufreq_hwtop", "1", "1 caps each CPU group's frequency table at the clock read back from hardware (fixes inflated average MHz reports)."),
         ("thermal_hold", "5", "Seconds (0-60) to hold a thermal limit before stepping back up."),
         ("sleep_clock", "1 (with syssleep=1)", "0 keeps CPU clocks unchanged during system sleep."),
         ("sleep_census", "0", "1 logs which drivers keep the phone awake while the screen is off."),
-        ("lowbatt", "0 (kit: 1)", "1 enables clean shutdown when battery voltage/SoC runs critically low without a charger."),
-        ("lowbatt_off", "1 (kit: 0)", "With lowbatt=1: 1 powers off via PSCI SYSTEM_OFF, 0 returns to the loader so logs stay fetchable over USB."),
+        ("lowbatt", "1", "1 enables clean shutdown when battery voltage/SoC runs critically low without a charger."),
+        ("lowbatt_off", "0", "With lowbatt=1: 1 powers off via PSCI SYSTEM_OFF, 0 returns to the loader so logs stay fetchable over USB."),
         ("lowbatt_mv", "3400", "Voltage threshold in mV for low-battery shutdown."),
         ("lowbatt_reads", "3", "Consecutive low-voltage readings required before shutdown."),
         ("lowbatt_force_s", "60", "Maximum seconds to wait for clean shutdown before forcing halt."),
@@ -266,9 +266,9 @@ FEATURE_SECTIONS = [
         ("fb_hz", "120 (kit)", "CoreAnimation / software VSync rate (60, 90, 120 Hz). Keep matched with panel_hz."),
         ("fb_back", "1 (90/120 Hz kit)", "1 reserves an EFI RAM back-buffer for tear-free CPU-composited flips on TE (munch-specific; 0 uses single buffer)."),
         ("fb_direct", "1", "1 scans out matching CoreAnimation IOSurfaces directly."),
-        ("fb_compose", "0 (kit: 1)", "1 blends two whole-display layers in a single CPU pass."),
+        ("fb_compose", "1", "1 blends two whole-display layers in a single CPU pass."),
         ("fb_layers_up", "0", "Raise the framebuffer's maximum composited layer count."),
-        ("fr_min", "0 (alioth: 120)", "Raise UIKit frame-rate request ceilings to at least N fps (e.g. 120)."),
+        ("fr_min", "120", "Raise UIKit frame-rate request ceilings to at least N fps (e.g. 120)."),
         ("disp_census", "0", "1 logs frame delivery while the panel sleeps and measures wake time."),
         ("disp_off_ar", "0", "1 pauses display autorefresh while the panel sleeps."),
         ("dt_buttons", "1", "0 suppresses the loader's buttons and multi-touch nodes on Munch."),
@@ -288,7 +288,7 @@ FEATURE_SECTIONS = [
         ("gpu_hang_forgive", "1", "0 refuses an app permanently after its first GPU hang; 1 lets it continue after reset (once per minute)."),
         ("gpu_hang_s", "2", "Seconds (1-120) before the hang watchdog resets a stalled GPU."),
         ("gpu_switch_wait", "1", "0 restores the 500 ms cap when switching GPU page tables between active apps."),
-        ("gl_wrap_once", "0 (alioth: 1)", "1 hashes static CGImage-backed IOSurfaces once instead of every frame."),
+        ("gl_wrap_once", "1", "1 hashes static CGImage-backed IOSurfaces once instead of every frame."),
         ("gl_reopen_sysmem", "1", "0 keeps split OpenGL ES batches in GMEM instead of moving them to sysmem."),
         ("gl_fbfetch_sysmem", "1", "0 keeps framebuffer-fetch OpenGL ES batches in GMEM."),
         ("appgl_bundle", "1", "0 disables fallback OpenGLES bundle/symbol lookup for app GL."),
@@ -318,14 +318,14 @@ FEATURE_SECTIONS = [
     ("Wi-Fi and Cellular", [
         ("wifi_file", "1", "1 joins /redwood/fw/network automatically at boot; 0 waits for Settings > Wi-Fi."),
         ("wifi_rssi_event", "1", "1 sends APPLE80211_M_RSSI_CHANGED on link-up and every 5 s (keeps status bar Wi-Fi bars accurate)."),
-        ("wifi_rssi_bounds", "0", "1 answers wifid's RSSI_BOUNDS (106) request so auto-join accepts known networks."),
-        ("munch_wifi_autojoin", "0 (kit: 1)", "1 enables hk_wifijoin to re-associate known networks through wifid."),
+        ("wifi_rssi_bounds", "1", "1 answers wifid's RSSI_BOUNDS (106) request so auto-join accepts known networks."),
+        ("munch_wifi_autojoin", "1", "1 enables hk_wifijoin to re-associate known networks through wifid."),
         ("wifi_leave_quiet", "0", "1 suppresses link-down when a Wi-Fi leave finds no active link."),
         ("wifi_he", "1", "0 disables Wi-Fi 6 (HE) capability advertisement on Munch."),
         ("wifi_answers", "1", "0 refuses optional wifid SET_PROPERTY (383) and COUNTRY_CODE (51) requests."),
         ("wifi_off_wait", "300", "Milliseconds (1-10000) to wait for firmware reply on Wi-Fi off."),
-        ("wifi_mimo", "0 (kit: 1)", "1 enables 2-stream Wi-Fi SMPS (MIMO) capability."), 
-        ("wifi_ht_ampdu", "0 (kit: 3)", "HT A-MPDU length factor (1-3: 16, 32, 64 KB; 0 keeps driver default)."),
+        ("wifi_mimo", "1", "1 enables 2-stream Wi-Fi SMPS (MIMO) capability."), 
+        ("wifi_ht_ampdu", "3", "HT A-MPDU length factor (1-3: 16, 32, 64 KB; 0 keeps driver default)."),
         ("wifi_irq", "0", "1 uses Wi-Fi radio interrupts instead of 100 ms ring polling."),
         ("munch_wifi_irq", "0", "2 enables MHI IRQ vectors 0-2 to wake the QRTR poller."),
         ("munch_cell", "0 (kit: 1)", "1 turns on the tested cellular profile (SIM, signal, SMS, calls, airplane mode, NV guard) on the X55."),
@@ -338,9 +338,9 @@ FEATURE_SECTIONS = [
     ("Camera and Compute DSP", [
         ("cam_noprimary", "1", "0 re-enables primary capture rect modification in mediaserverd."),
         ("cam_bigout", "1", "1-30 scales matching Photo-format video data output from preview every Nth frame; 0 turns off."),
-        ("cam_pieces", "8 (alioth: 32)", "Splits ISP frame rendering into 1-64 worker jobs."),
-        ("cam_gather", "0 (alioth: 1)", "1 processes only preview cells selected for output (2 down to quarter crop width)."),
-        ("cam_stats", "4 (alioth: 8)", "Sample every Nth Bayer cell (1-32) along each axis for camera statistics."),
+        ("cam_pieces", "32", "Splits ISP frame rendering into 1-64 worker jobs."),
+        ("cam_gather", "1", "1 processes only preview cells selected for output (2 down to quarter crop width)."),
+        ("cam_stats", "8", "Sample every Nth Bayer cell (1-32) along each axis for camera statistics."),
         ("cam_graphlog", "0", "1 logs capture graph output destinations, sizes, pixel formats and latency."),
         ("cam_layerlog", "0", "1 traces preview layer notifications, image queue slots and sizes."),
         ("cam_nofence", "0", "1 disables fence support in the mediaserverd preview image queue sink."),
@@ -372,7 +372,7 @@ FEATURE_SECTIONS = [
         ("cdsp_wait", "5", "Seconds to wait for the DSP ready indication."),
     ]),
     ("Audio, Haptics, NFC and Sensors", [
-        ("amp_lead_ms", "0 (alioth: 40)", "Hold sound start back N ms (0-200) while TFA9874 amplifiers wake so clicks are not clipped."),
+        ("amp_lead_ms", "40 (munch_defaults)", "Hold sound start back N ms (0-200) while TFA9874 amplifiers wake so clicks are not clipped."),
         ("haptic_bst_ignore", "0", "1 plays through a boost short-circuit flag alone instead of resetting the haptic chip."),
         ("haptic_trim", "stock", "Override the Munch AW86927 resonance trim (0-63)."),
         ("haptic_cap", "stock (0x80)", "Software cap for AW86927 service gain (1-0x80, clamped to stock). Alioth haptic_bst_vo is AW8697-only and not used on POCO F4."),
@@ -385,7 +385,7 @@ FEATURE_SECTIONS = [
         ("corenfc", "1 (with nfc=2)", "0 disables the Core NFC service."),
         ("corenfc_ndef", "0", "1 enables Core NFC NDEF reader sessions (requires nfc=2)."),
         ("nfc_poll_v", "0", "1 adds diagnostic NFC-V polling with nfc=2."),
-        ("prox", "0 (kit: 1)", "1 enables SEE proximity and HID proximity if available."),
+        ("prox", "1", "1 enables SEE proximity and HID proximity if available."),
         ("ir", "2", "IR blaster on QUP0 SE2 (GPIO116, /dev/hakios-ir): 0 off, 1 probe/status only, 2 send frames via SE DMA."),
     ]),
     ("Storage, DSU and USB", [
@@ -413,7 +413,7 @@ FEATURE_SECTIONS = [
         ("mad_fast", "1", "0 disables the immediate unactivated identity reply to apsd."),
         ("iokit_miss", "1", "0 suppresses the bounded IOKit missing-provider class census."),
         ("surf_events", "0", "1 enables MiniIOSurface shared events and listener delivery."),
-        ("state_shaders", "0 (alioth: 1)", "1 saves compiled shaders and Metal translations inside saved app states."),
+        ("state_shaders", "1", "1 saves compiled shaders and Metal translations inside saved app states."),
     ]),
 ]
 
@@ -492,13 +492,9 @@ def markdown(found, config, texts=None):
         "## Defaults on POCO F4 (`munch`)",
         "",
         "The kernel applies `munch_defaults` (`pexpert/gen/bootargs.c`) whenever a key is absent from the command line, "
-        "matching `xiongnemo/hakios-alioth`'s settled daily set except for hardware-specific values (`cpus=8`, `munch_bt=4`, "
-        "`panel_hz=120 fb_hz=120 fb_back=1`, `idle_set=0 amp_lead_ms=0`). Any key set in `settings.txt` overrides the package "
-        "command line at boot without rebuilding.",
-        "",
-        "Alioth defaults that are still off by default in `munch` code (can be enabled in `settings.txt`): "
-        "`cpufreq_hwtop=1`, `gl_wrap_once=1`, `fr_min=120`, `cam_pieces=32`, `cam_gather=1`, `cam_stats=8`, "
-        "`state_shaders=1`, and `idle_set=1 bt_idle=0 amp_lead_ms=40` (keeps QCA6390 Bluetooth awake).",
+        "matching `xiongnemo/hakios-alioth`'s settled daily set (`cpus=7`, `munch_bt=4`, "
+        "`panel_hz=120 fb_hz=120 fb_back=1`, `idle_set=1 bt_idle=0 amp_lead_ms=40`, `ir=2`). "
+        "Any key set in `settings.txt` overrides the package command line at boot without rebuilding.",
         "",
         "Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`). "
         "Metal reference: [Metal on the Adreno](reference/metal.md#boot-arguments).",
