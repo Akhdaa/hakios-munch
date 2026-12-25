@@ -193,9 +193,6 @@ XL_SECS=1800 ./xl run
 Full boot-argument reference: [docs/boot-args.md](docs/boot-args.md). General HakiOS guides: [docs/](docs/index.md).
 From Windows without WSL, `tools/mk-winboot.sh` creates a folder with `boot-ios.bat`.
 
-## Documentation
-
-Community & port updates: [Telegram](https://t.me/ProjectIseng).
 
 ## Credits
 
