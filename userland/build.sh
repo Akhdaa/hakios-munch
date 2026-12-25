@@ -600,6 +600,15 @@ if [ "${APPLEID:-0}" = 1 ]; then
 	"${LDID:-ldid}" -S obj/munch_anisetted
 	install -m 0755 obj/munch_anisetted obj/munch_anisetted_launch root/sbin/
 	install -m 0644 org.munch.anisetted.plist root/LaunchDaemons/
+	if [ -f "$AID/prefix/lib/libipa_nac_ios.a" ] && [ -f "$AID/prefix/lib/libunicorn_arm64.a" ]; then
+		xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.0 -std=c++20 -fobjc-arc -O2 \
+		    -I"$AID/iOSStore/app/src/main/cpp" -isystem "$AID/prefix/include" \
+		    -o obj/munch_nacd src/appleid/munch_nacd.mm \
+		    "$AID/prefix/lib/libipa_nac_ios.a" "$AID/prefix/lib/libunicorn_arm64.a" -framework Foundation -lz -lpthread
+		"${LDID:-ldid}" -S obj/munch_nacd
+		install -m 0755 obj/munch_nacd root/sbin/
+		install -m 0644 org.munch.nacd.plist root/LaunchDaemons/
+	fi
 	if [ -n "${SAPD_DIR:-}" ] && [ -x "$SAPD_DIR/sapd-ios" ] && [ -d "$SAPD_DIR/sap-cache/apple-assets-v2" ]; then
 		install -m 0644 org.munch.sapd.plist root/LaunchDaemons/
 	fi
