@@ -425,6 +425,15 @@ if [ -n "${SYSIMAGE_FROM:-}" ]; then
 		fi
 	fi
 fi
+if [ "$CELLULAR" = 1 ] && [ -f "$ROOT/sysimage/.done-rootfs" ]; then
+	if [ ! -x "$ROOT/sysimage/rootfs/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter" ] ||
+	   [ ! -x "$ROOT/sysimage/rootfs/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterMobileHelper" ] ||
+	   [ ! -x "$ROOT/sysimage/rootfs/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterRootHelper" ] ||
+	   [ ! -f "$ROOT/sysimage/rootfs/System/Library/LaunchDaemons/com.apple.CommCenter.plist" ]; then
+		echo "Reused IPSW extraction is missing stock CommCenter files or execute bits; unpacking fresh"
+		rm -f "$ROOT/sysimage/.done-rootfs"
+	fi
+fi
 if [ ! -f "$ROOT/sysimage/.done-rootfs" ] || [ ! -f "$ROOT/sysimage/DeviceTree.d22ap.im4p" ]; then
 	if [ -z "${IPSW:-}" ]; then
 		IPSW=$KIT/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
