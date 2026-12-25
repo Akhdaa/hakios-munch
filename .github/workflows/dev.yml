@@ -98,6 +98,9 @@ jobs:
           for file in kernel-munch.bin userland/libhakios.metal.dylib userland/libhakios.air.dylib userland/munch_anisetted userland/munch_nacd userland/libhakios.anisette16.dylib userland/libhakios.appleaccount16.dylib userland/libhakios.fairplay.dylib; do
             grep -Fx "$kit/prebuilt/$file" /tmp/kit-members
           done
+          bash tools/mk-nacd-deb.sh /tmp/munch-src/userland/obj/munch_nacd /tmp/munch-src/NOTICE /tmp/munch-out "0.1.0+${version}"
+          dpkg-deb -I /tmp/munch-out/org.munch.nacd_*_iphoneos-arm64.deb
+          dpkg-deb -c /tmp/munch-out/org.munch.nacd_*_iphoneos-arm64.deb
       - name: Build logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -111,5 +114,12 @@ jobs:
         with:
           name: munch-dev
           path: /tmp/munch-out/munch-kit-dev-*.zip
+          if-no-files-found: error
+          retention-days: 14
+      - name: Rootless Sileo package (munch_nacd)
+        uses: actions/upload-artifact@v4
+        with:
+          name: munch-nacd-deb
+          path: /tmp/munch-out/org.munch.nacd_*_iphoneos-arm64.deb
           if-no-files-found: error
           retention-days: 14
