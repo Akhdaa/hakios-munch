@@ -941,6 +941,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, touch_dark_idle, CTLTYPE_INT | CTLFLAG_RW | 
 
 extern void hakios_nfc_init(void) __attribute__((weak));
 extern void hakios_ir_init(void) __attribute__((weak));
+extern void hakios_munch_fp_init(void) __attribute__((weak));
 
 void
 hakios_input_init(void)
@@ -994,6 +995,9 @@ hakios_input_init(void)
 	}
 	if (hakios_ir_init != NULL) {
 		hakios_ir_init();
+	}
+	if (hakios_munch_fp_init != NULL) {
+		hakios_munch_fp_init();
 	}
 	hakios_buttons_init();
 	hakios_otg_init();

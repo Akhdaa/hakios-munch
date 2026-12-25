@@ -595,6 +595,7 @@ munch_charger_look	k
 munch_commcenter	ku
 munch_dsds	ku
 munch_flip	k
+munch_fp	k
 munch_loc_enable	u
 munch_mic_dual	k
 munch_modem	ku
