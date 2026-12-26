@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **982 arguments**: 719 read by the kernel, 43 by the loader, 288 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **983 arguments**: 720 read by the kernel, 43 by the loader, 288 by user space (one is read in more than one place).
 
 ## Defaults on POCO F4 (`munch`)
 
@@ -1147,6 +1147,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `munch_commcenter` | KU | `hakios.munch_x55.c`, `init.c`, `munch_cell_settings.m`, `munch_commcenter_sms.m`, `munch_locationd.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_COMMCENTER` |  | Publish the 20F66 native CommCenter bridge on the RAM SIM profile |
 | `munch_dsds` | KU | `hakios.munch_x55.c`, `munch_commcenter_dsds.c` | `CONFIG_MUNCH_DSDS` |  | 1 enables dual SIM (DSDS shim and second slot); 2 also logs label probes. |
 | `munch_flip` | K | `hakios.munch_flip.c` | `CONFIG_MUNCH_FLIP` |  |  |
+| `munch_fp` | K | `hakios.munch_fp.c` | `CONFIG_MUNCH_FP` |  |  |
 | `munch_loc_enable` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_ENABLE` |  | Leaves Location Services' switch as iOS has it (default 1: on, as alioth) |
 | `munch_modem_ap2mdm` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_AP2MDM` |  |  |
 | `munch_modem_assist` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ASSIST` |  | Enables XTRA and UTC injection with munch_modem_loc |

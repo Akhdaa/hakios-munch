@@ -125,13 +125,20 @@ SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra
                'Applications/Xcode Previews.app/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
 BIG_PROGRAM = 10 << 20           # big daemons are omitted unless a supported feature needs them
-BIG_PROGRAMS_USED = {'usr/libexec/locationd'}  # the GNSS=1 image's opted-in launch job
+BIG_PROGRAMS_USED = {
+    'usr/libexec/locationd',  # the GNSS=1 image's opted-in launch job
+    'usr/sbin/fairplayd.H2',  # APPLEID=1: libhakios.fairplay.dylib serve-mode stand-in for com.apple.fairplayd
+}
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its tunings (signal processing chains) for this model and for any, and the
 # system's own sounds. Not the neural networks among the tunings, nor the sounds of the watch.
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio/Tunings/Generic/',
          'System/Library/Audio/UISounds/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
+# The Clock notification bundle: small, and UserNotifications is otherwise pruned by SKIP_SYSTEM_LIBRARY.
+# Keep it so SpringBoard can identify Clock as a notification source (Clock alarms and timers).
+# Ported from SunuWijaya/hakios-xiaomi-munch 22e2f023 (xm6661885/hakios-xnu-kernel-umi-fixes 05f7477).
+NOTIFICATION_BUNDLES = ('System/Library/UserNotifications/Bundles/com.apple.mobiletimer.bundle/',)
 # Empty localization directories advertise the language when strings live in a .loctable.
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB',
              'zh_CN', 'zh-Hans', 'zh_Hans', 'zh_TW', 'zh-Hant', 'zh_Hant', 'zh_HK', 'zh-HK')
@@ -197,6 +204,8 @@ def wanted_file(path, size):
         return False
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
+    if path.startswith(NOTIFICATION_BUNDLES):
+        return True
     if path.startswith(SKIP_PREFIX) or accessibility_unwanted(path):
         return False
     if path.startswith('System/Library/Fonts/'):
@@ -263,7 +272,8 @@ def main():
                                                'private/xarts', 'private') or \
                 bool(lproj) and lproj.group(1) in KEEP_LANG and not accessibility_unwanted(path) and \
                 (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) or
-                 path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
+                 path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO) or
+                 path.startswith(NOTIFICATION_BUNDLES))
         if keep:
             chosen.add(path)
     # every directory on the way to something chosen

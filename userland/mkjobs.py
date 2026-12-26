@@ -231,8 +231,9 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         # Darwin userland 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
         'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced',
-        # The engagement daemon retries unavailable services during idle.
-        'com.apple.amsengagementd')
+        # The engagement daemon retries unavailable services during idle; fairplayd.H2 exits immediately
+        # without libhakios.fairplay.dylib (loaded explicitly via DARWIN_JOBS when APPLEID=1).
+        'com.apple.amsengagementd', 'fairplayd')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())

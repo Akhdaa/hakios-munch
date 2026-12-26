@@ -106,14 +106,14 @@ function Prepare-Payload([string]$Path) {
                 'fb_layers_up','touch_skip_zero','lowbatt','lowbatt_mv','lowbatt_reads','lowbatt_force_s','lowbatt_off','lowbatt_test',
                 'metal_split_locals','metal_fp_contract','metal_memoryless_pool','metal_tile_unresolve','metal_ir3_stats','metal_fs_dbl_max','appgl_bundle',
                 'fb_compose','ca_frames','ca_metal_watchdog','ca_metal_ycbcr','metal_fncache_keep','metal_fnconst_fold',
-                'metal_plugin','metal_procs','metal_fbread_samples','metal_fd_sync_prog','wifi_file','wifi_rssi_event','wifi_rssi_bounds','munch_wifi_autojoin','idle_set','bt_idle','amp_lead_ms','sleep_census','dt_serial','fr_min','metal_pred_max','metal_zonly_sysmem','metal_mixed_sysmem','metal_draw_mark','cpufreq_hwtop','gl_wrap_once','cam_pieces','cam_gather','cam_stats','state_shaders','wifi_mimo','wifi_ht_ampdu','wifi_irq','munch_wifi_irq','usbsh_fork','bt_hid','bt_vsc','bt_rpa','bt_trace','bt_hid_test','haptic_cap','gpu_umem')
+                'metal_plugin','metal_procs','metal_fbread_samples','metal_fd_sync_prog','wifi_file','wifi_rssi_event','wifi_rssi_bounds','munch_wifi_autojoin','idle_set','bt_idle','amp_lead_ms','sleep_census','dt_serial','fr_min','metal_pred_max','metal_zonly_sysmem','metal_mixed_sysmem','metal_draw_mark','cpufreq_hwtop','gl_wrap_once','cam_pieces','cam_gather','cam_stats','state_shaders','wifi_mimo','wifi_ht_ampdu','wifi_irq','munch_wifi_irq','usbsh_fork','bt_hid','bt_vsc','bt_rpa','bt_trace','bt_hid_test','haptic_cap','gpu_umem','ir','sysapps_rescan','munch_fp','fpd_hfs','mad_fast','mad_eap','voice_audio','voice_sat','voice_servreg_fwd','voice_route','voice_route_ios','voice_volume','voice_below','voice_codec_diag')
             $keys = @($arguments | ForEach-Object { ($_ -split '=', 2)[0] })
             if ($Bluetooth) { $allowedKeys += 'munch_bt' }
             if (@($keys | Where-Object { $_ -notin $allowedKeys }).Count -or
                 @($keys | Sort-Object -Unique).Count -ne $keys.Count) {
                 throw 'The payload has options outside the tested POCO F4 configuration.'
             }
-            foreach ($required in @('cpus=8','wifi=1','fb_backlight=1','cam=5','munch_torch=3')) {
+            foreach ($required in @('wifi=1','fb_backlight=1','cam=5','munch_torch=3')) {
                 if ($required -notin $arguments) { throw "$required is missing from the payload." }
             }
             $clock = [regex]::Match($settings, '(?:^|\s)epoch=(\d{10})(?=\s|$)')

@@ -577,6 +577,7 @@ MUNCH_CHARGER_LOOK	arg	munch_charger_look	User space	k	hakios.munch_battery.c
 MUNCH_COMMCENTER	arg	munch_commcenter	User space	ku	hakios.munch_x55.c,init.c,munch_cell_settings.m,munch_commcenter_sms.m,munch_locationd.m,munch_voice.m,munch_voice_phone.m	Publish the 20F66 native CommCenter bridge on the RAM SIM profile
 MUNCH_DSDS	arg	munch_dsds	User space	ku	hakios.munch_x55.c,munch_commcenter_dsds.c	1 enables dual SIM (DSDS shim and second slot); 2 also logs label probes.
 MUNCH_FLIP	arg	munch_flip	User space	k	hakios.munch_flip.c	
+MUNCH_FP	arg	munch_fp	User space	k	hakios.munch_fp.c	
 MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	Leaves Location Services' switch as iOS has it (default 1: on, as alioth)
 MUNCH_MIC_DUAL	arg	munch_mic_dual	Audio and battery	k	hakios.mic.c	Selects the WCD938x two-channel handset route for mic=3/4 capture (default 0)
 MUNCH_MODEM	arg	munch_modem	CPU, memory and boot	ku	GenericARMPE.cpp,hakios.munch_modem.c,hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	exercise the eSoC status handshake without bringing up PCIe

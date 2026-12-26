@@ -1,0 +1,5 @@
+# Commands run by the launchd job com.hakios.jb (com.hakios.jb.plist): prepare the rootless
+# jailbreak prefix at /var/jb once per boot after SpringBoard is up (writes dpkg's firmware
+# package via /var/jb/usr/libexec/firmware so Sileo resolves Depends: firmware).
+/redwood/bin/sound_test springboard
+/var/jb/bin/sh /var/jb/prep.sh

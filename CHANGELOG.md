@@ -19,6 +19,17 @@ changes to it; the scripts named fetch the release and put the changes on.
 - the build tools: Apple's [libdispatch](https://github.com/apple-oss-distributions/libdispatch), [libpthread](https://github.com/apple-oss-distributions/libpthread) and [AvailabilityVersions](https://github.com/apple-oss-distributions/AvailabilityVersions), [bootstrap_cmds](https://github.com/markmentovai/bootstrap_cmds), [unifdef](https://github.com/fanf2/unifdef), the [macOS 13.3 SDK](https://github.com/joseluisq/macosx-sdks) and the [iPhoneOS 16.5 SDK](https://github.com/theos/sdks) -- `xnu-deps/setup.sh`
 - not fetched by anything here: the Darwin 16.5 user space, which you lay out from your own IPSW (`sysimage/`), and the phone's own firmware, pulled from its Android (`fw-*`)
 
+## 2026-12-27: kit-v1.6
+
+- ir: ported IR blaster driver (`/dev/hakios-ir`, `ir=2` on by default; `ir=0` turns it off), `irtool`, and host test from `hakios-alioth` (`25bbc46c`).
+- metal: ported separate depth and stencil attachments (`metal_split_zs=1` on by default; `metal_split_zs=0` turns it off) from `hakios-alioth` (`f94d15e0`, `69cd7900`, `eba39c59`, issue #19) and added AIR 1.8 bitcode record + optional sample `min_lod` support.
+- touch: enabled `touch_skip_zero=1` by default in `munch_defaults[]` (`hakios-alioth` `f857ee00`, issue #18) to filter FocalTech replacement-screen zero reports (`touch_skip_zero=0` turns it off).
+- apps, ipainstall: ported `sysapps_rescan` and enabled it by default (`hakios-alioth` `9bba4d7d`; `sysapps_rescan=0` off, `=2` forces rescan); embedded bundled IPAs (`System Check 1.11`, `Map 2.0`, `LocalSend 1.19.0`) inside `system.apfs` for offline boot install.
+- files, ramfs: added `ATTR_CMN_DOCUMENT_ID` / `UF_TRACKED` / `VOL_CAP_FMT_DOCUMENT_ID`, `ATTR_CMN_GEN_COUNT` and extended `vnode_attr` fields, neutral APFS `'J'` `fsctl` handling, explicit `com.apple.FileCoordination`, and `/private/var/mobile/Documents` in `var.skel` so `Files -> On My iPhone` works on `ramfs` (RAM boot).
+- sileo, userland: added `com.hakios.jb.plist` + `rc.jb` to run `/var/jb/prep.sh` at boot (fixing missing `Package: firmware` dependency errors in Sileo), gated `com.apple.fairplayd.H2` on `APPLEID=1` (eliminating the `APPLEID=0` crash-loop lag), kept `mobiletimerd` for Clock alarms, and cleared corrupt dyld `compact_dyld_image_info` for large apps.
+- cpu, win-boot: set `CONFIG_CPUS=7` / `cpus=7` by default (with `#cpus=8` optional preset), dropped the required `cpus=8` launcher check, and re-unpacks IPSW when a reused `sysimage/` lacks stock CommCenter.
+- appleid, fingerprint (experimental / off by default): added `munch_nacd` port (plus rootless `.deb` CI artifact) behind `APPLEID=1` and Goodix `munch_fp` driver (`munch_fp=0` default).
+
 ## 2026-12-25: kit-v1.5
 
 - gpu, metal: ported `alioth` updates through `86cf98b`, including `metal_fd_sync_prog=1` (A650 program-overlap hang fix, on by default), `gpu_umem=1` (large client buffers in task memory, on by default; `gpu_umem=0` reverts to the fixed kernel pool), 3.5 GB client GPU VA space (`SPACE_TABLES=1800`), `gpu_hang_forgive=1`, `gpu_switch_wait=1`, `metal_fbread_samples=1`, and Apple Maps Metal discovery (`metal_plugin`).

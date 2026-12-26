@@ -25,6 +25,10 @@ In the repository:
   github.com/iola1999/hackios-xnu-userland): MIT; ir_db.h's codes come from IRext
   (MIT, Copyright (c) 2019 IRext) and Flipper-IRDB (CC0-1.0).
 
+- the optional on-device Absinthe/NAC daemon (APPLEID=1), userland/src/appleid/munch_nacd.mm
+  and tools/mk-nacd-deps.sh: ported from tiann/iauth (88c16e9b): GPL-3.0-or-later; links
+  Unicorn 2.1.1 (GPL-2.0-or-later) and WindySha/iOSStore NAC subset (MIT), fetched at build time.
+
 - patches to Mesa, tools/mesa/*.patch, and the libdrm stand-in tools/mesa/hakios-drm/: Mesa's and X.Org's MIT terms.
 - patches to UniXNU's AdrenoMetal, tools/m2v/adrenometal-ios16.patch: MIT, Copyright (c) 2026 NativeMetal contributors.
 - a patch to steelbrain's metal2vulkan, tools/m2v/metal2vulkan-hakios.patch: GPL-2.0-or-later OR LGPL-3.0-or-later, as the code it

@@ -188,6 +188,11 @@ DARWIN_JOBS=${JOBS-"
 # (Count a QEMU run log with its duplicate lines removed: run-darwin.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
+# Clock's alarm and timer daemon: named here so its stock plist keeps RunAtLoad and its
+# com.apple.alarm LaunchEvents instead of being reduced to an on-demand job by --rest (REST=1).
+# The Clock notification bundle is kept in system.apfs by sysimage/select-system.py.
+# Ported from SunuWijaya/hakios-xiaomi-munch 22e2f023 (xm6661885/hakios-xnu-kernel-umi-fixes 05f7477).
+DARWIN_JOBS="$DARWIN_JOBS com.apple.mobiletimerd"
 # The device the image is for: the configuration's, or HAKIOS_DEVICE (a kit has no .config).
 is_munch() { [ "${HAKIOS_DEVICE:-}" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; }
 # munch: GNSS (Location Services on, the X55's GPS) is on by default: locationd's Mescal signer no longer waits on
@@ -235,6 +240,9 @@ if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 /redwood/lib/libhakios.search.dylib searchd
 /redwood/lib/libhakios.lsd.dylib lsd"
 fi
+if [ "${APPLEID:-0}" = 1 ] && [ -x "$DARWIN/rootfs/usr/sbin/fairplayd.H2" ]; then
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.fairplayd.H2"
+fi
 if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.anisette16.dylib akd
@@ -248,7 +256,7 @@ if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 fi
 # Ported from xiongnemo/hakios-alioth 687ed2d, 309861a and 803ca79 overlays/userland/build.sh.
 if is_munch && [ -z "$FLASHBOOT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
-	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileProvider"
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileCoordination com.apple.FileProvider"
 	if [ "${LIVEFS:-0}" = 1 ]; then
 		DARWIN_JOBS="$DARWIN_JOBS com.apple.filesystems.userfsd com.apple.filesystems.userfs_helper com.apple.filesystems.livefileproviderd"
 	fi
@@ -579,7 +587,9 @@ if [ "${APPLEID:-0}" = 1 ]; then
 		SAPD_DIR="$HOME/hakios-build/sapd"
 	fi
 	AID=${APPLEID_DEPS:-../xnu-deps/build/appleid}
-	[ -f "$AID/prefix/lib/libapple_auth.a" ] || { echo "build.sh: APPLEID=1 needs $AID (tools/mk-appleid-deps.sh)" >&2; exit 1; }
+	if [ -z "$PREBUILT" ]; then
+		[ -f "$AID/prefix/lib/libapple_auth.a" ] || { echo "build.sh: APPLEID=1 needs $AID (tools/mk-appleid-deps.sh)" >&2; exit 1; }
+	fi
 	mkdir -p root/lib root/sbin root/share/appleid
 	for hook in akd16:anisette16 appleaccount16:appleaccount16 keychain16:keychain16 store16:store16 icloud16:icloud16 \
 	    apns16:apns16 compat16:compat16; do
@@ -592,14 +602,34 @@ if [ "${APPLEID:-0}" = 1 ]; then
 	    -install_name /redwood/lib/libhakios.fairplay.dylib -o obj/libhakios.fairplay.dylib src/appleid/inject_fairplay.c
 	cp obj/libhakios.fairplay.dylib root/lib/
 	$DYN -miphoneos-version-min=16.0 -fobjc-arc -framework Foundation -lobjc -o obj/munch_anisetted_launch src/appleid/munch_anisetted_launch.m
-	xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.0 -std=c++20 -fobjc-arc -O2 \
-	    -DMUNCH_FAIRPLAY="${MUNCH_FAIRPLAY:-1}" \
-	    -I"$AID/prefix/include" -I"$AID/apple-auth/include" -I"$AID/apple-auth/src" -o obj/munch_anisetted src/munch_anisetted.mm \
-	    "$AID/apple-auth/src/store/core.cpp" "$AID/prefix/lib/libapple_auth.a" "$AID/prefix/lib/libmbedtls.a" \
-	    "$AID/prefix/lib/libmbedx509.a" "$AID/prefix/lib/libmbedcrypto.a" -framework Foundation -framework Security -framework CoreFoundation
-	"${LDID:-ldid}" -S obj/munch_anisetted
+	if [ -n "$PREBUILT" ]; then
+		[ -f ../prebuilt/userland/munch_anisetted ] || { echo "build.sh: APPLEID=1 with PREBUILT=1 needs ../prebuilt/userland/munch_anisetted" >&2; exit 1; }
+		cmp -s ../prebuilt/userland/munch_anisetted obj/munch_anisetted || cp ../prebuilt/userland/munch_anisetted obj/munch_anisetted
+	else
+		xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.0 -std=c++20 -fobjc-arc -O2 \
+		    -DMUNCH_FAIRPLAY="${MUNCH_FAIRPLAY:-1}" \
+		    -I"$AID/prefix/include" -I"$AID/apple-auth/include" -I"$AID/apple-auth/src" -o obj/munch_anisetted src/munch_anisetted.mm \
+		    "$AID/apple-auth/src/store/core.cpp" "$AID/prefix/lib/libapple_auth.a" "$AID/prefix/lib/libmbedtls.a" \
+		    "$AID/prefix/lib/libmbedx509.a" "$AID/prefix/lib/libmbedcrypto.a" -framework Foundation -framework Security -framework CoreFoundation
+		"${LDID:-ldid}" -S obj/munch_anisetted
+	fi
 	install -m 0755 obj/munch_anisetted obj/munch_anisetted_launch root/sbin/
 	install -m 0644 org.munch.anisetted.plist root/LaunchDaemons/
+	if [ -n "$PREBUILT" ]; then
+		if [ -f ../prebuilt/userland/munch_nacd ]; then
+			cmp -s ../prebuilt/userland/munch_nacd obj/munch_nacd || cp ../prebuilt/userland/munch_nacd obj/munch_nacd
+			install -m 0755 obj/munch_nacd root/sbin/
+			install -m 0644 org.munch.nacd.plist root/LaunchDaemons/
+		fi
+	elif [ -f "$AID/prefix/lib/libipa_nac_ios.a" ] && [ -f "$AID/prefix/lib/libunicorn_arm64.a" ]; then
+		xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.5 -std=c++20 -fobjc-arc -O2 \
+		    -I"$AID/iOSStore/app/src/main/cpp" -isystem "$AID/prefix/include" \
+		    -o obj/munch_nacd src/appleid/munch_nacd.mm \
+		    "$AID/prefix/lib/libipa_nac_ios.a" "$AID/prefix/lib/libunicorn_arm64.a" -framework Foundation -lz -lpthread
+		"${LDID:-ldid}" -S obj/munch_nacd
+		install -m 0755 obj/munch_nacd root/sbin/
+		install -m 0644 org.munch.nacd.plist root/LaunchDaemons/
+	fi
 	if [ -n "${SAPD_DIR:-}" ] && [ -x "$SAPD_DIR/sapd-ios" ] && [ -d "$SAPD_DIR/sap-cache/apple-assets-v2" ]; then
 		install -m 0644 org.munch.sapd.plist root/LaunchDaemons/
 	fi
@@ -1129,6 +1159,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	# the prefix with the root on the flash, downloads every package and index there, and without it each
 	# download ended in "No such file or directory"
 	printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> root/etc/var.skel
+	# the local Files provider's root; /private/var is a fresh ramfs, so make it on every boot.
+	grep -q '	/private/var/mobile/Documents$' root/etc/var.skel ||
+		printf 'd\t755\t501\t501\t/private/var/mobile/Documents\n' >> root/etc/var.skel
 	# Metal's compiled shader stages (HakiosMetalCA.m: HM_CACHE_DIR): in /var/db so that var_store keeps them (it
 	# leaves tmp out), open to every user like tmp, since the window server may not be root
 	printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> root/etc/var.skel
@@ -1494,11 +1527,26 @@ for f in $(cd root && find lib bin -type f -size +4M 2>/dev/null); do
 	ln -s /usr/local/redwood/$f root/$f
 	echo "build.sh: $f ($(stat -c %s big/$f) bytes) in the system image, /usr/local/redwood/$f"
 done
+for ipa in ../apps/*.ipa; do
+	if [ -f "$ipa" ]; then
+		mkdir -p big/apps
+		cp "$ipa" big/apps/
+	fi
+done
+if [ -d big/apps ]; then
+	ln -sfn /usr/local/redwood/apps root/apps
+	echo "build.sh: offline IPAs staged in /usr/local/redwood/apps"
+fi
 [ -d big ] && SYSTEM=1          # (the links point into it: it is made again with them)
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
 # The /redwood image is read-only. Process 1 binds this alternate job directory
 # only for the Munch SIM boot, preserving the baseline launchd namespace.
+if [ -d ../jb/root/var/jb ] && [ -f com.hakios.jb.plist ] && [ -f rc.jb ]; then
+	mkdir -p root/etc root/LaunchDaemons
+	install -m 0644 rc.jb root/etc/
+	install -m 0644 com.hakios.jb.plist root/LaunchDaemons/
+fi
 if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	rm -f root/LaunchDaemons/{com.hakios.telephony,com.apple.CommCenter,com.apple.CommCenter-noncellular,com.apple.CellularPlanDaemon}.plist
 	linkcopy root/LaunchDaemons root/LaunchDaemons.munch-commcenter
