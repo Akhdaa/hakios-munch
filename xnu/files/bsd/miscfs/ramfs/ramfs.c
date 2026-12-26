@@ -1623,7 +1623,7 @@ ramfs_ioctl(struct vnop_ioctl_args *ap)
 		break;
 	}
 	default:
-		error = ENOTTY;
+		error = ENOTSUP;
 		break;
 	}
 	lck_mtx_unlock(&rm->rm_lock);
