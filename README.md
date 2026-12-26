@@ -19,7 +19,7 @@ in its own storage, with no repartitioning).
 tested on POCO F4 hardware yet; the default boot remains strictly RAM-only.
 
 iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
-[munch kit 1.4.1](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.4.1)**.
+(releases)**.
 
 ## What works
 
