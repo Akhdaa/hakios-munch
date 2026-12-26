@@ -20,8 +20,11 @@
 #endif
 
 #define TLMM_SIZE               0x100000UL      /* 256 pins of 0x1000 each */
-#define GPIO_CFG(n)             ((DARWIN_TLMM) + 0x1000UL * (n))        /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
-#define GPIO_IO(n)              ((DARWIN_TLMM) + 0x1000UL * (n) + 4)    /* bit 0 in, bit 1 out */
+#ifndef DARWIN_TLMM_PIN
+#define DARWIN_TLMM_PIN(n)      ((DARWIN_TLMM) + 0x1000UL * (n))
+#endif
+#define GPIO_CFG(n)             DARWIN_TLMM_PIN(n)                      /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
+#define GPIO_IO(n)              (DARWIN_TLMM_PIN(n) + 4)                /* bit 0 in, bit 1 out */
 #define PULL_NONE               0
 #define PULL_DOWN               1
 #define PULL_KEEPER             2
@@ -36,8 +39,8 @@
  * enable bit 0, polarity 1, detection [3:2], RAW_STATUS_EN 4): with RAW_STATUS_EN an edge is latched into the status
  * register whether or not the interrupt goes anywhere -- Linux keeps it so for an edge interrupt so that "edges are
  * latched while the line is masked" -- and stays there until it is written 0 */
-#define GPIO_INTR_CFG(n)        ((DARWIN_TLMM) + 0x1000UL * (n) + 8)
-#define GPIO_INTR_STATUS(n)     ((DARWIN_TLMM) + 0x1000UL * (n) + 0xc)
+#define GPIO_INTR_CFG(n)        (DARWIN_TLMM_PIN(n) + 8)
+#define GPIO_INTR_STATUS(n)     (DARWIN_TLMM_PIN(n) + 0xc)
 #define INTR_ENABLE             (1u << 0)
 #define INTR_POLARITY           (1u << 1)
 #define INTR_DETECTION(v)       ((uint32_t)(v) << 2)    /* 2 with POLARITY: the falling edge */

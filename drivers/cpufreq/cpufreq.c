@@ -64,8 +64,18 @@ domain_map(uint32_t domain)
  * count as one digit (CPUFREQ_HW_CORE_COUNT: rows of count 1 are the ones Linux keeps out as turbo), "4441" for four rows
  */
 static uint32_t
+cpufreq_max_khz(void)
+{
+	uint32_t max_mhz = 0;
+
+	PE_parse_boot_argn("cpufreq_max_mhz", &max_mhz, sizeof(max_mhz));
+	return max_mhz > 0 ? max_mhz * 1000u : UINT32_MAX;
+}
+
+static uint32_t
 table_top(vm_offset_t base, uint32_t *top_khz, char counts[CPUFREQ_HW_ROWS + 1])
 {
+	const uint32_t cap_khz = cpufreq_max_khz();
 	uint32_t top = 0;
 
 	*top_khz = 0;
@@ -74,7 +84,7 @@ table_top(vm_offset_t base, uint32_t *top_khz, char counts[CPUFREQ_HW_ROWS + 1])
 		uint32_t entry = rd(base + cpufreq_hw_row(layout, row));
 		uint32_t khz = cpufreq_hw_khz(entry);
 
-		if (row > 0 && khz <= *top_khz) {
+		if (row > 0 && (khz <= *top_khz || khz > cap_khz)) {
 			break;
 		}
 		top = row;
@@ -595,10 +605,11 @@ gov_start(void)
 		if (g->base == 0) {
 			continue;               /* (not the hardware's: raise_domain() has said so) */
 		}
+		const uint32_t cap_khz = cpufreq_max_khz();
 		for (uint32_t row = 0; row < GOV_ROWS && row < CPUFREQ_HW_ROWS; row++) {
 			uint32_t khz = cpufreq_hw_khz(rd(g->base + cpufreq_hw_row(layout, row)));
 
-			if (row > 0 && khz <= top_khz) {
+			if (row > 0 && (khz <= top_khz || khz > cap_khz)) {
 				break;
 			}
 			g->khz[row] = top_khz = khz;

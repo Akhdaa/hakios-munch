@@ -8,7 +8,7 @@
 	soc = "sm8250";
 
 	// Empty for safe first boot (phone_first); features are enabled one by one afterwards.
-	features = <>;
+	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u";
 
 	// Stage 1 bring-up uses software dimming; POCO F4 uses the L11R 38_08_0a command-mode AMOLED panel
 	// (MIPI DCS 0x51, 2 bytes msb-first, 1..2047) to be enabled after the first boot.
@@ -38,18 +38,23 @@
 	// Safe defaults for initial bring-up; ./bench refuses any other fastboot product.
 	boot {
 		fastboot-product = "munch";
-		cpus = <1>;
-		bootargs = "gpu=0";
+		cpus = <7>;
+		bootargs = "gpu=0", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000";
 	};
 
-	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz), deferred until after Home Screen boots.
-	// touch {
-		// serial-engine = <0x00990000>;
-		// interrupt = <39>;
-		// reset = <33>;
-		// io-supply = "ldoc1";
-		// coordinates = <8640 19200>;
-	// };
+	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz, verified from device FDT & gcc-kona.c).
+	touch {
+		serial-engine = <0x00990000>;
+		clocks = <0x17004 0x17008 0x174cc>;
+		vote-register = <0x52008>;
+		votes = <9 8 6 7 14>;
+		bus-pins = <8 9 10 11>;
+		interrupt = <39>;
+		reset = <33>;
+		io-supply = "ldoc1";
+		analog-supply = "ldoc10";
+		coordinates = <1080 2400>;
+	};
 
 	// Audio DSP reserved memory from the device FDT; dual TFA9874 speakers are left off for bring-up.
 	// adsp {

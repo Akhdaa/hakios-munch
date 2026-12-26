@@ -10,7 +10,7 @@
 #ifndef DARWIN_TOUCH_SPI_BUS_H
 #define DARWIN_TOUCH_SPI_BUS_H
 
-static vm_offset_t tlmm, gcc, se;
+static vm_offset_t tlmm, tlmm_south, tlmm_north, gcc, se;
 
 /*
  * The thread and the run's end (touch_quiesce()): the thread holds `busy' around each transaction with the
@@ -58,6 +58,19 @@ touch_sleep_ms(uint32_t ms)
 
 #define TLMM_PHYS               (darwin_board()->pins.tlmm)     /* the SoC file's pins { } */
 #define DARWIN_TLMM             tlmm
+/* SM8250 splits TLMM into WEST (0x0f100000), SOUTH (0x0f500000, GPIO 16..63) and NORTH (0x0f900000, GPIO 0..15). */
+static inline vm_offset_t
+touch_tlmm_pin(unsigned pin)
+{
+    if (tlmm_north != 0 && pin < 16) {
+        return tlmm_north + 0x1000UL * pin;
+    }
+    if (tlmm_south != 0 && pin >= 16 && pin < 64) {
+        return tlmm_south + 0x1000UL * pin;
+    }
+    return tlmm + 0x1000UL * pin;
+}
+#define DARWIN_TLMM_PIN(n)      touch_tlmm_pin(n)
 #include "tlmm.h"                    /* a pin's two registers, and the four things done with them */
 
 /* Which pins, which serial engine and which of its clocks: the board file's touch { } (board/board.h). */
@@ -372,6 +385,14 @@ static bool
 touch_map(void)
 {
     tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+    tlmm_south = tlmm_north = 0;
+    if (darwin_board()->soc != NULL && strcmp(darwin_board()->soc, "sm8250") == 0) {
+        tlmm_south = ml_io_map(0x0f500000UL, TLMM_SIZE);
+        tlmm_north = ml_io_map(0x0f900000UL, TLMM_SIZE);
+        if (!tlmm_south || !tlmm_north) {
+            return false;
+        }
+    }
     gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
     if (!looking_only) {
         se = ml_io_map(SE_PHYS, SE_SIZE);
