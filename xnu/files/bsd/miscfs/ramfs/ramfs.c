@@ -84,6 +84,7 @@ struct ramfs_node {
 	uid_t               rn_uid;
 	gid_t               rn_gid;
 	uint32_t            rn_bsdflags;
+	uint32_t            rn_docid;           /* persistent document ID (UF_TRACKED / ATTR_CMN_DOCUMENT_ID) */
 	bool                rn_syncroot;        /* File Provider sync root */
 	uint32_t            rn_nlink;
 	uint32_t            rn_state;
@@ -119,6 +120,7 @@ struct ramfs_mount {
 	lck_mtx_t           rm_lock;
 	struct ramfs_node  *rm_root;
 	uint64_t            rm_next_ino;
+	uint32_t            rm_next_docid;
 	uint64_t            rm_nodes;
 	uint64_t            rm_pages;           /* file pages in use */
 	uint64_t            rm_max_pages;
@@ -1234,6 +1236,7 @@ ramfs_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_change_time, node->rn_ctime);
 	VATTR_RETURN(vap, va_fileid, node->rn_ino);
 	VATTR_RETURN(vap, va_linkid, node->rn_ino);
+	VATTR_RETURN(vap, va_document_id, node->rn_docid);
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
@@ -1301,7 +1304,17 @@ ramfs_setattr(struct vnop_setattr_args *ap)
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
 		node->rn_bsdflags = vap->va_flags;
+		if ((node->rn_bsdflags & UF_TRACKED) && node->rn_docid == 0) {
+			if (rm->rm_next_docid == 0) {
+				rm->rm_next_docid = 1;
+			}
+			node->rn_docid = rm->rm_next_docid++;
+		}
 		VATTR_SET_SUPPORTED(vap, va_flags);
+	}
+	if (VATTR_IS_ACTIVE(vap, va_document_id)) {
+		node->rn_docid = vap->va_document_id;
+		VATTR_SET_SUPPORTED(vap, va_document_id);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
 		node->rn_btime = vap->va_create_time;
@@ -2078,6 +2091,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_c
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;
 	rm->rm_next_ino = RAMFS_ROOT_INO + 1;
+	rm->rm_next_docid = 1;
 	/* a runaway writer must not be able to take the whole machine: what memory allows, see ramfs_memory_room() */
 	rm->rm_max_pages = ramfs_size_pages();
 	if (max_mb != 0) {
@@ -2242,6 +2256,7 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		     * package installed under the prefix was "Unable to register", with nothing tried on its files.
 		     */
 		    VOL_CAP_FMT_PERSISTENTOBJECTIDS |
+		    VOL_CAP_FMT_DOCUMENT_ID |
 		    VOL_CAP_FMT_PATH_FROM_ID;
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ADVLOCK |
@@ -2263,6 +2278,7 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_FMT_2TB_FILESIZE |
 		    VOL_CAP_FMT_OPENDENYMODES |
 		    VOL_CAP_FMT_HIDDEN_FILES |
+		    VOL_CAP_FMT_DOCUMENT_ID |
 		    VOL_CAP_FMT_PATH_FROM_ID;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_SEARCHFS |
