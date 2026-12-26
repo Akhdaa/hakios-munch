@@ -256,7 +256,7 @@ if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 fi
 # Ported from xiongnemo/hakios-alioth 687ed2d, 309861a and 803ca79 overlays/userland/build.sh.
 if is_munch && [ -z "$FLASHBOOT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
-	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileProvider"
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileCoordination com.apple.FileProvider"
 	if [ "${LIVEFS:-0}" = 1 ]; then
 		DARWIN_JOBS="$DARWIN_JOBS com.apple.filesystems.userfsd com.apple.filesystems.userfs_helper com.apple.filesystems.livefileproviderd"
 	fi
@@ -1542,6 +1542,11 @@ fi
 # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
 # The /redwood image is read-only. Process 1 binds this alternate job directory
 # only for the Munch SIM boot, preserving the baseline launchd namespace.
+if [ -d ../jb/root/var/jb ] && [ -f com.hakios.jb.plist ] && [ -f rc.jb ]; then
+	mkdir -p root/etc root/LaunchDaemons
+	install -m 0644 rc.jb root/etc/
+	install -m 0644 com.hakios.jb.plist root/LaunchDaemons/
+fi
 if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	rm -f root/LaunchDaemons/{com.hakios.telephony,com.apple.CommCenter,com.apple.CommCenter-noncellular,com.apple.CellularPlanDaemon}.plist
 	linkcopy root/LaunchDaemons root/LaunchDaemons.munch-commcenter

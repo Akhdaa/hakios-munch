@@ -1861,7 +1861,53 @@ index 2bbba037c2dd..c8592de386a6 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12906,7 +12933,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12526,6 +12553,21 @@
+  * Make a filesystem-specific control call:
+  */
+ /* ARGSUSED */
++/* (port, 12-03) boot-arg hfs_fpfs (default on): fsctl_internal's neutral answers to APFS's 'J' fsctls elsewhere */
++static int
++fsctl_apfs_neutral(void)
++{
++	static int enabled = -1;
++
++	if (enabled < 0) {
++		int value = 1;
++
++		(void)PE_parse_boot_argn("hfs_fpfs", &value, sizeof(value));
++		enabled = value != 0;
++	}
++	return enabled;
++}
++
+ static int
+ fsctl_internal(proc_t p, vnode_t *arg_vp, u_long cmd, user_addr_t udata, u_long options, vfs_context_t ctx)
+ {
+@@ -12754,6 +12796,23 @@
+ 		}
+ 		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		/*
++		 * (port, 2026-12-03) APFS's 'J' fsctls asked of a volume that is not APFS -- this port's USB disks put under
++		 * the Files app's "On My iPhone" (msdosfs, ntfs, exfat; HFS+ answers them itself, hfs_apfs_fsctl): the file
++		 * provider sync engine takes ENOTTY as a failure of the item. The neutral answer to its two sync-root reads
++		 * instead: no sync root (_IOR('J', 72) and _IOR('J', 74) = 0). Every other 'J' request keeps the file
++		 * system's own answer: launchd asks the root volume one at its start and takes ENOTSUP as fatal (run 221033:
++		 * "failed to query root device status: 45", panic). hfs_fpfs=0: as before.
++		 */
++		if (error == ENOTTY && fsctl_apfs_neutral()) {
++			if (cmd == _IOR('J', 72, uint32_t)) {
++				*(uint32_t *)data = 0;
++				error = 0;
++			} else if (cmd == _IOR('J', 74, uint64_t)) {
++				*(uint64_t *)data = 0;
++				error = 0;
++			}
++		}
+ 	}
+ 	} /* end switch stmt */
+ 
+@@ -12906,7 +12965,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -1870,7 +1916,7 @@ index 2bbba037c2dd..c8592de386a6 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12990,7 +13017,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12990,7 +13049,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -1879,7 +1925,7 @@ index 2bbba037c2dd..c8592de386a6 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13065,7 @@ out:
+@@ -13038,7 +13097,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -1888,7 +1934,7 @@ index 2bbba037c2dd..c8592de386a6 100644
  };
  
  /*
-@@ -13134,7 +13161,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13134,7 +13193,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -1897,7 +1943,7 @@ index 2bbba037c2dd..c8592de386a6 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13338,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13370,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -1906,7 +1952,7 @@ index 2bbba037c2dd..c8592de386a6 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13380,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13412,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;

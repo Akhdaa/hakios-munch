@@ -1581,14 +1581,8 @@ ramfs_ioctl(struct vnop_ioctl_args *ap)
 	if (!enabled) {
 		return ENOTTY;
 	}
-	if (ap->a_command == _IOW('J', 72, uint32_t)) {
-		if (node->rn_type != VDIR) {
-			return ENOTDIR;
-		}
-		error = vnode_authorize(ap->a_vp, NULL, KAUTH_VNODE_WRITE_EXTATTRIBUTES, ap->a_context);
-		if (error != 0) {
-			return error;
-		}
+	if (ap->a_command == _IOW('J', 72, uint32_t) && node->rn_type != VDIR) {
+		return ENOTDIR;
 	}
 	if (ap->a_command == _IOR('J', 74, uint64_t) && node->rn_type != VDIR) {
 		parent = vnode_getparent(ap->a_vp);
