@@ -353,14 +353,14 @@ arcturus_engine_device* arcturus_engine_open(void) {
     arcturus_engine_device* d = deviceOn(std::move(t));
     if (!chipKnown(d->gpu->chipId())) {
         char text[256];
-        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are the Adreno's of chip ID %#x (a6xx.hpp), another's would hang it "
+        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are the Adreno's of chip ID %#x or %#x (a6xx.hpp), another's would hang it "
                  "(ARCTURUS_ENGINE_PROCESSOR=1 draws with the processor instead)",
-                 d->gpu->chipId(), a6xx::kChipId);
+                 d->gpu->chipId(), a6xx::kChipId, a6xx::kChipIdA650);
         failed(text);
         delete d;
         return nullptr;
     }
-    setTarget(Target{Executor::kAdreno, a6xx::kChipId});
+    setTarget(Target{Executor::kAdreno, d->gpu->chipId()});
     bootProgressFrom(d->gpu->transport());
     d->gpu->setPoolEnabled(true);
     return d;

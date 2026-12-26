@@ -28,6 +28,7 @@ namespace arcturus::engine::a6xx {
 // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
 
 inline constexpr uint32_t kChipId = 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
+inline constexpr uint32_t kChipIdA650 = 0x06050002;         // not-in-headers: freedreno_devices.py GPUId(650) (Adreno 650, a6xx_gen3)
 inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
 // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
@@ -4108,6 +4109,52 @@ constexpr uint32_t rbCcuCntlGmem() {
            A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
 }
 static_assert(rbCcuCntlGmem() == 0x3c400000, "the GMEM CCU layout turnip computes for this chip");
+
+struct ChipProfile {
+    uint32_t chipId;
+    bool hasLpac;
+    uint32_t numCcu;
+    uint32_t gmemBytes;
+    uint32_t tileAlignW;
+    uint32_t magicPcPowerCntl;
+    uint32_t magicTpl1DbgEcoCntl;
+    uint32_t magicUcheClientPf;
+    uint32_t magicSpDbgEcoCntl;
+};
+
+inline constexpr ChipProfile kChipProfileA635 = {
+    kChipId, kHasLpac, kNumCcu, kGmemBytes, kTileAlignW,
+    kMagicPcPowerCntl, kMagicTpl1DbgEcoCntl, kMagicUcheClientPf, kMagicSpDbgEcoCntl,
+};
+inline constexpr ChipProfile kChipProfileA650 = {
+    kChipIdA650,
+    false,            // a6xx_gen3 has no LPAC (no SP_CS_CNTL_0/1 or HLSQ_CS_CTRL_REG1 copy)
+    3,                // freedreno_devices.h __info13 .num_ccu = 3 (.num_sp_cores = 3)
+    1152 * 1024,      // Adreno 650 GMEM = 1152 KiB (0x120000)
+    96,               // freedreno_devices.h __info13 .tile_align_w = 96 (32 * 3 CCUs)
+    2,                // __info13 .magic.PC_POWER_CNTL = 2
+    0x01008000,       // __info13 .magic.TPL1_DBG_ECO_CNTL = 16809984
+    0x00000004,       // __info13 .magic.UCHE_CLIENT_PF = 4
+    0x01000000,       // __info13 .magic.SP_DBG_ECO_CNTL = 16777216
+};
+
+inline const ChipProfile& chipProfile(uint32_t chip) {
+    return chip == kChipIdA650 ? kChipProfileA650 : kChipProfileA635;
+}
+inline constexpr uint32_t gmemCcuColorOffsetFor(const ChipProfile& p) {
+    return p.gmemBytes - p.numCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
+}
+inline constexpr uint32_t rbCcuCntlSysmemFor(const ChipProfile& p) {
+    return rbCcuCntlSysmem(p.numCcu * kSysmemPerCcuDepthCacheSize);
+}
+inline constexpr uint32_t rbCcuCntlGmemFor(const ChipProfile& p) {
+    const uint32_t off = gmemCcuColorOffsetFor(p);
+    return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) |
+           A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(off >> 21) |
+           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) |
+           A6XX_RB_CCU_CNTL_COLOR_OFFSET(off & 0x1fffff);
+}
+static_assert(gmemCcuColorOffsetFor(kChipProfileA650) == 0x114000, "A650 GMEM CCU color offset");
 
 // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
 // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach

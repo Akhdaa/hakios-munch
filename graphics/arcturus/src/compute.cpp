@@ -6,6 +6,7 @@
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/cpu.hpp"
+#include "arcturus-engine/target.hpp"
 #include "arcturus-engine/texture.hpp"
 
 namespace arcturus::engine {
@@ -508,13 +509,14 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
     reg(stream, REG_A6XX_SP_CS_CTRL_REG1, ctrl1);
-    if (o.hlsqCopies) {
+    const bool hasLpac = a6xx::chipProfile(target().chip).hasLpac;
+    if (o.hlsqCopies && hasLpac) {
         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
     }
     {
         uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
-        if (o.hlsqCopies) {
+        if (o.hlsqCopies && hasLpac) {
             stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2); // SP_CS_CNTL_0, SP_CS_CNTL_1 (has_lpac)
         }
     }

@@ -3,6 +3,9 @@
  * into the ring to a core that has stopped answering and is started again.
  */
 #include "adreno.h"
+#include "adreno_dcvs.h"
+#include <kern/thread.h>
+#include <sys/board/cpu.h>
 
 /* ---- the GPU kept on, for the system to draw with --------------------------------------------------- */
 
@@ -32,6 +35,9 @@ static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
+static uint32_t gpu_dcvs;               /* boot-arg gpu_dcvs=1: scale GPU clock every 50 ms from busy share */
+static uint64_t gpu_dcvs_ticks;         /* accumulated GPU busy ticks for the current DCVS window */
+static volatile bool gpu_dcvs_stop;
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
@@ -71,6 +77,8 @@ darwin_gpu_stop(void)
 void
 darwin_adreno_stop(void)
 {
+	gpu_dcvs_stop = true;
+
 	uint32_t dirty = 0;
 
 	if (adreno_is.kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
@@ -197,6 +205,52 @@ SYSCTL_PROC(_kern_darwin, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CT
     "what each program of the GPU holds: its own buffers, the surfaces it draws into, what it keeps; and the surfaces");
 
 /* From the steps to the service: nothing submitted yet, the boot-args read, the addresses all free. */
+
+static void gpu_times(void);
+
+static void
+gpu_dcvs_thread(void *arg, wait_result_t wait)
+{
+#pragma unused(arg, wait)
+	uint32_t khz[6];
+	uint32_t down_count = 0;
+	uint32_t changes = 0;
+
+	if (adreno_profile == NULL || adreno_speed_count <= 2) {
+		thread_terminate(current_thread());
+		return;
+	}
+	for (unsigned i = 0; i < adreno_speed_count && i < 6; i++) {
+		khz[i] = adreno_profile->speeds[i].khz;
+	}
+	printf("adreno: gpu_dcvs: watching busy share every %u ms (%u..%u MHz, hot cap %u MHz)\n",
+	    ADRENO_DCVS_WINDOW_MS, khz[1] / 1000, khz[adreno_speed_count - 1] / 1000, ADRENO_DCVS_HOT_KHZ / 1000);
+	while (!gpu_dcvs_stop && adreno_is.kept && adreno_is.core_running && !adreno_is.core_lost) {
+		sleep_ms(ADRENO_DCVS_WINDOW_MS);
+		if (gpu_dcvs_stop || !adreno_is.kept || !adreno_is.core_running || adreno_is.core_lost) {
+			break;
+		}
+		gpu_times();
+		uint64_t ticks = gpu_dcvs_ticks;
+		gpu_dcvs_ticks = 0;
+		uint32_t pct = (uint32_t)((ticks * 100ull) / (19200ull * ADRENO_DCVS_WINDOW_MS));
+		if (pct > 100) {
+			pct = 100;
+		}
+		uint32_t of = 0;
+		bool hot = darwin_thermal_step(&of) != 0;
+		uint32_t cur = adreno_speed_index;
+		uint32_t next = adreno_dcvs_next(khz, cur, pct, &down_count, adreno_speed_count - 1, 1, hot);
+		if (next != cur && adreno_gmu_set_speed(next)) {
+			changes++;
+			if (gpu_dcvs >= 2 || changes <= 8) {
+				printf("adreno: gpu_dcvs: %u%% busy%s -> %u MHz\n", pct, hot ? " (hot)" : "", khz[next] / 1000);
+			}
+		}
+	}
+	thread_terminate(current_thread());
+}
+
 void
 adreno_queue_start(void)
 {
@@ -205,8 +259,16 @@ adreno_queue_start(void)
 	PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 	PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 	PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
+	PE_parse_boot_argn("gpu_dcvs", &gpu_dcvs, sizeof(gpu_dcvs));
 	adreno_addresses_start();
 	adreno_is.kept = true;
+	if (gpu_dcvs != 0) {
+		thread_t t = THREAD_NULL;
+		gpu_dcvs_stop = false;
+		if (kernel_thread_start(gpu_dcvs_thread, NULL, &t) == KERN_SUCCESS) {
+			thread_deallocate(t);
+		}
+	}
 }
 
 /* How far the 3D core has got. */
@@ -268,6 +330,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			gpu_dcvs_ticks += ticks;
 			gpu_timed_count++;
 		}
 	}

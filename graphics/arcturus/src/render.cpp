@@ -15,6 +15,7 @@
 #include <tuple>
 
 #include "arcturus-engine/a6xx.hpp"
+#include "arcturus-engine/target.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/cpu.hpp"
 #include "arcturus-engine/texture.hpp"
@@ -27,6 +28,8 @@ namespace render {
 namespace {
 
 using namespace a6xx;
+
+const a6xx::ChipProfile& activeChip() { return a6xx::chipProfile(target().chip); }
 
 std::string n(uint64_t v) { return std::to_string(v); }
 
@@ -1236,7 +1239,14 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         event(stream, CACHE_INVALIDATE);
         reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
         stream.waitForIdle();
-        for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        const a6xx::ChipProfile& chip = activeChip();
+        for (const RegWrite& w : kStaticState) {
+            uint32_t val = w.value;
+            if (w.reg == REG_A6XX_SP_DBG_ECO_CNTL) val = chip.magicSpDbgEcoCntl;
+            else if (w.reg == REG_A6XX_TPL1_DBG_ECO_CNTL) val = chip.magicTpl1DbgEcoCntl;
+            else if (w.reg == REG_A6XX_UCHE_CLIENT_PF) val = chip.magicUcheClientPf;
+            reg(stream, w.reg, val);
+        }
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1256,7 +1266,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
     // wrote at boot (darwin.adreno.c:2904) and Mesa never sets for this chip -- the switch is the bisect's
     if (o.ccuCntl) {
         stream.waitForIdle();
-        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmemFor(activeChip()) | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
     // registers below, since it is the LRZ it flushes
@@ -1300,7 +1310,7 @@ void seedBatchStaticRegs(CommandBuffer::RegShadow& regs, const Options& o) {
         for (const RegWrite& w : kStaticStateTail) regs.hold(w.reg, w.value);
     }
     if (!o.ccuCntl) {
-        regs.hold(REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        regs.hold(REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmemFor(activeChip()) | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
     }
 }
 
@@ -2430,21 +2440,21 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.base[i] = uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu;
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = (uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu) - p.base[i];
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.depthBase = uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu;
         before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.depthBase;
+        p.depthRoom = (uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu) - p.depthBase;
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.stencilBase = uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu;
         before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        p.stencilRoom = (uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu) - p.stencilBase;
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2466,15 +2476,16 @@ static uint32_t binRows(const GmemPlan& p, uint32_t binW) {
 
 bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     GmemPlan p = *plan;
-    p.x0 = area[0] & ~(kTileAlignW - 1);
+    const uint32_t tileAlignW = activeChip().tileAlignW;
+    p.x0 = area[0] / tileAlignW * tileAlignW;
     p.y0 = area[1] & ~(kTileAlignH - 1);
     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
     // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
     if (p.binW == 0) {
-        p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
-        p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+        p.cols = divUp(alignUp(w, activeChip().tileAlignW), kTileMaxW);
+        p.binW = alignUp(divUp(w, p.cols), activeChip().tileAlignW);
         const uint32_t stripRows = binRows(p, p.binW);
         // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
         // multiple of kTileAlignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
@@ -2484,21 +2495,21 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
         uint32_t bestW = 0;
         double bestSkew = 0;
         for (uint32_t bh = kTileAlignH; p.square && most != 0 && bh <= std::min(kTileMaxH, alignUp(h, kTileAlignH)); bh += kTileAlignH) {
-            uint32_t bw = std::min(kTileMaxW, alignUp(w, kTileAlignW));
+            uint32_t bw = std::min(kTileMaxW, alignUp(w, activeChip().tileAlignW));
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) bw = std::min(bw, p.room[i] / (bh * p.bpp[i]));
             }
             if (p.depthBpp != 0) bw = std::min(bw, p.depthRoom / (bh * p.depthBpp));
             if (p.stencilBpp != 0) bw = std::min(bw, p.stencilRoom / (bh * p.stencilBpp));
-            bw = bw / kTileAlignW * kTileAlignW;
-            if (bw < kTileAlignW) break;
+            bw = bw / activeChip().tileAlignW * activeChip().tileAlignW;
+            if (bw < activeChip().tileAlignW) break;
             if (divUp(w, bw) * divUp(h, bh) > most) continue;
             const double skew = std::fabs(std::log(double(bw) / double(bh)));
             if (bestW == 0 || skew < bestSkew) bestW = bw, bestSkew = skew;
         }
         if (bestW != 0) {
             p.cols = divUp(w, bestW);
-            p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
+            p.binW = alignUp(divUp(w, p.cols), activeChip().tileAlignW);
         }
     } else {
         p.cols = divUp(w, p.binW);
@@ -2513,7 +2524,7 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
+    const uint32_t top = gmemCcuColorOffsetFor(activeChip()) & ~0x3fffu;
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;
@@ -2677,7 +2688,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
+    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmemFor(activeChip()));
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
     const uint32_t bx1 = std::min(alignUp(plan.area[2] + 1, kGmemAlignW), alignUp(W, kGmemAlignW)) - 1;
@@ -2756,8 +2767,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         }
         regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
         regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
-        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
-        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+        reg(stream, REG_A6XX_PC_POWER_CNTL, activeChip().magicPcPowerCntl);
+        reg(stream, REG_A6XX_VFD_POWER_CNTL, activeChip().magicPcPowerCntl);
         event(stream, UNK_2C);
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET, regXY(0, 0));
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
@@ -2939,7 +2950,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmemFor(activeChip()) | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
     crumb(0x999);
 }
 

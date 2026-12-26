@@ -236,6 +236,9 @@ extern struct block adreno_core;        /* the 3D core's registers: they answer 
 extern struct gpu_space adreno_gmu_space;       /* what the GMU's firmware reaches of our memory */
 #define GMU_MATCH               1               /* ... by this entry of the stream table; 0 is kept for the 3D core */
 extern uint32_t adreno_core_khz;        /* the speed the GMU was asked to run the 3D core at */
+extern uint32_t adreno_speed_index;     /* current HFI speed index (1..adreno_speed_count - 1) */
+extern uint32_t adreno_speed_count;     /* number of entries in adreno_profile->speeds */
+bool adreno_gmu_set_speed(uint32_t level);
 
 /* The way back, each as far as the GMU is up: the core given back and the GMU into reset; its votes in RPMh dropped. */
 void adreno_gmu_slumber(void);

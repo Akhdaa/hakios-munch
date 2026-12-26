@@ -36,7 +36,7 @@ Target target() {
     return Target{Executor(uint32_t(t >> 32)), uint32_t(t)};
 }
 void setTarget(const Target& t) { gTarget.store(uint64_t(t.executor) << 32 | t.chip, std::memory_order_relaxed); }
-bool adrenoServed(uint32_t chip) { return chip == a6xx::kChipId; }
+bool adrenoServed(uint32_t chip) { return chip == a6xx::kChipId || chip == a6xx::kChipIdA650; }
 
 void (*stageLookedUp)() = nullptr;
 

@@ -707,7 +707,11 @@ rail_vote(uint32_t level, const uint16_t *rail, unsigned rail_levels, const uint
 /* dt: kgsl_3d0_reg_memory: the 3D core's registers; a6xx.xml counts in words */
 struct block adreno_core = { "gpu", 0, 0x40000 };                        /* soc: adreno { } gpu */
 
-uint32_t adreno_core_khz;               /* the 3D core's speed, as asked of the GMU */
+uint32_t adreno_core_khz;
+uint32_t adreno_speed_index;
+uint32_t adreno_speed_count;
+static LCK_GRP_DECLARE(gmu_vote_lck_grp, "adreno_gmu_vote");
+static LCK_MTX_DECLARE(gmu_vote_lock, &gmu_vote_lck_grp);               /* the 3D core's speed, as asked of the GMU */
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -780,6 +784,8 @@ adreno_step_core_power(void)
 	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
 		vote[2] = speed;
 	}
+	adreno_speed_count = perf.gpu_levels;
+	adreno_speed_index = vote[2];
 	adreno_core_khz = speeds[vote[2]].khz;
 	step_say("the speed wanted: %u MHz\n", adreno_core_khz / 1000);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
@@ -899,4 +905,29 @@ adreno_gmu_stale_stop(void)
 	if (!(rd(adreno_rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
 		adreno_gmu_rpmh_sleep();
 	}
+}
+
+/*
+ * Change the 3D core's operating point through the GMU's HFI_GX_BW_PERF_VOTE.
+ * Safe to call after step 17 has started the core and queues are up.
+ */
+bool
+adreno_gmu_set_speed(uint32_t level)
+{
+	uint32_t vote[4] = { 0, 1, level, HFI_NO_INDEX };
+	bool ok = false;
+
+	if (adreno_profile == NULL || level < 1 || level >= adreno_speed_count) {
+		return false;
+	}
+	lck_mtx_lock(&gmu_vote_lock);
+	if (adreno_is.core_running && !adreno_is.core_lost && adreno_is.gmu_talking && level != adreno_speed_index) {
+		ok = adreno_hfi_send("a new GPU speed", HFI_GX_BW_PERF_VOTE, vote, 4);
+		if (ok) {
+			adreno_speed_index = level;
+			adreno_core_khz = adreno_profile->speeds[level].khz;
+		}
+	}
+	lck_mtx_unlock(&gmu_vote_lock);
+	return ok;
 }
