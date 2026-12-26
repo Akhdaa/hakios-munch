@@ -148,9 +148,11 @@ adreno_block_stop(void)
 	}
 	adreno_gmu_slumber();
 	if (adreno_is.zap_loaded) {
-		/* the next kernel loads its own: see step_zap_load() */
-		step_say("the zap shader: %s\n", adreno_zap_unload() ? "TrustZone has given it up" :
-		    "TRUSTZONE DOES NOT GIVE IT UP; the next kernel will find it there");
+		if (!adreno_is_a650()) {
+			/* the next kernel loads its own: see step_zap_load() */
+			step_say("the zap shader: %s\n", adreno_zap_unload() ? "TrustZone has given it up" :
+			    "TRUSTZONE DOES NOT GIVE IT UP; the next kernel will find it there");
+		}
 		adreno_is.zap_loaded = false;
 	}
 	if (adreno_is.rsc_awake) {
@@ -268,7 +270,7 @@ darwin_adreno_minute(void)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	const char *const files[] = { adreno_fw_gmu(), adreno_fw_sqe(), adreno_fw_zap_mdt(), adreno_fw_zap_b02() };
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = adreno_profile ? adreno_profile->firmware_directory : "fw";
 	const char *missing = NULL;

@@ -138,7 +138,7 @@ zap_header(uint64_t *phys)
 	uint64_t size = 0;
 	uint32_t segments, hashes;
 
-	header = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
+	header = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", adreno_fw_zap_mdt(), &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -233,15 +233,19 @@ adreno_step_zap_load(void)
 	const uint8_t *segment;
 	volatile uint8_t *memory;
 	uint64_t size = 0, header = 0, answer = ~0ull;
+	uint64_t zap_phys = adreno_is_a650() ? 0x8681a000ull : ZAP_MEMORY;
+	uint32_t zap_len = adreno_is_a650() ? ZAP_MEMORY_SIZE : 0x1000u;
 
 	if (!adreno_cx_ready() || !adreno_is.core_on) {
 		return false;
 	}
-	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
-	step_say("%s\n", adreno_zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
-	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
-	segment = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_zap.b02", &size);
-	if (segment == NULL || size == 0 || size > 0x1000) {
+	if (!adreno_is_a650()) {
+		announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
+		step_say("%s\n", adreno_zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
+		    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
+	}
+	segment = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", adreno_fw_zap_b02(), &size);
+	if (segment == NULL || size == 0 || size > zap_len) {
 		return false;
 	}
 	announce("hand the zap shader's header to TrustZone, tell it where the image goes, put the image there, and ask "
@@ -260,7 +264,7 @@ adreno_step_zap_load(void)
 		adreno_is.zap_loaded = true;
 		return true;
 	}
-	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY, 0x1000,
+	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, zap_phys, zap_len,
 	    &answer) != 0 || answer != 0) {
 		step_say("TrustZone does not take the place (%#llx)\n", answer);
 		if (adreno_profile != NULL && adreno_profile->zap_must_authenticate) {
@@ -272,14 +276,14 @@ adreno_step_zap_load(void)
 		return true;
 	}
 	/* (the memory is looked at only now: TrustZone has just said that it is not its own) */
-	memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
+	memory = (volatile uint8_t *)ml_io_map_wcomb(zap_phys, zap_len);
 	step_say("the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", memory[0], memory[1],
 	    memory[2], memory[3], size > 0 ? segment[0] : 0, size > 1 ? segment[1] : 0, size > 2 ? segment[2] : 0,
 	    size > 3 ? segment[3] : 0);     /* (a file of fewer than four bytes: not read past) */
-	step_say("about to write %llu bytes at %#llx\n", size, ZAP_MEMORY);
-	step_did("wrote the zap shader into memory at %#llx", ZAP_MEMORY);
+	step_say("about to write %llu bytes at %#llx\n", size, zap_phys);
+	step_did("wrote the zap shader into memory at %#llx", zap_phys);
 	hold(true);
-	for (uint64_t i = 0; i < 0x1000; i++) {
+	for (uint64_t i = 0; i < zap_len; i++) {
 		memory[i] = i < size ? segment[i] : 0;
 	}
 	darwin_barrier();

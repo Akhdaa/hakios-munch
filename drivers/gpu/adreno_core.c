@@ -143,7 +143,7 @@ adreno_step_core_space(void)
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
-	microcode = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
+	microcode = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", adreno_fw_sqe(), &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !adreno_block_new(&adreno_core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
 	    !adreno_block_new(&adreno_core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
@@ -158,18 +158,20 @@ adreno_step_core_space(void)
 	if (!adreno_space_on(&adreno_core_space, CORE_MATCH, CORE_STREAM)) {
 		return false;
 	}
-	if (stream1 == 2) {
-		if ((adreno_second_space.root = adreno_space_new_table(&adreno_second_space)) == NULL) {
-			return false;
-		}
-		adreno_is.second_space_on = true;
-		if (!adreno_space_on(&adreno_second_space, SECOND_MATCH, 1)) {
-			return false;
-		}
-	} else if (stream1 == 1) {
-		adreno_is.second_stream_on = true;
-		if (!adreno_space_stream(&adreno_core_space, SECOND_MATCH, 1)) {
-			return false;
+	if (!adreno_is_a650()) {
+		if (stream1 == 2) {
+			if ((adreno_second_space.root = adreno_space_new_table(&adreno_second_space)) == NULL) {
+				return false;
+			}
+			adreno_is.second_space_on = true;
+			if (!adreno_space_on(&adreno_second_space, SECOND_MATCH, 1)) {
+				return false;
+			}
+		} else if (stream1 == 1) {
+			adreno_is.second_stream_on = true;
+			if (!adreno_space_stream(&adreno_core_space, SECOND_MATCH, 1)) {
+				return false;
+			}
 		}
 	}
 	get(&adreno_core, "rbbm_status", RBBM_STATUS);
@@ -331,30 +333,38 @@ adreno_step_core_start(void)
 	put(&adreno_core, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
 	put(&adreno_core, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x02000140);
 	put(&adreno_core, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
-	put(&adreno_core, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+	if (!adreno_is_a650()) {
+		put(&adreno_core, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+	}
 	put(&adreno_core, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
 	put(&adreno_core, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, (adreno_profile ? adreno_profile->primitive_fifo : 0x00200000) | 0x200);
 	put(&adreno_core, "cp_ahb_cntl", CP_AHB_CNTL, 1);
 	/*
 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
-	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
-	 * rest as below); Mesa is told the same (darwin_gpu_parameter()).
+	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config); Mesa is told the same (darwin_gpu_parameter()).
 	 */
-	put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
-	put(&adreno_core, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+	put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), adreno_is_a650() ? (1u << 11 | 1u << 4 | 3u << 1) : (1u << 11 | 1u << 4 | 1u << 1));
+	put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), adreno_is_a650() ? (3u << 1) : (1u << 1));
+	put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), adreno_is_a650() ? (2u << 4 | 3u << 1) : (2u << 4 | 1u << 1));
+	put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), adreno_is_a650() ? (3u << 21) : (1u << 21));
+	put(&adreno_core, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), adreno_is_a650() ? 0u : 1u);
 	put(&adreno_core, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&adreno_core, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (adreno_profile ? adreno_profile->hang_cycles : 0x1fffff));
-	put(&adreno_core, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
+	put(&adreno_core, "uche_client_pf", UCHE_CLIENT_PF, adreno_is_a650() ? 1u : (1u << 7 | 1u));
 	/* a6xx_start: A642 uses the A660 dual queue / almost-full configuration. */
 	if (adreno_profile != NULL && adreno_profile->uche_cmdq_config != 0) {
 		put(&adreno_core, "uche_cmdq_config", GPU_WORD(0x0e3c), adreno_profile->uche_cmdq_config);
 	}
 	core_protect();
-	put(&adreno_core, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
-	put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
+	if (!adreno_is_a650()) {
+		put(&adreno_core, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
+		put(&adreno_core, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
+	} else {
+		static const uint32_t bicubic[] = { 0, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0 };
+		for (unsigned i = 0; i < 5; i++) {
+			put(&adreno_core, "tpl1_bicubic_weights_table", GPU_WORD(0xb608 + i), bicubic[i]);
+		}
+	}
 	put(&adreno_core, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&adreno_core, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
 	/*

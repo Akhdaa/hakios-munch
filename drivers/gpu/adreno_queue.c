@@ -137,7 +137,7 @@ darwin_gpu_parameter(uint32_t which, uint64_t *value)
 		*value = 6;
 		return true;
 	case 0x13:                              /* MACROTILE_MODE */
-		*value = 1;
+		*value = adreno_is_a650() ? 0 : 1;
 		return true;
 	case 0x0e:                              /* VA_START */
 	case 0x0f:                              /* VA_SIZE */

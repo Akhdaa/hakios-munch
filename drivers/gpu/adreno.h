@@ -36,6 +36,11 @@
 #include "text.h"
 
 extern const struct adreno_board_profile *adreno_profile;
+#define adreno_is_a650()        adreno_profile_is_a650(adreno_profile)
+#define adreno_fw_gmu()         (adreno_is_a650() ? "a650_gmu.bin" : "a660_gmu.bin")
+#define adreno_fw_sqe()         (adreno_is_a650() ? "a650_sqe.fw" : "a660_sqe.fw")
+#define adreno_fw_zap_mdt()     (adreno_is_a650() ? "a650_zap.mdt" : "a660_zap.mdt")
+#define adreno_fw_zap_b02()     (adreno_is_a650() ? "a650_zap.b02" : "a660_zap.b02")
 extern bool adreno_quiet;               /* repeating accesses that have been announced and seen to work: say nothing */
 
 /*

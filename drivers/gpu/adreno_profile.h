@@ -23,6 +23,12 @@ struct adreno_board_profile {
 	struct adreno_speed speeds[6];
 };
 
+static inline bool
+adreno_profile_is_a650(const struct adreno_board_profile *p)
+{
+	return p != NULL && (p->chip_id >> 16) == 0x0605u;
+}
+
 /* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
 static inline uint32_t
 adreno642_gmu_chip_id(uint32_t chip)

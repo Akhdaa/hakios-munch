@@ -100,6 +100,12 @@ adreno_step_fuses(void)
 {
 	uint32_t bin, gaming;
 
+	if (adreno_is_a650()) {
+		bin = get8(&adreno_qfprom, "speed bin", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN) >> 5 & 7;
+		adreno_speed_bin = bin;
+		step_say("speed bin %u\n", bin);
+		return true;
+	}
 	announce("read the GPU's fuses in the error-corrected copy (0x784000), which Linux reads");
 	bin = get8(&adreno_qfprom, "speed bin, low", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
 	bin |= get8(&adreno_qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
@@ -151,16 +157,20 @@ adreno_step_gpucc(void)
 	get(&adreno_gpucc, "pll1 multiplier", GPUCC_PLL1_MODE + 4);
 	get(&adreno_gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
 	get(&adreno_gpucc, "gmu_clk_src source", GPUCC_GMU_RCGR + 4);
-	get(&adreno_gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
-	get(&adreno_gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
+	if (!adreno_is_a650()) {
+		get(&adreno_gpucc, "hub_clk_src command", GPUCC_HUB_RCGR);
+		get(&adreno_gpucc, "hub_clk_src source", GPUCC_HUB_RCGR + 4);
+	}
 	get(&adreno_gpucc, "cxo_aon", GPUCC_CXO_AON_CBCR);
 	get(&adreno_gpucc, "gx_gmu", GPUCC_GX_GMU_CBCR);
 	get(&adreno_gpucc, "ahb", GPUCC_AHB_CBCR);
 	get(&adreno_gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR);
 	get(&adreno_gpucc, "cxo", GPUCC_CXO_CBCR);
-	get(&adreno_gpucc, "cb", GPUCC_CB_CBCR);
-	get(&adreno_gpucc, "hub_aon", GPUCC_HUB_AON_CBCR);
-	get(&adreno_gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
+	if (!adreno_is_a650()) {
+		get(&adreno_gpucc, "cb", GPUCC_CB_CBCR);
+		get(&adreno_gpucc, "hub_aon", GPUCC_HUB_AON_CBCR);
+		get(&adreno_gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
+	}
 	get(&adreno_gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR);
 	return true;
 }
@@ -322,16 +332,16 @@ adreno_step_clocks(void)
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+	    (!adreno_is_a650() && !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) { /* 300 MHz / 2 */
 		return false;
 	}
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
-	if (!clock_on(&adreno_gpucc, "cb", GPUCC_CB_CBCR, false) ||
+	if ((!adreno_is_a650() && !clock_on(&adreno_gpucc, "cb", GPUCC_CB_CBCR, false)) ||
 	    !clock_on(&adreno_gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
 	    !clock_on(&adreno_gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
-	    !clock_on(&adreno_gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, true) ||
-	    !clock_on(&adreno_gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR, true) ||
+	    (!adreno_is_a650() && !clock_on(&adreno_gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, true)) ||
+	    (!adreno_is_a650() && !clock_on(&adreno_gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR, true)) ||
 	    !clock_on(&adreno_gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true) ||
 	    !clock_on(&adreno_gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR, false)) {
 		return false;
@@ -444,13 +454,17 @@ adreno_measure_quietly(uint32_t select)
 static bool
 measure_clocks(void)
 {
-	static const struct {
+	const struct {
 		const char *name;
 		uint32_t select;
+		bool a660_only;
 	} clocks[] = {
-		{ "cx_gmu (200 MHz was asked for)", GPUCC_DEBUG_CX_GMU }, { "hub_cx_int (from 150 MHz)", GPUCC_DEBUG_HUB_CX_INT },
-		{ "hub_aon", GPUCC_DEBUG_HUB_AON }, { "cb", GPUCC_DEBUG_CB }, { "cxo_aon", GPUCC_DEBUG_CXO_AON },
-		{ "gx_gmu (should be off)", GPUCC_DEBUG_GX_GMU }, { "ahb, THE ONE IN QUESTION,", GPUCC_DEBUG_AHB },
+		{ "cx_gmu (200 MHz was asked for)", GPUCC_DEBUG_CX_GMU, false },
+		{ "hub_cx_int (from 150 MHz)", GPUCC_DEBUG_HUB_CX_INT, true },
+		{ "hub_aon", GPUCC_DEBUG_HUB_AON, true }, { "cb", GPUCC_DEBUG_CB, true },
+		{ "cxo_aon", GPUCC_DEBUG_CXO_AON, false },
+		{ "gx_gmu (should be off)", GPUCC_DEBUG_GX_GMU, false },
+		{ "ahb, THE ONE IN QUESTION,", GPUCC_DEBUG_AHB, false },
 	};
 	uint32_t hz, ahb_hz = MEASURE_FAILED;
 
@@ -467,6 +481,9 @@ measure_clocks(void)
 		return false;
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
+		if (adreno_is_a650() && clocks[i].a660_only) {
+			continue;
+		}
 		hz = adreno_measure_quietly(clocks[i].select);
 		if (hz == MEASURE_FAILED) {
 			step_say("measured: %s: the counter did not finish\n", clocks[i].name);

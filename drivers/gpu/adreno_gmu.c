@@ -192,6 +192,8 @@ in_tcm(uint32_t address)
 	return address - GMU_ITCM_ADDRESS < GMU_TCM_SIZE || address - GMU_DTCM_ADDRESS < GMU_TCM_SIZE;
 }
 
+static bool gmu_rpmh_prepare(void);
+
 bool
 adreno_step_gmu_space(void)
 {
@@ -199,7 +201,7 @@ adreno_step_gmu_space(void)
 		return false;
 	}
 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
-	gmu_firmware = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
+	gmu_firmware = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", adreno_fw_gmu(), &gmu_firmware_size);
 	if (gmu_firmware == NULL) {
 		return false;
 	}
@@ -234,7 +236,10 @@ adreno_step_gmu_space(void)
 		return false;
 	}
 	adreno_is.gmu_space_on = true;         /* whatever of it has been written by the time something fails is taken back */
-	return adreno_space_on(&adreno_gmu_space, GMU_MATCH, GMU_STREAM);
+	if (!adreno_space_on(&adreno_gmu_space, GMU_MATCH, GMU_STREAM)) {
+		return false;
+	}
+	return !adreno_is_a650() || gmu_rpmh_prepare();
 }
 
 /* ---- step 14: the GMU's firmware ----------------------------------------------------------------------- */
@@ -426,14 +431,12 @@ adreno_step_gmu_start(void)
  */
 struct block adreno_pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (dt: qcom,gmu "kgsl_gmu_pdc_cfg") */
 
-bool
-adreno_step_gmu_queues(void)
+static bool
+gmu_rpmh_prepare(void)
 {
 	static const uint32_t program[5] = { RSCC_SEQUENCE_FIRST, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
+	const uint32_t tcs2 = adreno_is_a650() ? 0x80000000u : 0x80000021u;
 
-	if (!adreno_cx_ready() || !adreno_is.gmu_running) {
-		return false;
-	}
 	announce("enable the GPU's part of the always-on sequencer (pdc: a part of the SoC not "
 	    "touched before)");
 	get(&adreno_pdc, "gpu_enable", PDC_GPU_ENABLE);
@@ -444,8 +447,8 @@ adreno_step_gmu_queues(void)
 
 	announce("give the GMU's RPMh channel its sleep and wake program (rscc), unless it has it");
 	if (get(&adreno_rscc, "seq_mem_0_drv0", RSCC_SEQ_MEM_0_DRV0) == program[0] &&
-	    get(&adreno_rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4) == 0x80000021) {
-		goto programmed;
+	    get(&adreno_rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4) == tcs2) {
+		return true;
 	}
 	put(&adreno_rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0, 1u << 24);
 	put(&adreno_rscc, "pdc_slave_id_drv0", RSCC_PDC_SLAVE_ID_DRV0, 1);
@@ -453,7 +456,7 @@ adreno_step_gmu_queues(void)
 	put(&adreno_rscc, "hidden_tcs_cmd0_addr", RSCC_HIDDEN_TCS_CMD0_ADDR, 0);
 	put(&adreno_rscc, "hidden_tcs_cmd1_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 2, 0);
 	put(&adreno_rscc, "hidden_tcs_cmd1_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 4 * 2, 0);
-	put(&adreno_rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4, 0x80000021);    /* a650 and later */
+	put(&adreno_rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4, tcs2);
 	put(&adreno_rscc, "hidden_tcs_cmd2_addr", RSCC_HIDDEN_TCS_CMD0_ADDR + 4 * 4, 0);
 	put(&adreno_rscc, "override_start_addr", RSCC_OVERRIDE_START_ADDR, 0);
 	put(&adreno_rscc, "pdc_seq_start_addr", RSCC_PDC_SEQ_START_ADDR, 0x4520);
@@ -463,8 +466,15 @@ adreno_step_gmu_queues(void)
 		put(&adreno_rscc, "seq_mem_drv0", RSCC_SEQ_MEM_0_DRV0 + 4 * i, program[i]);
 	}
 	get(&adreno_rscc, "seq_mem_0_drv0", RSCC_SEQ_MEM_0_DRV0);
+	return true;
+}
 
-programmed:
+bool
+adreno_step_gmu_queues(void)
+{
+	if (!adreno_cx_ready() || !adreno_is.gmu_running || (!adreno_is_a650() && !gmu_rpmh_prepare())) {
+		return false;
+	}
 	announce("ask the GMU to start its message queues");
 	put(&adreno_gmu, "hfi_ctrl_init", GMU_HFI_CTRL_INIT, 1);
 	if (!wait_for(&adreno_gmu, GMU_HFI_CTRL_STATUS, 1, 1, 500)) {
@@ -751,7 +761,7 @@ adreno_step_core_power(void)
 
 	bw.levels = 1;
 	bw.ddr_commands = 3;
-	bw.ddr_wait = 7;
+	bw.ddr_wait = adreno_is_a650() ? 1u : 7u;
 	bw.ddr_address[0] = adreno_rpmh_resource("SH0", NULL, NULL);
 	bw.ddr_address[1] = adreno_rpmh_resource("MC0", NULL, NULL);
 	bw.ddr_address[2] = adreno_rpmh_resource("ACV", NULL, NULL);

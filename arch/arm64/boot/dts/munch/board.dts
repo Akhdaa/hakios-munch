@@ -8,12 +8,43 @@
 	soc = "sm8250";
 
 	// Empty for safe first boot (phone_first); features are enabled one by one afterwards.
-	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u";
+	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660";
 
 	// Stage 1 bring-up uses software dimming; POCO F4 uses the L11R 38_08_0a command-mode AMOLED panel
 	// (MIPI DCS 0x51, 2 bytes msb-first, 1..2047) to be enabled after the first boot.
 	backlight {
-		type = "soft";
+		type = "dcs";
+		panel-mode = "command";
+		min = <1>;
+		max = <2047>;
+		restore = <307>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	thermal {
+		floor-mhz = <1000 1100 1100>;
+	};
+
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM8150's RTC";
+	};
+
+	gpu {
+		model = "Adreno 650";
+		chip-id = <0x06050002>;
+		firmware = "fw";
+		gmem-kb = <1152>;
+		primitive-fifo = <0x00300000>;
+		hang-cycles = <0xcfffff>;
+		speed-fuse = <0x19b>;
+		gaming-fuse = <0x19b>;
+		highest-bank-bit = <16>;
+		gcc-debug-gpucc = <0x163>;
+		speeds-khz = <305000 400000 490000 587000 670000>;
+		speed-levels = <64 128 192 256 320>;
+		default-speed = <3>;
 	};
 
 	// The keys on PM8150, for the feature "buttons-pmic": SPMI slave << 8 | high byte of peripheral regs.
@@ -39,7 +70,7 @@
 	boot {
 		fastboot-product = "munch";
 		cpus = <7>;
-		bootargs = "gpu=0", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000";
+		bootargs = "gpu=1", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "backlight=1";
 	};
 
 	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz, verified from device FDT & gcc-kona.c).

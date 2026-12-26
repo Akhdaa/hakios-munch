@@ -115,6 +115,19 @@
 		// swr-tx-slew = <0x...>;       // TO FILL IN: each pin's field in that slew register (the vendor's pinctrl-lpi.c)
 	// };
 
+	// Adreno 650 blocks (SM8250 / kona), verified from the device FDT.
+	adreno {
+		gpu = <0x03d00000>;
+		gmu = <0x03d6a000>;
+		gpucc = <0x03d90000>;
+		cx-misc = <0x03d9e000>;
+		rscc = <0x03de0000>;
+		smmu = <0x03da0000>;
+		pdc = <0x0b290000>;
+		qfprom = <0x00780000>;
+		tsens = <0x0c265000>;
+	};
+
 	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
 	platform {
 		io-base = <0x00400000>;         // one window over the SM8250 peripherals, never 0

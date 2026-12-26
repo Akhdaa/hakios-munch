@@ -34,7 +34,7 @@
 #define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
 #define GPUCC_HUB_CX_INT_CBCR   0x1204          /* gpu_cc_hub_cx_int_clk */
 #define GPUCC_CX_HW_CTRL        0x1540          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
-#define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
+#define GPUCC_GX_DOMAIN_MISC    (adreno_is_a650() ? 0x1508u : 0x158cu) /* dt: gpu_gx_domain_addr */
 #define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
 
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* a power switch's control register (gdsc.c): off, by software */
@@ -53,7 +53,7 @@
 #define GCC_DEBUG_MUX_GPUCC     (adreno_profile ? adreno_profile->gcc_debug_gpucc : 0x146)
 #define GCC_DEBUG_DIV           0x62004         /* [3:0] divider - 1; both controllers divide by 2 */
 #define GCC_DEBUG_CBCR          0x62008
-#define GCC_XO_DIV4_CBCR        0x6200c         /* the counter's time base: the crystal / 4, 4.8 MHz */
+#define GCC_XO_DIV4_CBCR        (adreno_is_a650() ? 0x4300cu : 0x6200cu) /* the counter's time base: the crystal / 4, 4.8 MHz */
 #define GCC_MEASURE_CTL         0x62038         /* [19:0] how many ticks of the time base to count for */
 #define MEASURE_RUN             (1u << 20)
 #define MEASURE_CLEAR           (1u << 21)
@@ -65,12 +65,12 @@
 #define GPUCC_DEBUG_DIV         0x10fc
 #define GPUCC_DEBUG_CBCR        0x1100
 #define GPUCC_DEBUG_MUX         0x1568          /* [7:0] which of the GPU's clocks */
-#define GPUCC_DEBUG_CXO_AON     0x0b
-#define GPUCC_DEBUG_GX_GFX3D    0x0d            /* the 3D core's own clock */
-#define GPUCC_DEBUG_GX_GMU      0x11
-#define GPUCC_DEBUG_AHB         0x12
-#define GPUCC_DEBUG_CX_GMU      0x1a
-#define GPUCC_DEBUG_CXO         0x1b
+#define GPUCC_DEBUG_CXO_AON     (adreno_is_a650() ? 0x0au : 0x0bu)
+#define GPUCC_DEBUG_GX_GFX3D    (adreno_is_a650() ? 0x0bu : 0x0du) /* the 3D core's own clock */
+#define GPUCC_DEBUG_GX_GMU      (adreno_is_a650() ? 0x0fu : 0x11u)
+#define GPUCC_DEBUG_AHB         (adreno_is_a650() ? 0x10u : 0x12u)
+#define GPUCC_DEBUG_CX_GMU      (adreno_is_a650() ? 0x18u : 0x1au)
+#define GPUCC_DEBUG_CXO         (adreno_is_a650() ? 0x19u : 0x1bu)
 #define GPUCC_DEBUG_HUB_CX_INT  0x1c
 #define GPUCC_DEBUG_CB          0x26
 #define GPUCC_DEBUG_HUB_AON     0x27
@@ -120,7 +120,7 @@
 #define GMU_AHB_FENCE_RANGE_0   GMU_WORD(0x9311)
 #define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered, whatever it makes of it */
 #define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
-#define GMU_CHIP                (adreno_profile ? adreno642_gmu_chip_id(adreno_profile->chip_id) : 0x06035000)
+#define GMU_CHIP                (adreno_is_a650() ? 0x06050200u : (adreno_profile ? adreno642_gmu_chip_id(adreno_profile->chip_id) : 0x06035000u))
 #define GMU_STARTED_MASK        0x1ff           /* of fw_init_result, for firmware newer than core 0x20010004 */
 #define GMU_STARTED             0x100
 #define GMU_FAILED              0xe00

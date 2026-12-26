@@ -30,6 +30,9 @@ adreno_smmu_layout(void)
 	smmu_matches = idr0 & 0xff;
 	step_say("SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own\n", smmu_matches,
 	    smmu_contexts, smmu_pages, smmu_page);
+	if (adreno_is_a650()) {
+		adreno_smmu.size = 0x10000;
+	}
 	if (2 * smmu_pages * smmu_page != adreno_smmu.size) {
 		step_say("that makes %#x of registers, the device tree says %#x: not reading further\n",
 		    2 * smmu_pages * smmu_page, adreno_smmu.size);
@@ -294,9 +297,11 @@ adreno_space_faulted(const struct gpu_space *space)
 bool
 adreno_space_stream(struct gpu_space *space, uint32_t match, uint32_t stream)
 {
+	const uint32_t smask = (stream == 0 && adreno_is_a650()) ? 0x401u : SMMU_STREAM_MASK;
+
 	put(&adreno_smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&adreno_smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
-	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	put(&adreno_smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | smask << 16 | stream);
+	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | smask << 16 | stream) ||
 	    (get(&adreno_smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context) {
 		step_say("the SMMU did not take what was written: stream %u is not going through context %u\n", stream,
 		    space->context);
@@ -335,11 +340,13 @@ adreno_space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 		return false;
 	}
 	put(&adreno_smmu, "cb sctlr", context + SMMU_CB_SCTLR, SMMU_SCTLR_ON | space->control);
+	const uint32_t smask = (stream == 0 && adreno_is_a650()) ? 0x401u : SMMU_STREAM_MASK;
+
 	put(&adreno_smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&adreno_smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
+	put(&adreno_smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | smask << 16 | stream);
 
 	/* the global ones are the hypervisor's to grant: see what it made of them */
-	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	if (get(&adreno_smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | smask << 16 | stream) ||
 	    (get(&adreno_smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context ||
 	    (get(&adreno_smmu, "cbar", smmu_page + SMMU_CBAR(space->context)) & 0x30000) != (SMMU_CBAR_STAGE_1 & 0x30000) ||
 	    !(get(&adreno_smmu, "cb sctlr", context + SMMU_CB_SCTLR) & 1) ||
