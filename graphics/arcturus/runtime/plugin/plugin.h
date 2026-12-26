@@ -363,6 +363,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)darwinKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
 - (void)darwinAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)darwinAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
+- (void)darwinSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
 @end
 
 /* A sampler state: arcturus-engine's four TEX_SAMP words, computed once from the descriptor, under Metal's own base class

@@ -283,6 +283,8 @@ public:
     // a one-level 2D array or cube, a slice as 2D, or a run of slices as a 2D array, or six as a cube. nullptr with *why.
     static std::shared_ptr<Texture> view(const std::shared_ptr<Texture>& parent, PixelFormat format, TextureType type, uint32_t baseLevel, uint32_t levels,
                                          uint32_t baseSlice, uint32_t slices, std::string* why);
+    static std::shared_ptr<Texture> viewOf(const std::shared_ptr<Texture>& parent, PixelFormat format, TextureType type, uint32_t baseLevel, uint32_t levels,
+                                           uint32_t baseSlice, uint32_t slices, std::string* why);
     uint32_t surface() const { return surface_; }   // the IOSurface's ID, 0 for a texture of its own memory
     // what an argument buffer encodes for this texture (gpuResourceID), never 0, and the texture back from it while it
     // lives (nullptr after, or for an id no texture had)

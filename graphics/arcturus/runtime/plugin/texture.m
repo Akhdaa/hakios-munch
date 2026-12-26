@@ -468,9 +468,21 @@ HM_REFUSES_OUT_LOUD
 	if (view->_ownsView) arcturus_engine_texture_free(view->_texture);
 	view->_texture = swizzled;
 	view->_ownsView = YES;
-	view->_swizzled = YES;
-	view->_swizzle = swizzle;
+	[view darwinSetSwizzle:swizzle];
 	return view;
+}
+
+/* the texture reads through SWIZZLE, over what it read through before: a component naming red names what red was */
+- (void)darwinSetSwizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	const MTLTextureSwizzleChannels under = [self swizzle];
+	const MTLTextureSwizzle was[6] = { MTLTextureSwizzleZero, MTLTextureSwizzleOne, under.red, under.green, under.blue, under.alpha };
+
+	_swizzled = YES;
+	_swizzle = MTLTextureSwizzleChannelsMake(swizzle.red < 6 ? was[swizzle.red] : swizzle.red,
+						 swizzle.green < 6 ? was[swizzle.green] : swizzle.green,
+						 swizzle.blue < 6 ? was[swizzle.blue] : swizzle.blue,
+						 swizzle.alpha < 6 ? was[swizzle.alpha] : swizzle.alpha);
 }
 
 /* --- <MTLTexture>: the bytes --- */
