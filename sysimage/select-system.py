@@ -125,7 +125,10 @@ SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra
                'Applications/Xcode Previews.app/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
 BIG_PROGRAM = 10 << 20           # big daemons are omitted unless a supported feature needs them
-BIG_PROGRAMS_USED = {'usr/libexec/locationd'}  # the GNSS=1 image's opted-in launch job
+BIG_PROGRAMS_USED = {
+    'usr/libexec/locationd',  # the GNSS=1 image's opted-in launch job
+    'usr/sbin/fairplayd.H2',  # APPLEID=1: libhakios.fairplay.dylib serve-mode stand-in for com.apple.fairplayd
+}
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its tunings (signal processing chains) for this model and for any, and the
 # system's own sounds. Not the neural networks among the tunings, nor the sounds of the watch.
