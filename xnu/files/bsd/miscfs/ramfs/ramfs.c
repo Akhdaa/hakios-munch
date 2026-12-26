@@ -84,6 +84,8 @@ struct ramfs_node {
 	uid_t               rn_uid;
 	gid_t               rn_gid;
 	uint32_t            rn_bsdflags;
+	uint32_t            rn_docid;           /* persistent document ID (UF_TRACKED / ATTR_CMN_DOCUMENT_ID) */
+	uint32_t            rn_gen;             /* write generation count (ATTR_CMN_GEN_COUNT) */
 	bool                rn_syncroot;        /* File Provider sync root */
 	uint32_t            rn_nlink;
 	uint32_t            rn_state;
@@ -119,6 +121,7 @@ struct ramfs_mount {
 	lck_mtx_t           rm_lock;
 	struct ramfs_node  *rm_root;
 	uint64_t            rm_next_ino;
+	uint32_t            rm_next_docid;
 	uint64_t            rm_nodes;
 	uint64_t            rm_pages;           /* file pages in use */
 	uint64_t            rm_max_pages;
@@ -264,6 +267,7 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 	node->rn_type = type;
 	node->rn_mode = type == VLNK ? 0755 : (type == VDIR ? 0755 : 0644);
 	node->rn_atime = node->rn_mtime = node->rn_ctime = node->rn_btime = now;
+	node->rn_gen = 1;
 	TAILQ_INIT(&node->rn_entries);
 	TAILQ_INIT(&node->rn_xattrs);
 
@@ -482,6 +486,9 @@ ramfs_touch(struct ramfs_node *node, bool modified)
 	node->rn_ctime = now;
 	if (modified) {
 		node->rn_mtime = now;
+		if (++node->rn_gen == 0) {
+			node->rn_gen = 1;
+		}
 	}
 }
 
@@ -1234,9 +1241,27 @@ ramfs_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_change_time, node->rn_ctime);
 	VATTR_RETURN(vap, va_fileid, node->rn_ino);
 	VATTR_RETURN(vap, va_linkid, node->rn_ino);
+	VATTR_RETURN(vap, va_document_id, node->rn_docid);
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
+	VATTR_RETURN(vap, va_backup_time, ((struct timespec){ 0, 0 }));
+	VATTR_RETURN(vap, va_addedtime, node->rn_btime);
+	VATTR_RETURN(vap, va_write_gencount, node->rn_gen);
+	VATTR_RETURN(vap, va_dataprotect_class, 4);     /* PROTECTION_CLASS_D */
+	VATTR_RETURN(vap, va_fsid64, vfs_statfs(vnode_mount(vp))->f_fsid);
+	VATTR_RETURN(vap, va_encoding, 0x7e);           /* kTextEncodingMacUnicode */
+	VATTR_RETURN(vap, va_clone_id, node->rn_ino);
+	VATTR_RETURN(vap, va_extflags, 0);
+	VATTR_RETURN(vap, va_recursive_gencount, node->rn_gen);
+	VATTR_RETURN(vap, va_private_size, size);
+	if (node->rn_type == VDIR) {
+		VATTR_RETURN(vap, va_nchildren, node->rn_nentries);
+		VATTR_RETURN(vap, va_dirlinkcount, 1);
+	} else {
+		VATTR_RETURN(vap, va_rsrc_length, 0);
+		VATTR_RETURN(vap, va_rsrc_alloc, 0);
+	}
 	if (node->rn_type == VDIR && node->rn_parent != NULL) {
 		VATTR_RETURN(vap, va_parentid, node->rn_parent->rn_ino);
 		/*
@@ -1301,7 +1326,17 @@ ramfs_setattr(struct vnop_setattr_args *ap)
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
 		node->rn_bsdflags = vap->va_flags;
+		if ((node->rn_bsdflags & UF_TRACKED) && node->rn_docid == 0) {
+			if (rm->rm_next_docid == 0) {
+				rm->rm_next_docid = 1;
+			}
+			node->rn_docid = rm->rm_next_docid++;
+		}
 		VATTR_SET_SUPPORTED(vap, va_flags);
+	}
+	if (VATTR_IS_ACTIVE(vap, va_document_id)) {
+		node->rn_docid = vap->va_document_id;
+		VATTR_SET_SUPPORTED(vap, va_document_id);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
 		node->rn_btime = vap->va_create_time;
@@ -1581,14 +1616,8 @@ ramfs_ioctl(struct vnop_ioctl_args *ap)
 	if (!enabled) {
 		return ENOTTY;
 	}
-	if (ap->a_command == _IOW('J', 72, uint32_t)) {
-		if (node->rn_type != VDIR) {
-			return ENOTDIR;
-		}
-		error = vnode_authorize(ap->a_vp, NULL, KAUTH_VNODE_WRITE_EXTATTRIBUTES, ap->a_context);
-		if (error != 0) {
-			return error;
-		}
+	if (ap->a_command == _IOW('J', 72, uint32_t) && node->rn_type != VDIR) {
+		return ENOTDIR;
 	}
 	if (ap->a_command == _IOR('J', 74, uint64_t) && node->rn_type != VDIR) {
 		parent = vnode_getparent(ap->a_vp);
@@ -1623,7 +1652,7 @@ ramfs_ioctl(struct vnop_ioctl_args *ap)
 		break;
 	}
 	default:
-		error = ENOTTY;
+		error = ENOTSUP;
 		break;
 	}
 	lck_mtx_unlock(&rm->rm_lock);
@@ -2084,6 +2113,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_c
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;
 	rm->rm_next_ino = RAMFS_ROOT_INO + 1;
+	rm->rm_next_docid = 1;
 	/* a runaway writer must not be able to take the whole machine: what memory allows, see ramfs_memory_room() */
 	rm->rm_max_pages = ramfs_size_pages();
 	if (max_mb != 0) {
@@ -2248,6 +2278,7 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		     * package installed under the prefix was "Unable to register", with nothing tried on its files.
 		     */
 		    VOL_CAP_FMT_PERSISTENTOBJECTIDS |
+		    VOL_CAP_FMT_DOCUMENT_ID |
 		    VOL_CAP_FMT_PATH_FROM_ID;
 		cap->capabilities[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_ADVLOCK |
@@ -2269,6 +2300,7 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 		    VOL_CAP_FMT_2TB_FILESIZE |
 		    VOL_CAP_FMT_OPENDENYMODES |
 		    VOL_CAP_FMT_HIDDEN_FILES |
+		    VOL_CAP_FMT_DOCUMENT_ID |
 		    VOL_CAP_FMT_PATH_FROM_ID;
 		cap->valid[VOL_CAPABILITIES_INTERFACES] =
 		    VOL_CAP_INT_SEARCHFS |

@@ -200,6 +200,73 @@ static NSData *nabu_nac_bridge_sign(const nabu_nac_conf_t *conf, NSData *body) {
     return (sig && sig.length > 0 && sig.length <= 16384) ? sig : nil;
 }
 
+
+/* On-device Absinthe/NAC HTTP client (127.0.0.1:19836/absinthe-sign) for munch_nacd
+ * (ported from tiann/iauth 88c16e9b). Used when no external Mac bridge nac_signer.conf is present. */
+static BOOL munch_nacd_available(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NO;
+    struct timeval tv = {.tv_sec = 1, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa = {
+        .sin_len = sizeof(sa),
+        .sin_family = AF_INET,
+        .sin_port = htons(19836),
+        .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+    };
+    BOOL ok = (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    close(fd);
+    return ok;
+}
+
+static NSData *munch_nacd_http_sign(NSData *body) {
+    if (!body || body.length == 0 || body.length > 65536) return nil;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    struct timeval tv = {.tv_sec = 20, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa = {
+        .sin_len = sizeof(sa),
+        .sin_family = AF_INET,
+        .sin_port = htons(19836),
+        .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+    };
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return nil; }
+    char hdr[256];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "POST /absinthe-sign HTTP/1.1\r\nHost: 127.0.0.1:19836\r\n"
+        "Content-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+        (unsigned long)body.length);
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr) ||
+        !nabu_nac_write_all(fd, hdr, (size_t)hlen) ||
+        !nabu_nac_write_all(fd, body.bytes, body.length)) {
+        close(fd);
+        return nil;
+    }
+    NSMutableData *resp = [NSMutableData data];
+    uint8_t buf[4096];
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        [resp appendBytes:buf length:(NSUInteger)n];
+        if (resp.length > 32768) break;
+    }
+    close(fd);
+    if (resp.length < 16) return nil;
+    const char *p = (const char *)resp.bytes;
+    if (strncmp(p, "HTTP/1.1 200", 12) != 0 && strncmp(p, "HTTP/1.0 200", 12) != 0) return nil;
+    const char *sep = (const char *)memmem(p, resp.length, "\r\n\r\n", 4);
+    if (!sep) return nil;
+    size_t bodyOff = (size_t)(sep - p) + 4;
+    if (bodyOff >= resp.length) return nil;
+    size_t sigLen = resp.length - bodyOff;
+    if (sigLen == 0 || sigLen > 16384) return nil;
+    return [NSData dataWithBytes:(p + bodyOff) length:sigLen];
+}
+
 static void (*original_absinthe_headers)(id, SEL, id, void (^)(id, NSError *));
 static void (*original_absinthe_sign)(id, SEL, NSData *, void (^)(NSData *, NSError *));
 
@@ -217,6 +284,17 @@ static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion
         });
         return;
     }
+    if (completion && [data isKindOfClass:NSData.class] && data.length > 0 && munch_nacd_available()) {
+        void (^cb)(NSData *, NSError *) = [completion copy];
+        NSData *bodyCopy = [data copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *sig = munch_nacd_http_sign(bodyCopy);
+            os_log(OS_LOG_DEFAULT, "NABU AA16 munch-nacd ok=%{public}d in=%{public}lu out=%{public}lu",
+                   sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+            cb(sig, nil);
+        });
+        return;
+    }
     if (original_absinthe_sign) {
         original_absinthe_sign(self, cmd, data, completion);
     } else if (completion) {
@@ -226,8 +304,8 @@ static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion
 
 static void absinthe_headers(id self,SEL cmd,id data,void(^completion)(id,NSError *)){
     nabu_nac_conf_t conf;
-    if(nabu_read_nac_conf(&conf) && original_absinthe_headers){
-        os_log(OS_LOG_DEFAULT,"NABU AA16 hardware-signing bridge=1");
+    if((nabu_read_nac_conf(&conf) || munch_nacd_available()) && original_absinthe_headers){
+        os_log(OS_LOG_DEFAULT,"NABU AA16 hardware-signing active=1");
         original_absinthe_headers(self,cmd,data,completion);
         return;
     }

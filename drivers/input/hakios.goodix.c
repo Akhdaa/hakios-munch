@@ -1284,7 +1284,7 @@ focaltech_contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y,
 
 /* Panel size in the FT3680 super-high-resolution reports (device tree x_max/y_max on redwood). */
 static uint32_t focaltech_max_x = 10800, focaltech_max_y = 24000;
-/* Based on xiongnemo/hakios-alioth 09984276 (hakios.goodix.c), MIT. Boot-arg touch_skip_zero=1 (default 0). */
+/* Based on xiongnemo/hakios-alioth 09984276 and f857ee00 (hakios.goodix.c), MIT. Default 1 via munch_defaults[]; touch_skip_zero=0 turns it off. */
 static uint32_t touch_skip_zero;
 static uint32_t zero_reports, zero_slots;
 
