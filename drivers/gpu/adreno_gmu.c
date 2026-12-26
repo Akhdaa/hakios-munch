@@ -638,7 +638,7 @@ gmu_post_mortem(void)
 
 /* Send a message whose first word is yet to be made and wait for the GMU's verdict on it. */
 static bool
-adreno_hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
+adreno_hfi_send_ex(const char *what, uint32_t id, uint32_t *message, uint32_t words, bool quiet)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[0];
 	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
@@ -646,9 +646,11 @@ adreno_hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words
 	bool answered = false;
 
 	message[0] = id | words << 8 | number << 20;
-	step_say("about to send the GMU %s: message %u, %u words, number %u\n", what, id, words, number);
-	step_did("sent the GMU message %u (%s)", id, what);
-	hold(true);
+	if (!quiet) {
+		step_say("about to send the GMU %s: message %u, %u words, number %u\n", what, id, words, number);
+		step_did("sent the GMU message %u (%s)", id, what);
+		hold(true);
+	}
 	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
 		data[at] = i < words ? message[i] : 0xfafafafa;
 		at = (at + 1) % HFI_QUEUE_WORDS;
@@ -679,8 +681,16 @@ adreno_hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words
 		}
 		return false;
 	}
-	step_say("the GMU accepts %s\n", what);
+	if (!quiet) {
+		step_say("the GMU accepts %s\n", what);
+	}
 	return true;
+}
+
+static bool
+adreno_hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
+{
+	return adreno_hfi_send_ex(what, id, message, words, false);
 }
 
 /*
@@ -922,7 +932,7 @@ adreno_gmu_set_speed(uint32_t level)
 	}
 	lck_mtx_lock(&gmu_vote_lock);
 	if (adreno_is.core_running && !adreno_is.core_lost && adreno_is.gmu_talking && level != adreno_speed_index) {
-		ok = adreno_hfi_send("a new GPU speed", HFI_GX_BW_PERF_VOTE, vote, 4);
+		ok = adreno_hfi_send_ex("a new GPU speed", HFI_GX_BW_PERF_VOTE, vote, 4, true);
 		if (ok) {
 			adreno_speed_index = level;
 			adreno_core_khz = adreno_profile->speeds[level].khz;

@@ -685,6 +685,7 @@ def user_apps():
                     os.unlink(ent_file)
                 if r.returncode != 0:
                     raise RuntimeError(f'ldid {path}: {r.stderr.strip()}')
+                os.chmod(path, 0o755)
                 signed += 1
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(dst) for f in fs)
         print(f'mkimage26: {os.path.basename(src)} ({bundle_id}) in /Applications, {size / 1e6:.0f} MB, '

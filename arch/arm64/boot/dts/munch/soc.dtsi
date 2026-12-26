@@ -21,6 +21,9 @@
 	display {
 		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
 		intf1 = <0x0ae6b800>;           // optional, for "display-scan": the same node's reg "mdp_intf_base"
+		scanout-pipe = <0x0ae05000>;    // DPU 6.0 VIG0: zero-copy framebuffer scanout flip
+		scanout-flush-bit = <0>;
+		ctl0 = <0x0ae02000>;
 	};
 
 	// The SoC's own pins (TLMM), for the part drivers that drive them: the touch controllers', the speaker

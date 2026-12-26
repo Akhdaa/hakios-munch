@@ -52,6 +52,7 @@ enum {
 	DARWIN_HAS_SPEAKER_AW88261 = 1u << 7,   /* two Awinic AW88261 amplifiers on I2C (drivers/sound/speaker.c, drivers/sound/sound.c) */
 	DARWIN_HAS_HAPTIC_AW86927  = 1u << 8,   /* an Awinic AW86927 vibration motor driver (drivers/input/haptic.c) */
 	DARWIN_HAS_TORCH_PM8350C   = 1u << 9,   /* the flash LED module of a PM8350C (drivers/video/torch.c) */
+	DARWIN_HAS_TORCH_PM8150L   = 1u << 25,  /* the flash LED module of a PM8150L (drivers/video/torch.c) */
 	DARWIN_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (drivers/media/camera.c) */
 	DARWIN_HAS_WIFI_WCN6750    = 1u << 11,  /* a WCN6750 radio on the SoC's own Wi-Fi DSP (drivers/net/wifi.c) */

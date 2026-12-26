@@ -8,10 +8,31 @@
 	soc = "sm8250";
 
 	// Empty for safe first boot (phone_first); features are enabled one by one afterwards.
-	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660";
+	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660", "haptic-aw86927", "torch-pm8150l";
 
 	// Stage 1 bring-up uses software dimming; POCO F4 uses the L11R 38_08_0a command-mode AMOLED panel
 	// (MIPI DCS 0x51, 2 bytes msb-first, 1..2047) to be enabled after the first boot.
+	// Firmware cont_splash_region (0x9c000000 + 0x2300000) for zero-copy MDP scanout flips.
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x2300000>;
+	};
+
+	// Awinic AW86927 haptic motor on QUP2 SE15 I2C (SM8250 south tile: GPIO 44/45, reset 130, IRQ 129).
+	haptic {
+		sda = <44>;
+		scl = <45>;
+		reset = <130>;
+		interrupt = <129>;
+		f0-calibration = <0x3e>;
+	};
+
+	// PM8150L flash LED torch (SID 5 0xd300) and temp alarm (SID 4 0x2400).
+	torch {
+		flash = <0x5d3>;
+		alarm = <0x424>;
+	};
+
 	backlight {
 		type = "dcs";
 		panel-mode = "command";
@@ -70,7 +91,7 @@
 	boot {
 		fastboot-product = "munch";
 		cpus = <7>;
-		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=800", "th_clear=750", "th_critical=1050", "backlight=1";
+		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "gpu_fair_ms=8", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=800", "th_clear=750", "th_critical=1050", "backlight=2", "fb_hz=120", "haptic=5", "torch=3", "metal_procs=SystemCheck";
 	};
 
 	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz, verified from device FDT & gcc-kona.c).

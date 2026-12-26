@@ -15,8 +15,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ADRENO_DCVS_UP          70
-#define ADRENO_DCVS_DOWN        40
+#define ADRENO_DCVS_UP          65
+#define ADRENO_DCVS_DOWN        35
+#define ADRENO_DCVS_DOWN_COUNT  12
 #define ADRENO_DCVS_HOT_KHZ     587000
 #define ADRENO_DCVS_WINDOW_MS   50
 
@@ -38,7 +39,7 @@ adreno_dcvs_next(const uint32_t *khz, uint32_t index, uint32_t percent,
 		next = index + 1;
 		*down_count = 0;
 	} else if (percent < ADRENO_DCVS_DOWN && index > low) {
-		if (++*down_count >= 2) {
+		if (++*down_count >= ADRENO_DCVS_DOWN_COUNT) {
 			next = index - 1;
 			*down_count = 0;
 		}

@@ -309,7 +309,7 @@ healthy(const char *when)
 }
 
 /* Android's registers as its driver leaves them, read from the phone's sysfs (fw-haptic/android/haptic-sysfs.txt) */
-static const uint8_t android_regs[0x7d] = {
+static uint8_t android_regs[0x7d] = {
 	[0x00] = 0x82, [0x01] = 0x10, [0x02] = 0x11, [0x03] = 0x59, [0x04] = 0x09, [0x05] = 0x00, [0x06] = 0x47, [0x07] = 0x80,
 	[0x08] = 0x07, [0x09] = 0x00, [0x0a] = 0x0b, [0x12] = 0xf0, [0x18] = 0x1e, [0x19] = 0x8d, [0x1a] = 0x71, [0x1b] = 0x06,
 	[0x1c] = 0x58, [0x1d] = 0xcf, [0x1e] = 0x28, [0x1f] = 0x04, [0x20] = 0x06, [0x21] = 0x08, [0x22] = 0x0c, [0x23] = 0x0c,
@@ -1016,7 +1016,12 @@ serve(void)
 static void
 haptic_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	/* SM8250 puts GPIO 44, 45, 129 and 130 in the south TLMM tile (0x0f500000). */
+	if (darwin_board()->soc != NULL && strcmp(darwin_board()->soc, "sm8250") == 0) {
+		tlmm = ml_io_map(0x0f500000UL, TLMM_SIZE);
+	} else {
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
 	say("haptic: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the reset released, registers read" :
 	    level == 3 ? "the chip configured and its waveforms loaded, nothing played" : level == 4 ? "one effect played" :
 	    "the motor for Darwin");
@@ -1085,6 +1090,12 @@ darwin_haptic_init(void)
 		say("haptic: disabled: the SoC file does not say where the pins are (pins { })\n");
 		level = 0;
 		return;
+	}
+	if (darwin_board()->name != NULL && strcmp(darwin_board()->name, "munch") == 0) {
+		android_regs[0x1a] = 0x6a;   /* CONTCFG3 */
+		android_regs[0x1d] = 0xff;   /* CONTCFG6 */
+		android_regs[0x1e] = 0x36;   /* CONTCFG7 */
+		android_regs[0x79] = 0x3e;   /* TRIM_LRA */
 	}
 	if (darwin_board()->haptic.sda == darwin_board()->haptic.scl) {
 		say("haptic: disabled: the board file does not say which pins the chip is on (haptic { })\n");

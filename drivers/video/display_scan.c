@@ -23,6 +23,8 @@
 #define DARWIN_MMIO_EXACT
 #include "mmio.h"
 #include "qcom_cc.h"
+#include "cmd_db.h"
+#include "rpmh.h"
 
 static bool quiet;                      /* repeating accesses that have been announced and seen to work: say nothing */
 
@@ -301,6 +303,261 @@ darwin_display_scan_video(void)
 	return scan_ready && scan_video;
 }
 
+
+/*
+ * POCO F4 (munch) L11R command-mode panel: switch from UEFI's 60 Hz to 120 Hz via DSI0 LP FIFO,
+ * update INTF1 tear-check vsync count (64 default; panel_te120=40..66), vote mmcx.lvl NOM and
+ * raise MDP clock to 400 MHz (PLL1 600 / 1.5). Adapted from staging munch_dsi.c and
+ * edi194/hakios-alioth27@0bb9a82c (MIT/APSL).
+ */
+#define MUNCH_TEAR_CHECK_EN             0x284
+#define MUNCH_TEAR_SYNC_CONFIG_VSYNC    0x288
+#define MUNCH_TEAR_AUTOREFRESH_CONFIG   0x2b4
+#define MUNCH_TEAR_COUNT_MASK           0x7ffffu
+#define MUNCH_TEAR_COUNTER_AND_PIN      ((1u << 19) | (1u << 20))
+#define MUNCH_DSI_CTRL                  0x004
+#define MUNCH_DSI_STATUS                0x008
+#define MUNCH_DSI_DMA_CTRL              0x03c
+#define MUNCH_DSI_DMA_CMD_LENGTH        0x04c
+#define MUNCH_DSI_TRIG_CTRL             0x084
+#define MUNCH_DSI_DMA_SW_TRIGGER        0x090
+#define MUNCH_DSI_INT_CTRL              0x110
+#define MUNCH_DSI_TPG_CTRL              0x15c
+#define MUNCH_DSI_TPG_DMA_INIT          0x17c
+#define MUNCH_DSI_TPG_FIFO_RESET        0x1ec
+#define MUNCH_DSI_CTRL_CMD_ON           ((1u << 0) | (1u << 2))
+#define MUNCH_DMA_TRIGGER_MASK          0xfu
+#define MUNCH_DMA_TRIGGER_SW            4u
+#define MUNCH_DMA_CTRL_EMBEDDED         (1u << 28)
+#define MUNCH_DMA_CTRL_LOW_POWER        (1u << 26)
+#define MUNCH_DSI_STATUS_BUSY           7u
+#define MUNCH_INT_DMA_DONE              1u
+#define MUNCH_INT_ENABLES               0xaaaaaaaau
+#define MUNCH_TPG_FIFO_MODE             (1u << 1 | 1u << 2 | 3u << 16)
+#define MUNCH_DISPCC_PLL1               0x1000
+#define MUNCH_DISPCC_MDP_RCGR           0x20c8
+#define MUNCH_RCG_CMD_UPDATE            (1u << 0)
+
+static bool
+munch_vote_mmcx_nom(void)
+{
+	const struct darwin_board *b = darwin_board();
+	vm_offset_t db_va, rsc_va;
+	const struct cmd_db_header *db;
+	const struct cmd_db_entry *e;
+	unsigned slave = 0, len = 0, level = 0;
+	const uint8_t *aux;
+	bool found = false;
+	uint32_t addr, val;
+	const char *err;
+
+	if (b == NULL || b->rpmh.cmd_db == 0 || b->rpmh.rsc == 0) {
+		return false;
+	}
+	db_va = ml_io_map(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
+	rsc_va = ml_io_map(b->rpmh.rsc, 0x2000);
+	if (db_va == 0 || rsc_va == 0) {
+		return false;
+	}
+	db = (const struct cmd_db_header *)db_va;
+	e = darwin_cmd_db_find(db, b->rpmh.cmd_db_size, "mmcx.lvl", CMD_DB_ARC, &slave);
+	if (e == NULL) {
+		return false;
+	}
+	aux = darwin_cmd_db_data(db, b->rpmh.cmd_db_size, slave, e, &len);
+	if (aux == NULL || len < 2 || len > 32 || (len & 1u)) {
+		return false;
+	}
+	for (unsigned i = 0; i < len / 2; i++) {
+		unsigned c = (unsigned)aux[2 * i] | ((unsigned)aux[2 * i + 1] << 8);
+		if (!found && c >= 256u) {
+			level = i;
+			found = true;
+		}
+	}
+	if (!found) {
+		return false;
+	}
+	addr = e->address;
+	val = level;
+	err = darwin_rpmh_send_shared(rsc_va, b->rpmh.tcs_offset, &addr, &val, 1, false);
+	if (err != NULL) {
+		say("munch-panel: mmcx.lvl NOM vote failed: %s\n", err);
+		return false;
+	}
+	say("munch-panel: mmcx.lvl NOM vote (level %u) taken\n", level);
+	return true;
+}
+
+static bool
+munch_dsi_send_lp(vm_offset_t dsi, const uint32_t *words, unsigned count, const char *label)
+{
+	uint32_t saved_dma, saved_len, saved_tpg, waited;
+	boolean_t intrs;
+	bool running = false, idle = false;
+	uint64_t until;
+
+	if (dsi == 0 || words == NULL || count == 0 || count > 14) {
+		return false;
+	}
+	if ((rd(dsi + MUNCH_DSI_CTRL) & MUNCH_DSI_CTRL_CMD_ON) != MUNCH_DSI_CTRL_CMD_ON ||
+	    (rd(dsi + MUNCH_DSI_TRIG_CTRL) & MUNCH_DMA_TRIGGER_MASK) != MUNCH_DMA_TRIGGER_SW) {
+		say("munch-panel: %s: DSI0 command mode/SW trigger unavailable\n", label);
+		return false;
+	}
+	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &until);
+	until += mach_absolute_time();
+	while (rd(disp_intf.base + INTF_LINE_COUNT) <= 1 && mach_absolute_time() < until) {
+	}
+	intrs = ml_set_interrupts_enabled(FALSE);
+	while (mach_absolute_time() < until) {
+		uint32_t line = rd(disp_intf.base + INTF_LINE_COUNT);
+		if (line > 1) {
+			running = true;
+		} else if (running && (rd(dsi + MUNCH_DSI_STATUS) & MUNCH_DSI_STATUS_BUSY) == 0) {
+			idle = true;
+			break;
+		}
+	}
+	if (!idle) {
+		(void)ml_set_interrupts_enabled(intrs);
+		say("munch-panel: %s: no burst gap in 50 ms\n", label);
+		return false;
+	}
+	saved_dma = rd(dsi + MUNCH_DSI_DMA_CTRL);
+	saved_len = rd(dsi + MUNCH_DSI_DMA_CMD_LENGTH);
+	saved_tpg = rd(dsi + MUNCH_DSI_TPG_CTRL);
+	wr(dsi + MUNCH_DSI_INT_CTRL, (rd(dsi + MUNCH_DSI_INT_CTRL) & MUNCH_INT_ENABLES) | MUNCH_INT_DMA_DONE);
+	wr(dsi + MUNCH_DSI_TPG_CTRL, MUNCH_TPG_FIFO_MODE);
+	for (unsigned i = 0; i < count; i++) {
+		wr(dsi + MUNCH_DSI_TPG_DMA_INIT, words[i]);
+	}
+	wr(dsi + MUNCH_DSI_DMA_CTRL, saved_dma | MUNCH_DMA_CTRL_EMBEDDED | MUNCH_DMA_CTRL_LOW_POWER);
+	wr(dsi + MUNCH_DSI_DMA_CMD_LENGTH, count * sizeof(uint32_t));
+	__builtin_arm_dsb(15);
+	wr(dsi + MUNCH_DSI_DMA_SW_TRIGGER, 1);
+	__builtin_arm_dsb(15);
+	(void)ml_set_interrupts_enabled(intrs);
+	for (waited = 0; waited < 200 && !(rd(dsi + MUNCH_DSI_INT_CTRL) & MUNCH_INT_DMA_DONE); waited++) {
+		delay(100);
+	}
+	if (waited >= 200) {
+		say("munch-panel: %s: DCS DMA timeout (status %#x)\n", label, rd(dsi + MUNCH_DSI_STATUS));
+		return false;
+	}
+	wr(dsi + MUNCH_DSI_INT_CTRL, (rd(dsi + MUNCH_DSI_INT_CTRL) & MUNCH_INT_ENABLES) | MUNCH_INT_DMA_DONE);
+	wr(dsi + MUNCH_DSI_TPG_CTRL, 0);
+	wr(dsi + MUNCH_DSI_TPG_FIFO_RESET, 1);
+	delay(1);
+	wr(dsi + MUNCH_DSI_TPG_FIFO_RESET, 0);
+	wr(dsi + MUNCH_DSI_DMA_CTRL, saved_dma);
+	wr(dsi + MUNCH_DSI_DMA_CMD_LENGTH, saved_len);
+	wr(dsi + MUNCH_DSI_TPG_CTRL, saved_tpg);
+	__builtin_arm_dsb(15);
+	return true;
+}
+
+static void
+munch_panel_120hz(void)
+{
+	static bool done;
+	/* L11R 11-bit DBV unlock: F0 5A 5A, B0 01, B7 4F, F0 A5 A5 (Xiaomi dsi-panel-l11r-38-08-0a-dsc-cmd.dtsi). */
+	static const uint32_t eleven[8] = {
+		0x40390003, 0xff5a5af0,
+		0x40390002, 0xffff01b0,
+		0x40390002, 0xffff4fb7,
+		0xc0390003, 0xffa5a5f0,
+	};
+	uint32_t hz = 0, dcs_ok = 1, te120 = 64, mdp_mhz = 400;
+	uint32_t sync, want, f0, f1;
+	uint64_t t0, t1, ns;
+	vm_offset_t dsi = 0;
+	const struct darwin_board *b = darwin_board();
+
+	if (done || b == NULL || b->name == NULL || strcmp(b->name, "munch") != 0) {
+		return;
+	}
+	done = true;
+	(void)PE_parse_boot_argn("fb_hz", &hz, sizeof(hz));
+	(void)PE_parse_boot_argn("panel_dcs", &dcs_ok, sizeof(dcs_ok));
+	if (dcs_ok == 0 || b->backlight.dsi == 0) {
+		return;
+	}
+	dsi = ml_io_map(b->backlight.dsi, 0x1000);
+	if (dsi != 0 && munch_dsi_send_lp(dsi, eleven, 8, "11-bit DBV")) {
+		say("munch-panel: 11-bit brightness on (B7 4F)\n");
+	}
+	if (hz != 120) {
+		return;
+	}
+	if (PE_parse_boot_argn("panel_te120", &te120, sizeof(te120)) && (te120 < 40 || te120 > 66)) {
+		te120 = 64;
+	}
+	want = te120;
+	sync = rd(disp_intf.base + display->intf_at + MUNCH_TEAR_SYNC_CONFIG_VSYNC);
+	if (!(rd(disp_intf.base + display->intf_at + MUNCH_TEAR_CHECK_EN) & 1) ||
+	    (sync & MUNCH_TEAR_COUNTER_AND_PIN) != MUNCH_TEAR_COUNTER_AND_PIN ||
+	    (sync & MUNCH_TEAR_COUNT_MASK) == 0) {
+		say("munch-panel: tear check inactive (sync %#x), staying at 60 Hz\n", sync);
+		return;
+	}
+	if ((sync & MUNCH_TEAR_COUNT_MASK) != want) {
+		static const uint32_t words[14] = {
+			0x40390002, 0xffff1060,
+			0x40390003, 0xff5a5af0,
+			0x40390003, 0xff5a5afc,
+			0x40390002, 0xffff16b0,
+			0x40390002, 0xffff2ed1,
+			0x40390003, 0xffa5a5fc,
+			0xc0390003, 0xffa5a5f0,
+		};
+
+		if (!munch_dsi_send_lp(dsi, words, 14, "120 Hz")) {
+			say("munch-panel: staying at 60 Hz\n");
+			return;
+		}
+		wr(disp_intf.base + display->intf_at + MUNCH_TEAR_SYNC_CONFIG_VSYNC, (sync & ~MUNCH_TEAR_COUNT_MASK) | want);
+		__builtin_arm_dsb(15);
+		say("munch-panel: 120 Hz switch sent, tear check %#x -> %#x\n",
+		    sync, rd(disp_intf.base + display->intf_at + MUNCH_TEAR_SYNC_CONFIG_VSYNC));
+	} else {
+		say("munch-panel: already at 120 Hz (vsync_count %u)\n", sync & MUNCH_TEAR_COUNT_MASK);
+	}
+	(void)PE_parse_boot_argn("mdp_clk", &mdp_mhz, sizeof(mdp_mhz));
+	if (mdp_mhz == 400) {
+		vm_offset_t rcg = dispcc.base + MUNCH_DISPCC_MDP_RCGR;
+		uint32_t cfg = rd(rcg + 4);
+		uint32_t pll_l = rd(dispcc.base + MUNCH_DISPCC_PLL1 + 0x4) & 0xffff;
+		uint32_t pll_a = rd(dispcc.base + MUNCH_DISPCC_PLL1 + 0x40) & 0xffff;
+		uint64_t pll_hz = (19200000ULL * pll_l) + ((19200000ULL * pll_a) >> 16);
+		if ((cfg >> 8 & 7) == 4 && pll_hz == 600000000ULL && !(rd(rcg) & MUNCH_RCG_CMD_UPDATE)) {
+			uint32_t want_cfg = (cfg & ~0x1fu) | 2u;
+			if (want_cfg != cfg && munch_vote_mmcx_nom()) {
+				wr(rcg + 4, want_cfg);
+				__builtin_arm_dsb(15);
+				wr(rcg, rd(rcg) | MUNCH_RCG_CMD_UPDATE);
+				for (unsigned i = 0; i < 500 && (rd(rcg) & MUNCH_RCG_CMD_UPDATE); i++) {
+					delay(1);
+				}
+				say("munch-panel: MDP 400 MHz (cfg %#x -> %#x)\n", cfg, rd(rcg + 4));
+			}
+		} else {
+			say("munch-panel: MDP left at cfg %#x (PLL1 %llu Hz)\n", cfg, pll_hz);
+		}
+	}
+	delay(50000);
+	f0 = rd(disp_intf.base + INTF_FRAME_COUNT);
+	t0 = mach_absolute_time();
+	delay(200000);
+	f1 = rd(disp_intf.base + INTF_FRAME_COUNT);
+	t1 = mach_absolute_time();
+	absolutetime_to_nanoseconds(t1 - t0, &ns);
+	say("munch-panel: %u frames in %llu ms (%llu Hz), tear check %#x, autorefresh %#x\n",
+	    f1 - f0, ns / NSEC_PER_MSEC, ns ? (uint64_t)(f1 - f0) * 1000000000ULL / ns : 0,
+	    rd(disp_intf.base + display->intf_at + MUNCH_TEAR_SYNC_CONFIG_VSYNC),
+	    rd(disp_intf.base + display->intf_at + MUNCH_TEAR_AUTOREFRESH_CONFIG));
+}
+
 bool
 darwin_display_scan_start(void)
 {
@@ -340,6 +597,9 @@ darwin_display_scan_start(void)
 	need(&disp_intf);
 	scan_ready = disp_intf.base != 0;
 	scan_video = scan_ready && rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;   /* (its own timing: a video panel) */
+	if (scan_ready && !scan_video) {
+		munch_panel_120hz();
+	}
 	return scan_ready;
 }
 
