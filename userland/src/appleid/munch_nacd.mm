@@ -1426,6 +1426,7 @@ int main(int argc, char** argv) {
     std::string state_dir = kDefaultStateDir;
     bool test_once = false;
     bool fetch_only = false;
+    bool force_stderr = false;
 
     for (int i = 1; i < argc; ++i) {
       if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -1436,10 +1437,12 @@ int main(int argc, char** argv) {
         test_once = true;
       } else if (strcmp(argv[i], "--fetch-only") == 0) {
         fetch_only = true;
+      } else if (strcmp(argv[i], "--stderr") == 0) {
+        force_stderr = true;
       }
     }
 
-    g_log_stderr = (test_once || fetch_only);
+    g_log_stderr = (test_once || fetch_only || force_stderr);
     log_open();
     logf("START  idroid-nacd v%s pid=%d state=%s port=%u (Unicorn ARM64)",
          IDROID_PKG_VERSION, getpid(), state_dir.c_str(), port);

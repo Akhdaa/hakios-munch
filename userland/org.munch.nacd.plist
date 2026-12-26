@@ -13,13 +13,14 @@
 		<string>19836</string>
 		<string>--state-dir</string>
 		<string>/private/var/nabu_auth</string>
+		<string>--stderr</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StandardErrorPath</key>
-	<string>/private/var/tmp/munch-nacd-stderr.log</string>
+	<string>/dev/console</string>
 	<key>StandardOutPath</key>
-	<string>/private/var/tmp/munch-nacd-stdout.log</string>
+	<string>/dev/console</string>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
 	<key>UserName</key>
