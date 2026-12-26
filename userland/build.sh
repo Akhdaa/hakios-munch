@@ -1521,6 +1521,16 @@ for f in $(cd root && find lib bin -type f -size +4M 2>/dev/null); do
 	ln -s /usr/local/redwood/$f root/$f
 	echo "build.sh: $f ($(stat -c %s big/$f) bytes) in the system image, /usr/local/redwood/$f"
 done
+for ipa in ../apps/*.ipa; do
+	if [ -f "$ipa" ]; then
+		mkdir -p big/apps
+		cp "$ipa" big/apps/
+	fi
+done
+if [ -d big/apps ]; then
+	ln -sfn /usr/local/redwood/apps root/apps
+	echo "build.sh: offline IPAs staged in /usr/local/redwood/apps"
+fi
 [ -d big ] && SYSTEM=1          # (the links point into it: it is made again with them)
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)

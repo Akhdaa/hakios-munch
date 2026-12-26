@@ -529,6 +529,70 @@ EOF
 		echo "Cellular: calls left out (sysimage/rootfs.dmg was not kept); SIM, signal and SMS stay"
 	fi
 fi
+# Fetch bundled IPAs before userland/build.sh so they are embedded into system.apfs (/redwood/apps)
+# and installed offline at boot by com.hakios.apps without needing Wi-Fi or USB mux.
+bundled_apps="$KIT/bundled-apps"
+mkdir -p "$bundled_apps" "$OUT/apps" "$ROOT/apps"
+rm -f "$ROOT/apps"/*.ipa
+fetch_app_asset() {
+	local url=$1 destination=$2 tmp
+	tmp=$(mktemp "$bundled_apps/.download.XXXXXX") || return 1
+	if curl -fsSL --max-time 180 -o "$tmp" "$url" && [ -s "$tmp" ] && mv -fT -- "$tmp" "$destination"; then
+		return 0
+	fi
+	rm -f -- "$tmp"
+	return 1
+}
+
+system_check_status=off
+for app in ios-system-check:SystemCheck ios-map:Map; do
+	repo=${app%%:*} ipa=${app##*:}
+	marker="$bundled_apps/.$repo-release"
+	previous=
+	if [ -f "$marker" ]; then
+		IFS= read -r previous < "$marker" || true
+		case "$previous" in "$ipa"-*.ipa) ;; *) previous= ;; esac
+		case "$previous" in */*|*\\*) previous= ;; esac
+	fi
+	if [ "$ipa" = SystemCheck ] && [ "$SYSTEM_CHECK" = 0 ]; then
+		if [ -n "$previous" ]; then rm -f -- "$bundled_apps/$previous"; fi
+		rm -f -- "$marker"
+		continue
+	fi
+	url=$(curl -fsSL --max-time 30 "https://api.github.com/repos/xiongnemo/$repo/releases/latest" |
+		grep -om1 "https://[^\"]*/$ipa-[^\"]*\.ipa" || true)
+	if [ -n "$url" ]; then filename=$(basename "$url"); else filename=; fi
+	if [ -n "$filename" ] && fetch_app_asset "$url" "$bundled_apps/$filename"; then
+		if [ -n "$previous" ] && [ "$previous" != "$filename" ]; then rm -f -- "$bundled_apps/$previous"; fi
+		printf '%s\n' "$filename" > "$marker"
+		cp "$bundled_apps/$filename" "$ROOT/apps/$filename"
+		echo "bundled offline app: $filename"
+		if [ "$ipa" = SystemCheck ]; then system_check_status="on (offline IPA)"; fi
+	else
+		echo "$repo: no release available to fetch"
+		if [ -n "$previous" ] && [ -s "$bundled_apps/$previous" ]; then
+			cp "$bundled_apps/$previous" "$ROOT/apps/$previous"
+			if [ "$ipa" = SystemCheck ]; then system_check_status="on (cached offline IPA)"; fi
+		elif [ "$ipa" = SystemCheck ]; then
+			system_check_status="on (IPA unavailable)"
+		fi
+	fi
+done
+
+# LocalSend upstream ships the source under Apache-2.0. The devtools workflow builds the pinned iOS IPA.
+localsend=https://github.com/xiongnemo/ios-alioth-devtools/releases/download/localsend-1.19.0
+if fetch_app_asset "$localsend/LocalSend-LICENSE.txt" "$bundled_apps/LocalSend-LICENSE.txt" &&
+	fetch_app_asset "$localsend/LocalSend-1.19.0.ipa" "$bundled_apps/LocalSend-1.19.0.ipa"; then
+	cp "$bundled_apps/LocalSend-LICENSE.txt" "$OUT/apps/LocalSend-LICENSE.txt"
+	cp "$bundled_apps/LocalSend-1.19.0.ipa" "$ROOT/apps/LocalSend-1.19.0.ipa"
+	echo "bundled offline app: LocalSend-1.19.0.ipa"
+elif [ -s "$bundled_apps/LocalSend-1.19.0.ipa" ]; then
+	[ -s "$bundled_apps/LocalSend-LICENSE.txt" ] && cp "$bundled_apps/LocalSend-LICENSE.txt" "$OUT/apps/LocalSend-LICENSE.txt"
+	cp "$bundled_apps/LocalSend-1.19.0.ipa" "$ROOT/apps/LocalSend-1.19.0.ipa"
+	echo "bundled offline app: LocalSend-1.19.0.ipa (cached)"
+else
+	echo "LocalSend: no release available to fetch"
+fi
 (
 	# build.sh stages sensor files whenever fw-sensors exists. Set a cached copy aside for this build.
 	if [ "$SENSORS" = 0 ] && [ -d "$ROOT/fw-sensors" ]; then
@@ -755,61 +819,6 @@ if [ -f "$ROOT/sysimage/rootfs/System/Library/Filesystems/hfs.fs/newfs_hfs" ] &&
 fi
 windows_platform_tools
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
-# Based on xiongnemo/hakios-alioth 8fd846e and 6513859 (release assets for apps/).
-# A failed transfer must not leave a partial IPA for the launcher to install.
-fetch_app_asset() {
-	local url=$1 destination=$2 tmp
-	tmp=$(mktemp "$OUT/apps/.download.XXXXXX") || return 1
-	if curl -fsSL --max-time 180 -o "$tmp" "$url" && [ -s "$tmp" ] && mv -fT -- "$tmp" "$destination"; then
-		return 0
-	fi
-	rm -f -- "$tmp"
-	return 1
-}
-
-system_check_status=off
-for app in ios-system-check:SystemCheck ios-map:Map; do
-	repo=${app%%:*} ipa=${app##*:}
-	marker="$OUT/apps/.$repo-release"
-	previous=
-	if [ -f "$marker" ]; then
-		IFS= read -r previous < "$marker" || true
-		case "$previous" in "$ipa"-*.ipa) ;; *) previous= ;; esac
-		case "$previous" in */*|*\\*) previous= ;; esac
-	fi
-	if [ "$ipa" = SystemCheck ] && [ "$SYSTEM_CHECK" = 0 ]; then
-		if [ -n "$previous" ]; then rm -f -- "$OUT/apps/$previous"; fi
-		rm -f -- "$marker"
-		continue
-	fi
-	url=$(curl -fsSL --max-time 30 "https://api.github.com/repos/xiongnemo/$repo/releases/latest" |
-		grep -om1 "https://[^\"]*/$ipa-[^\"]*\.ipa" || true)
-	if [ -n "$url" ]; then filename=$(basename "$url"); else filename=; fi
-	if [ -n "$filename" ] && fetch_app_asset "$url" "$OUT/apps/$filename"; then
-		if [ -n "$previous" ] && [ "$previous" != "$filename" ]; then rm -f -- "$OUT/apps/$previous"; fi
-		printf '%s\n' "$filename" > "$marker"
-		echo "apps/$filename"
-		if [ "$ipa" = SystemCheck ]; then system_check_status="on (Wi-Fi IPA)"; fi
-	else
-		echo "$repo: no release available to fetch"
-		if [ "$ipa" = SystemCheck ]; then
-			if [ -n "$previous" ] && [ -s "$OUT/apps/$previous" ]; then
-				system_check_status="on (cached Wi-Fi IPA)"
-			else
-				system_check_status="on (IPA unavailable)"
-			fi
-		fi
-	fi
-done
-
-# LocalSend upstream ships the source under Apache-2.0. The devtools workflow builds the pinned iOS IPA.
-localsend=https://github.com/xiongnemo/ios-alioth-devtools/releases/download/localsend-1.19.0
-if fetch_app_asset "$localsend/LocalSend-LICENSE.txt" "$OUT/apps/LocalSend-LICENSE.txt" &&
-	fetch_app_asset "$localsend/LocalSend-1.19.0.ipa" "$OUT/apps/LocalSend-1.19.0.ipa"; then
-	echo "apps/LocalSend-1.19.0.ipa"
-else
-	echo "LocalSend: no release available to fetch"
-fi
 rm -f "$KIT/usb-payload.bin"
 printf '\n'
 heading "Done"
