@@ -195,7 +195,7 @@ From Windows without WSL, `tools/mk-winboot.sh` creates a folder with `boot-ios.
 
 ## Documentation
 
-Community & port updates: [Telegram](https://t.me/ProjectIseng).
+Documentation of the port: [Telegram](https://t.me/dumpprojectpocof4).
 
 ## Credits
 
