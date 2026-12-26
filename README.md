@@ -1,7 +1,7 @@
 # iOS 16 on the POCO F4 / Redmi K40S (`munch`)
 
 > **Issues and fixes are welcome.** Found a bug, have a question, or know how something should be fixed? Please
-> open an [issue](https://github.com/Akhdaa/hakios-xiaomi-munch/issues). Include your phone model, RAM, region,
+> open an [issue](https://github.com/Akhdaa/hakios-munch/issues). Include your phone model, RAM, region,
 > Android/firmware version, and your `reserved-memory` list when reporting boot or hardware issues — leave out
 > serial numbers, IMEIs, Wi-Fi names/passwords, and Bluetooth/MAC addresses.
 
@@ -19,7 +19,7 @@ in its own storage, with no repartitioning).
 tested on POCO F4 hardware yet; the default boot remains strictly RAM-only.
 
 iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
-[munch kit 1.4.1](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.4.1)**.
+[munch kit 1.6](https://github.com/Akhdaa/hakios-munch/releases/tag/kit-v1.6)**.
 
 ## What works
 
@@ -31,15 +31,16 @@ iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
 | Boot | works | `fastboot boot`, then the system image uploaded to RAM (about 100 s) |
 | Display | works | 120 Hz by default in the kit (`PANEL_HZ=60` for 60 Hz); brightness, Auto-Brightness and Night Shift. The slider does not follow Auto-Brightness, as on `hakios-alioth` |
 | Accessibility | works | AssistiveTouch, Control Center, Bold Text, Night Shift, Auto-Brightness and Tap to Wake (on by default; Settings > Accessibility > Touch) |
-| Input | works | 10-finger touch screen, power and volume buttons |
-| CPU | works | all 8 cores; clocks follow the load (`cpufreq_hwtop=1` optional in `settings.txt`) |
+| Input | works | 10-finger touch screen (`touch_skip_zero=1` on by default for FocalTech replacement-screen zero reports; `touch_skip_zero=0` turns it off), power and volume buttons |
+| CPU | works | `cpus=7` default (`#cpus=8` optional preset in `settings.txt`); clocks follow the load (`cpufreq_hwtop=1` optional) |
 | GPU | works | Adreno 650 through Mesa (freedreno): OpenGL ES 1/2/3, GLKit, SceneKit, SpriteKit, Core Image. System Check's GPU tab: 83 of 83 pass. `gpu_umem=1` (on by default) puts large client buffers in task memory with 3.5 GB GPU VA space (`SPACE_TABLES=1800`) |
-| Metal | works | in installed apps (`metal=1`), with `metal_fd_sync_prog=1` on by default (program-switch idle wait for the A650 GPU hang). System Check's Metal tab passes with `metal_plugin=1` in `settings.txt`. The desktop stays on OpenGL ES (`fb_compose=1` optional) |
+| Metal | works | in installed apps (`metal=1`), with `metal_fd_sync_prog=1` and `metal_split_zs=1` (separate depth/stencil attachments) on by default plus AIR 1.8 bitcode support. System Check's Metal tab passes with `metal_plugin=1` in `settings.txt`. The desktop stays on OpenGL ES (`fb_compose=1` optional) |
 | Wi-Fi | works | QCA6390; joins a configured network at boot (`wifi_file=1`) or from Settings > Wi-Fi; `wifi_rssi_bounds=1`, `munch_wifi_autojoin=1`, `wifi_mimo=1`, and `wifi_ht_ampdu=3` configurable in `settings.txt` |
 | Bluetooth | works | earbuds and speakers pair and play sound (kit takes iOS's audio plug-in from your IPSW). `bt_hid=1` forwards Bluetooth keyboards and mice via `libhakios.bthid.dylib` (turn on AssistiveTouch for the pointer). BD_ADDR validation falls back to a serial hash without reading `/mnt/vendor/persist`. Other devices see the phone as "iPhone" |
 | Sound, microphone | works | both speakers (`amp_lead_ms=40` optional in `settings.txt` for TFA9874 wake); Voice Memos records |
 | Camera | works | wide and front in Camera.app; ultra-wide is not started. Magnifier opens (`cam_noprimary=1`, `cam_bigout=1` on by default; live picture still in progress) |
 | Flashlight | works | from Control Center, with its levels |
+| IR blaster | works | `/dev/hakios-ir` (`ir=2` on by default; `ir=0` turns it off), `irtool`, and System Check 1.11 IR tab |
 | Haptics | works | Awinic AW86927 (`haptic_cap` software gain cap; `alioth`'s AW8697 `haptic_bst_vo` is not used on POCO F4) |
 | Sensors | works | ambient light, motion, gyroscope, compass and rotation; proximity (`prox=1`) starts its service but finds no sensor in SEE yet |
 | Battery | works | level and charging (`munch_charge=1`); optional low-battery shutdown protection (`lowbatt=1`); slow from a computer's port |
@@ -49,7 +50,7 @@ iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
 | Passcode | works | set, change and unlock with a passcode (`MUNCH_PASSCODE=1` image) |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | prime core and GPU slow down when hot; the 105 °C stop is not yet seen |
-| Apps, Sileo | works | IPA installer and Wi-Fi push at boot (`apps-push.ps1`); Sileo with the `JB=1` image (Procursus bootstrap) |
+| Apps, Sileo, Files | works | Offline bundled IPAs (`System Check 1.11`, `Map 2.0`, `LocalSend 1.19.0`), Wi-Fi push (`apps-push.ps1`), `sysapps_rescan=1` on by default (`sysapps_rescan=0` off), Sileo (`JB=1`) with `/var/jb/prep.sh` boot prep (`rc.jb`), `Files -> On My iPhone` on `ramfs`, and Clock alarms (`mobiletimerd`) |
 | DSU | experimental | optional system image on Android's DSU storage (`start.bat`); requires Android `/data` on `device-mapper` (not tried here; keep-data also needs `CONFIG_HAKIOS_UFS=y`) |
 | Untethered dual boot | untested | experimental `boot_a` dual-boot port from `hakios-alioth` ([docs/munch/dualboot.md](docs/munch/dualboot.md), `LOADER_BOOTPART=1`); **not tested on POCO F4 hardware** |
 | Data across reboots | no, by design | everything lives in RAM by default |
@@ -70,13 +71,15 @@ iOS's own Metal framework stays; what sits underneath is this port's:
 - **The GPU work.** Encoders replay into Mesa 25.0.7's Gallium `freedreno` driver (`/redwood/lib/libhakios.air.dylib`),
   drawing in tiles in GMEM and submitting through the kernel's GPU driver.
 
-Key Metal/GPU updates ported from `hakios-alioth` (through `95b156b`):
+Key Metal/GPU updates ported from `hakios-alioth` (through `9bba4d7d`):
 
 - **`metal_fd_sync_prog=1` (on by default):** waits for GPU idle before draws whose program changes, fixing the A650
   vertex/fragment overlap hang (`metal_fd_sync_prog=0` turns it off).
 - **`gpu_hang_forgive=1` (on by default):** resets a hung GPU after about 2 s and lets the app continue drawing.
 - **`gpu_umem=1` (on by default):** allocates large GPU buffers (`>= 1 MB`, or `gpu_umem=K` KB) in the app's own task
   memory instead of the kernel's data range, and raises per-client GPU VA space to 3.5 GB (`SPACE_TABLES=1800`).
+- **`metal_split_zs=1` (on by default):** supports separate depth and stencil render-pass attachments (`metal_split_zs=0`
+  turns it off), alongside AIR 1.8 bitcode records and optional sample `min_lod`.
 
 All `metal_*` switches are documented in [docs/boot-args.md](docs/boot-args.md).
 
@@ -127,7 +130,7 @@ What is fitted to this phone so far:
 
 ## Getting a package you can boot
 
-[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**: prebuilt kernel, userland,
+[Releases](https://github.com/Akhdaa/hakios-munch/releases) has the **munch kit**: prebuilt kernel, userland,
 and Mu-Silicium UEFI (one half). The other half is built on your computer from Apple's iOS 16.5 IPSW (6.2 GB) and your
 own phone's firmware (root, read only).
 
@@ -152,7 +155,7 @@ Keep both folders private.
 ### From the repository, without a release
 
 1. **Download a dev build.** Sign in to GitHub, open a successful
-   [dev run](https://github.com/Akhdaa/hakios-xiaomi-munch/actions/workflows/dev.yml), and download the `munch-dev`
+   [dev run](https://github.com/Akhdaa/hakios-munch/actions/workflows/dev.yml), and download the `munch-dev`
    artifact (`munch-kit-dev-<commit>.zip`, kept for 14 days). Unpack and run `assemble` as above.
 2. **Build a kit on your computer.** Install the build packages, `ldid`, 7-Zip with APFS support, and Theos with
    `iPhoneOS16.5.sdk` (see [.github/workflows/dev.yml](.github/workflows/dev.yml)), then run
