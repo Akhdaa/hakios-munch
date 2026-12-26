@@ -1,0 +1,60 @@
+/dts-v1/;
+
+// Xiaomi POCO F4 (munch, Snapdragon 870 / sm8250-ac, 8 GB RAM).
+// Started by tools/boards.py new from the device FDT and adjusted for verified munch hardware.
+/ {
+	name = "munch";                         // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi POCO F4";
+	soc = "sm8250";
+
+	// Empty for safe first boot (phone_first); features are enabled one by one afterwards.
+	features = <>;
+
+	// Stage 1 bring-up uses software dimming; POCO F4 uses the L11R 38_08_0a command-mode AMOLED panel
+	// (MIPI DCS 0x51, 2 bytes msb-first, 1..2047) to be enabled after the first boot.
+	backlight {
+		type = "soft";
+	};
+
+	// The keys on PM8150, for the feature "buttons-pmic": SPMI slave << 8 | high byte of peripheral regs.
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM8150's power-on block";
+		volume-up = <0x0c5>;
+		volume-up-name = "GPIO6 of the PM8150";
+	};
+
+	// Mu-Silicium UEFI firmware layout (RAM-only fastboot boot).
+	uefi {
+		fd-base = <0x9fc00000>;
+		fd-size = <0x00300000>;
+	};
+
+	// UEFI framebuffer (1080x2400, stride 4320).
+	loader {
+		fb-base = <0x9c000000>;
+	};
+
+	// Safe defaults for initial bring-up; ./bench refuses any other fastboot product.
+	boot {
+		fastboot-product = "munch";
+		cpus = <1>;
+		bootargs = "gpu=0";
+	};
+
+	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz), deferred until after Home Screen boots.
+	// touch {
+		// serial-engine = <0x00990000>;
+		// interrupt = <39>;
+		// reset = <33>;
+		// io-supply = "ldoc1";
+		// coordinates = <8640 19200>;
+	// };
+
+	// Audio DSP reserved memory from the device FDT; dual TFA9874 speakers are left off for bring-up.
+	// adsp {
+		// firmware = "fw-audio-munch";
+		// memory = <0x8bb00000>;
+		// memory-size = <0x02500000>;
+	// };
+};
