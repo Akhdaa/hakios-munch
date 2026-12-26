@@ -19,7 +19,7 @@ in its own storage, with no repartitioning).
 tested on POCO F4 hardware yet; the default boot remains strictly RAM-only.
 
 iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
-(releases)**.
+[(releases)](https://github.com/Akhdaa/hakios-munch/releases)**.
 
 ## What works
 
