@@ -85,6 +85,7 @@ struct ramfs_node {
 	gid_t               rn_gid;
 	uint32_t            rn_bsdflags;
 	uint32_t            rn_docid;           /* persistent document ID (UF_TRACKED / ATTR_CMN_DOCUMENT_ID) */
+	uint32_t            rn_gen;             /* write generation count (ATTR_CMN_GEN_COUNT) */
 	bool                rn_syncroot;        /* File Provider sync root */
 	uint32_t            rn_nlink;
 	uint32_t            rn_state;
@@ -266,6 +267,7 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 	node->rn_type = type;
 	node->rn_mode = type == VLNK ? 0755 : (type == VDIR ? 0755 : 0644);
 	node->rn_atime = node->rn_mtime = node->rn_ctime = node->rn_btime = now;
+	node->rn_gen = 1;
 	TAILQ_INIT(&node->rn_entries);
 	TAILQ_INIT(&node->rn_xattrs);
 
@@ -484,6 +486,9 @@ ramfs_touch(struct ramfs_node *node, bool modified)
 	node->rn_ctime = now;
 	if (modified) {
 		node->rn_mtime = now;
+		if (++node->rn_gen == 0) {
+			node->rn_gen = 1;
+		}
 	}
 }
 
@@ -1240,6 +1245,23 @@ ramfs_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
+	VATTR_RETURN(vap, va_backup_time, ((struct timespec){ 0, 0 }));
+	VATTR_RETURN(vap, va_addedtime, node->rn_btime);
+	VATTR_RETURN(vap, va_write_gencount, node->rn_gen);
+	VATTR_RETURN(vap, va_dataprotect_class, 4);     /* PROTECTION_CLASS_D */
+	VATTR_RETURN(vap, va_fsid64, vfs_statfs(vnode_mount(vp))->f_fsid);
+	VATTR_RETURN(vap, va_encoding, 0x7e);           /* kTextEncodingMacUnicode */
+	VATTR_RETURN(vap, va_clone_id, node->rn_ino);
+	VATTR_RETURN(vap, va_extflags, 0);
+	VATTR_RETURN(vap, va_recursive_gencount, node->rn_gen);
+	VATTR_RETURN(vap, va_private_size, size);
+	if (node->rn_type == VDIR) {
+		VATTR_RETURN(vap, va_nchildren, node->rn_nentries);
+		VATTR_RETURN(vap, va_dirlinkcount, 1);
+	} else {
+		VATTR_RETURN(vap, va_rsrc_length, 0);
+		VATTR_RETURN(vap, va_rsrc_alloc, 0);
+	}
 	if (node->rn_type == VDIR && node->rn_parent != NULL) {
 		VATTR_RETURN(vap, va_parentid, node->rn_parent->rn_ino);
 		/*
