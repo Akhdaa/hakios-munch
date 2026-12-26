@@ -615,6 +615,7 @@ bool fillVariant(Translation& t, const Made& m, const KernelHome& out, uint32_t 
     k.pvtmemPerWave = v->pvtmem_per_wave;
     for (int i = 0; i < 3; i++) k.localSize[i] = v->local_size[i];
     k.localSizeVariable = v->local_size_variable;
+    k.hasBarrier = v->has_barrier;
     k.localIdRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
     k.workGroupIdRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_WORKGROUP_ID);
     k.immediates = out.immediates.empty() ? nullptr : out.immediates.data();

@@ -334,8 +334,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             Encoded e(r, p, pass, d);
             CHECK(e.ok);
             if (!e.ok) std::printf("       %s\n", e.error.c_str());
-            const uint32_t zeros[16] = {};
-            CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, zeros, sizeof zeros) == 0);
+            const a6xx::TexConst hole = a6xx::bufferIbo(e.table->gpuAddress() + render::kTableHoleAt, 1);
+            CHECK(memcmp(e.tableWords() + render::kTableVsAt / 4, hole.dword, sizeof hole.dword) == 0);
         }
         p.vs.k.numIbos = 2;    // an image beside it
         refused(r, p, pass, d, "hand_vs has 2 IBO slots for 1 device buffer(s): images in a draw are not served");
@@ -4464,8 +4464,8 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
         CHECK(eg.ok);
         if (!eg.ok) std::printf("       %s\n", eg.error.c_str());
         CHECK_EQ(eg.reg(REG_A6XX_SP_IBO_COUNT), 2u);
-        const uint32_t zeros[16] = {};
-        CHECK(memcmp(eg.tableWords() + render::kTableVsAt / 4, zeros, sizeof zeros) == 0);
+        const a6xx::TexConst hole = a6xx::bufferIbo(eg.table->gpuAddress() + render::kTableHoleAt, 1);
+        CHECK(memcmp(eg.tableWords() + render::kTableVsAt / 4, hole.dword, sizeof hole.dword) == 0);
         CHECK(memcmp(eg.tableWords() + render::kTableVsAt / 4 + 16, want.dword, sizeof want.dword) == 0);
         Bindings first;
         first.buffers = {Binding{pos.get(), 0}};
@@ -4473,7 +4473,8 @@ TEST(a_draw_loads_the_3d_ibo_table_an_ldib_reads_through) {
         CHECK(et.ok);
         if (!et.ok) std::printf("       %s\n", et.error.c_str());
         CHECK_EQ(et.reg(REG_A6XX_SP_IBO_COUNT), 2u);
-        CHECK(memcmp(et.tableWords() + render::kTableVsAt / 4 + 16, zeros, sizeof zeros) == 0);
+        const a6xx::TexConst holeEt = a6xx::bufferIbo(et.table->gpuAddress() + render::kTableHoleAt, 1);
+        CHECK(memcmp(et.tableWords() + render::kTableVsAt / 4 + 16, holeEt.dword, sizeof holeEt.dword) == 0);
     }
     auto other = bufferWith(r, xy, sizeof xy);
     Program both = p;

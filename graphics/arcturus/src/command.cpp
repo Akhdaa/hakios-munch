@@ -1,4 +1,6 @@
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/a6xx.hpp"
+#include "arcturus-engine/target.hpp"
 #include "arcturus-engine/cpu.hpp"
 #include "arcturus-engine/texture.hpp"
 
@@ -821,7 +823,6 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 
 namespace {
 // the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
-constexpr uint32_t kSpCores = 2;
 constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
 }  // namespace
 
@@ -832,7 +833,8 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
         uint32_t perFiber = 512;
         while (perFiber < bytes) perFiber *= 2;
         const uint64_t perSp = (uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095);
-        std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * kSpCores, why);
+        const uint32_t spCores = a6xx::chipProfile(target().chip).numCcu;
+        std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * spCores, why);
         if (b == nullptr) return nullptr;
         private_[l].push_back(std::move(b));
         privatePerFiber_[l] = perFiber;

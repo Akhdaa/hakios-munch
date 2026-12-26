@@ -18,16 +18,16 @@ hm_spec_off(void)
 }
 
 bool
-hm_spec_process_excluded(void)
+hm_spec_process_renderbox(void)
 {
-	static int excluded = -1;
+	static int renderbox = -1;
 
-	if (excluded < 0) {
+	if (renderbox < 0) {
 		const char *name = getprogname();
 
-		excluded = name != NULL && strcmp(name, "iconservicesagent") == 0;
+		renderbox = name != NULL && (strcmp(name, "iconservicesagent") == 0 || strncmp(name, "WidgetRenderer", 14) == 0);
 	}
-	return excluded != 0;
+	return renderbox != 0;
 }
 
 /* boot-arg arcturus_spec_words=N (or metal_spec_words=N): fragment stage size in instruction words from which a pipeline's

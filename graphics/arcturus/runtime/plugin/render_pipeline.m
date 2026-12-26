@@ -116,9 +116,9 @@ HM_REFUSES_OUT_LOUD
 - (void)darwinKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	/* (Exclude iconservicesagent explicitly and non-window-server buffers above index 1 so RenderBox's uber_fragment buffer 6
-	 * never specialises into partial icons, while SpringBoard/Preferences/Control Center uber shaders do.) */
-	if (hm_spec_off() || arcturus_engine_program_stage_words(_program, 1) < hm_spec_words() || hm_spec_process_excluded()) return;
+	/* (Limit non-window-server buffers to index 1 except RenderBox's iconservicesagent/WidgetRenderer, whose deciding
+	 * buffer is index 6, while SpringBoard/Preferences/Control Center uber shaders specialise too.) */
+	if (hm_spec_off() || arcturus_engine_program_stage_words(_program, 1) < hm_spec_words()) return;
 	for (unsigned i = 0; i < arcturus_engine_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
@@ -128,7 +128,7 @@ HM_REFUSES_OUT_LOUD
 			_specLength = size;
 		}
 	}
-	if (_specBinding < 0 || (!hm_window_server() && _specBinding > 1)) {
+	if (_specBinding < 0 || (!hm_window_server() && !hm_spec_process_renderbox() && _specBinding > 1)) {
 		_specBinding = -1;
 		return;
 	}

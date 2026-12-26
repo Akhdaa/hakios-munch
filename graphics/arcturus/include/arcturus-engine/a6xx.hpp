@@ -36,6 +36,7 @@ inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: 
 inline constexpr uint32_t kInstrCacheSize = 127;             // not-in-headers: freedreno_devices.py a6xx_gen4.instr_cache_size
 inline constexpr uint32_t kFibersPerSp = 128 * 2 * 16;       // not-in-headers: freedreno_devices.py, the A635 entry (fibers_per_sp)
 inline constexpr uint32_t kNumSpCores = 2;                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A635
+inline constexpr uint32_t kRegSizeVec4 = 64;                 // not-in-headers: freedreno_devices.py a6xx_gen3/gen4 reg_size_vec4
 inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py, the A635 entry (cs_shared_mem_size)
 inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
 inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
@@ -363,7 +364,10 @@ enum Opcode : uint32_t {
     CP_REG_TEST = 0x39,            // adreno_pm4.xml.h:306  1 word: a register's bit into the predicate CP_COND_REG_EXEC tests
     CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml.h:284  2 words in PRED_TEST mode: the next DWORDS words run only if the predicate holds
     CP_MEM_TO_MEM = 0x73,          // adreno_pm4.xml.h:304
+    CP_REG_WRITE = 0x6d,           // adreno_pm4.xml.h:333  a register through the command processor's tracker: 3 words
 };
+// CP_REG_WRITE word 0's tracker: the A650 tracks RB_RENDER_CNTL (Mesa tu6_emit_render_cntl, fd6 update_render_cntl).
+inline constexpr uint32_t TRACK_RENDER_CNTL = 2;                  // adreno_pm4.xml.h:574
 
 // --- the draw's enums ----------------------------------------------------------------------------------------------------
 
@@ -4113,8 +4117,12 @@ static_assert(rbCcuCntlGmem() == 0x3c400000, "the GMEM CCU layout turnip compute
 struct ChipProfile {
     uint32_t chipId;
     bool hasLpac;
+    bool hasLegacyPipelineShadingRate;
+    bool hasCpRegWrite;
+    bool hasEarlyPreamble;
     uint32_t numCcu;
     uint32_t gmemBytes;
+    uint32_t gmemPageAlign;
     uint32_t tileAlignW;
     uint32_t magicPcPowerCntl;
     uint32_t magicTpl1DbgEcoCntl;
@@ -4123,14 +4131,18 @@ struct ChipProfile {
 };
 
 inline constexpr ChipProfile kChipProfileA635 = {
-    kChipId, kHasLpac, kNumCcu, kGmemBytes, kTileAlignW,
+    kChipId, kHasLpac, true, false, false, kNumCcu, kGmemBytes, 0x4000, kTileAlignW,
     kMagicPcPowerCntl, kMagicTpl1DbgEcoCntl, kMagicUcheClientPf, kMagicSpDbgEcoCntl,
 };
 inline constexpr ChipProfile kChipProfileA650 = {
     kChipIdA650,
     false,            // a6xx_gen3 has no LPAC (no SP_CS_CNTL_0/1 or HLSQ_CS_CTRL_REG1 copy)
+    false,            // a6xx_gen3 has no has_legacy_pipeline_shading_rate (RB_UNKNOWN_8A00..8A30 are gen4 only)
+    true,             // a6xx_base.has_cp_reg_write (A650 tracks RB_RENDER_CNTL via CP_REG_WRITE)
+    true,             // freedreno_devices.h __info13 .has_early_preamble (a6xx_gen3)
     3,                // freedreno_devices.h __info13 .num_ccu = 3 (.num_sp_cores = 3)
     1152 * 1024,      // Adreno 650 GMEM = 1152 KiB (0x120000)
+    0xC000,           // 48 KiB = 3 * 16 KiB = 4 * 12 KiB (3-CCU aligned; divides 0x114000 evenly)
     96,               // freedreno_devices.h __info13 .tile_align_w = 96 (32 * 3 CCUs)
     2,                // __info13 .magic.PC_POWER_CNTL = 2
     0x01008000,       // __info13 .magic.TPL1_DBG_ECO_CNTL = 16809984
@@ -4155,6 +4167,8 @@ inline constexpr uint32_t rbCcuCntlGmemFor(const ChipProfile& p) {
            A6XX_RB_CCU_CNTL_COLOR_OFFSET(off & 0x1fffff);
 }
 static_assert(gmemCcuColorOffsetFor(kChipProfileA650) == 0x114000, "A650 GMEM CCU color offset");
+static_assert(gmemCcuColorOffsetFor(kChipProfileA650) % kChipProfileA650.gmemPageAlign == 0, "A650 CCU color offset is page-aligned");
+static_assert(kChipProfileA650.gmemPageAlign % (kChipProfileA650.numCcu * 0x1000) == 0, "A650 GMEM page align is a multiple of num_ccu * 4 KiB");
 
 // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
 // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach

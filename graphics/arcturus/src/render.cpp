@@ -864,7 +864,7 @@ struct GfxIbos {
     uint32_t words[kMaxVertexBuffers][16] = {};
 };
 
-bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, GfxIbos* out, std::string* why) {
+bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, uint64_t table, GfxIbos* out, std::string* why) {
     out->count = 0;
     const Binding* chosen[kMaxVertexBuffers] = {};
     for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsb}, {&fs, &fsb}}) {
@@ -874,7 +874,10 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
         for (uint32_t tableSlot = base; tableSlot < s->k.numSsbos; tableSlot++) {
             const uint32_t slot = tableSlot - base;
             if (slot >= b->buffers.size() || b->buffers[slot].buffer == nullptr) {
-                if (chosen[tableSlot] == nullptr) std::memset(out->words[tableSlot], 0, sizeof(out->words[tableSlot]));
+                if (chosen[tableSlot] == nullptr) {
+                    TexConst d = bufferIbo(table + kTableHoleAt, 1);
+                    memcpy(out->words[tableSlot], d.dword, sizeof d.dword);
+                }
                 out->count = std::max(out->count, tableSlot + 1);
                 continue;
             }
@@ -1247,6 +1250,10 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
             else if (w.reg == REG_A6XX_UCHE_CLIENT_PF) val = chip.magicUcheClientPf;
             reg(stream, w.reg, val);
         }
+        if (chip.chipId == kChipIdA650) {
+            reg(stream, REG_A6XX_PC_POWER_CNTL, chip.magicPcPowerCntl);
+            reg(stream, REG_A6XX_VFD_POWER_CNTL, chip.magicPcPowerCntl);
+        }
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1256,6 +1263,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         for (const RegWrite& w : kStaticStateTail) reg(stream, w.reg, w.value);
+        if (chip.hasEarlyPreamble) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
     } else if (o.batchStart && o.batchQuick) {
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
@@ -1550,7 +1558,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     static thread_local GfxIbos ibos;
-    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
+    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, table, &ibos, why)) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
@@ -1845,7 +1853,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // 7. RB_RENDER_CNTL: CCUSINGLECACHELINESIZE 2 in both pipelines (tu_cmd_buffer.cc:633-693; fd6_gmem.cc:531-552), 0 in
     // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4: has_cp_reg_write is false here.
-    if (o.renderCntl) {
+    if (o.renderCntl && (gmem == nullptr || !activeChip().hasCpRegWrite)) {
         uint32_t flagMrts = 0;
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
         reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
@@ -2147,10 +2155,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
+        if (activeChip().hasLegacyPipelineShadingRate) {
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
+        }
         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
@@ -2349,6 +2359,7 @@ void flushCcu(pm4::Stream& stream, uint64_t table, bool cacheFlush) {
 namespace {
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t divUp(uint32_t v, uint32_t d) { return (v + d - 1) / d; }
+uint32_t pageDown(uint32_t v) { const uint32_t a = activeChip().gmemPageAlign; return v / a * a; }
 }  // namespace
 
 bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely, bool square) {
@@ -2440,21 +2451,21 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu;
+        p.base[i] = pageDown(uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes));
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = pageDown(uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes)) - p.base[i];
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu;
+        p.depthBase = pageDown(uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes));
         before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu) - p.depthBase;
+        p.depthRoom = pageDown(uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes)) - p.depthBase;
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu;
+        p.stencilBase = pageDown(uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes));
         before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        p.stencilRoom = pageDown(uint32_t(uint64_t(gmemCcuColorOffsetFor(activeChip())) * before / bytes)) - p.stencilBase;
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2476,16 +2487,22 @@ static uint32_t binRows(const GmemPlan& p, uint32_t binW) {
 
 bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     GmemPlan p = *plan;
-    const uint32_t tileAlignW = activeChip().tileAlignW;
+    bool hasBpp1 = (p.depthBpp == 1 || p.stencilBpp == 1);
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (p.bpp[i] == 1 && ((p.unplanned >> i) & 1) == 0) hasBpp1 = true;
+    }
+    const uint32_t chipAlignW = activeChip().tileAlignW;
+    // On A650 (tileAlignW = 96), bpp == 1 (A8/R8 masks) needs 192 px alignment so pitch is 64-byte aligned.
+    const uint32_t tileAlignW = (hasBpp1 && chipAlignW == 96) ? chipAlignW * 2 : chipAlignW;
     p.x0 = area[0] / tileAlignW * tileAlignW;
-    p.y0 = area[1] & ~(kTileAlignH - 1);
+    p.y0 = area[1] / kTileAlignH * kTileAlignH;
     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
     // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
     if (p.binW == 0) {
-        p.cols = divUp(alignUp(w, activeChip().tileAlignW), kTileMaxW);
-        p.binW = alignUp(divUp(w, p.cols), activeChip().tileAlignW);
+        p.cols = divUp(alignUp(w, tileAlignW), kTileMaxW);
+        p.binW = alignUp(divUp(w, p.cols), tileAlignW);
         const uint32_t stripRows = binRows(p, p.binW);
         // (square: of the bins GMEM holds -- each height a multiple of kTileAlignH with the widest bin that fits it, a
         // multiple of kTileAlignW -- the one closest to as tall as wide, as long as they stay within a quarter more than
@@ -2495,21 +2512,21 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
         uint32_t bestW = 0;
         double bestSkew = 0;
         for (uint32_t bh = kTileAlignH; p.square && most != 0 && bh <= std::min(kTileMaxH, alignUp(h, kTileAlignH)); bh += kTileAlignH) {
-            uint32_t bw = std::min(kTileMaxW, alignUp(w, activeChip().tileAlignW));
+            uint32_t bw = std::min(kTileMaxW, alignUp(w, tileAlignW));
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 if (p.bpp[i] != 0 && ((p.unplanned >> i) & 1) == 0) bw = std::min(bw, p.room[i] / (bh * p.bpp[i]));
             }
             if (p.depthBpp != 0) bw = std::min(bw, p.depthRoom / (bh * p.depthBpp));
             if (p.stencilBpp != 0) bw = std::min(bw, p.stencilRoom / (bh * p.stencilBpp));
-            bw = bw / activeChip().tileAlignW * activeChip().tileAlignW;
-            if (bw < activeChip().tileAlignW) break;
+            bw = bw / tileAlignW * tileAlignW;
+            if (bw < tileAlignW) break;
             if (divUp(w, bw) * divUp(h, bh) > most) continue;
             const double skew = std::fabs(std::log(double(bw) / double(bh)));
             if (bestW == 0 || skew < bestSkew) bestW = bw, bestSkew = skew;
         }
         if (bestW != 0) {
             p.cols = divUp(w, bestW);
-            p.binW = alignUp(divUp(w, p.cols), activeChip().tileAlignW);
+            p.binW = alignUp(divUp(w, p.cols), tileAlignW);
         }
     } else {
         p.cols = divUp(w, p.binW);
@@ -2524,7 +2541,7 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = gmemCcuColorOffsetFor(activeChip()) & ~0x3fffu;
+    const uint32_t top = pageDown(gmemCcuColorOffsetFor(activeChip()));
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;
@@ -2689,6 +2706,24 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmemFor(activeChip()));
+    // RB_RENDER_CNTL through CP_REG_WRITE tracker on A650 (Mesa tu6_emit_render_cntl, fd6 update_render_cntl):
+    // BINNING during the visibility pass, cleared for tiles; tile draws do not write it (encodeDraw).
+    uint32_t flagMrts = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        const Attachment a = attachmentOf(pass, i);
+        if (a.texture != nullptr && a.texture->compressed()) flagMrts |= 1u << i;
+    }
+    auto renderCntl = [&](bool binning) {
+        if (!o.renderCntl) return;
+        const uint32_t val = (o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts)) |
+                             (binning ? A6XX_RB_RENDER_CNTL_BINNING : 0u);
+        if (activeChip().hasCpRegWrite) {
+            const uint32_t w[3] = {TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, val};
+            stream.packet(CP_REG_WRITE, w, 3);
+        } else if (!binning) {
+            reg(stream, REG_A6XX_RB_RENDER_CNTL, val);
+        }
+    };
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
     const uint32_t bx1 = std::min(alignUp(plan.area[2] + 1, kGmemAlignW), alignUp(W, kGmemAlignW)) - 1;
@@ -2740,6 +2775,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     };
     crumb(0xa);
     if (vsc != 0) {
+        renderCntl(true);
         // the binning pass (emit_binning_pass): the whole window, RM6_BIN_VISIBILITY, the bins' layout, every draw once
         regs(stream, REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL, {regXY(plan.x0, plan.y0), regXY(plan.x0 + plan.cols * plan.binW - 1, plan.y0 + plan.rows * plan.binH - 1)});
         command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_VISIBILITY));
@@ -2806,6 +2842,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             stream.packet(CP_REG_TO_MEM, w, 3);
         }
     }
+    renderCntl(false);
     for (uint32_t ry = 0; ry < plan.rows; ry++) {
         for (uint32_t rx = 0; rx < plan.cols; rx++) {
             const bool reverse = o.gmemBinningStage == 8;   // (the bisect's: the tiles last to first)

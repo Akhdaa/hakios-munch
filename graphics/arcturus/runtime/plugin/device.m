@@ -197,7 +197,9 @@ HM_REFUSES_OUT_LOUD
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	_name = arcturus_engine_on_processor(_gpu)
 	    ? [[NSString alloc] initWithString:@"Processor (Arcturus Engine 2.0)"]
-	    : [[NSString alloc] initWithFormat:@"Adreno (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	    : [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#llx)",
+		  ((arcturus_engine_gpu_id(_gpu) >> 16) == 0x0605ull) ? "Adreno 650" : "Adreno",
+		  (unsigned long long)arcturus_engine_gpu_id(_gpu)];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */

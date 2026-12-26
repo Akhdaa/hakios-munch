@@ -343,14 +343,19 @@ adreno_step_core_start(void)
 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
 	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config); Mesa is told the same (darwin_gpu_parameter()).
 	 */
-	put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), adreno_is_a650() ? (1u << 11 | 1u << 4 | 3u << 1) : (1u << 11 | 1u << 4 | 1u << 1));
-	put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), adreno_is_a650() ? (3u << 1) : (1u << 1));
-	put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), adreno_is_a650() ? (2u << 4 | 3u << 1) : (2u << 4 | 1u << 1));
-	put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), adreno_is_a650() ? (3u << 21) : (1u << 21));
-	put(&adreno_core, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), adreno_is_a650() ? 0u : 1u);
+	{
+		uint32_t hbb = (adreno_profile != NULL && adreno_profile->highest_bank_bit >= 13u) ?
+		    adreno_profile->highest_bank_bit - 13u : 1u;
+		uint32_t hbb_lo = hbb & 3u, hbb_hi = hbb >> 2;
+		put(&adreno_core, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | hbb_hi << 10 | 1u << 4 | hbb_lo << 1);
+		put(&adreno_core, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), hbb_hi << 4 | hbb_lo << 1);
+		put(&adreno_core, "sp_nc_mode_cntl", GPU_WORD(0xae02), hbb_hi << 10 | 2u << 4 | hbb_lo << 1);
+		put(&adreno_core, "uche_mode_cntl", GPU_WORD(0x0e01), hbb_lo << 21);
+		put(&adreno_core, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1u);
+	}
 	put(&adreno_core, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&adreno_core, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (adreno_profile ? adreno_profile->hang_cycles : 0x1fffff));
-	put(&adreno_core, "uche_client_pf", UCHE_CLIENT_PF, adreno_is_a650() ? 1u : (1u << 7 | 1u));
+	put(&adreno_core, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1u);
 	/* a6xx_start: A642 uses the A660 dual queue / almost-full configuration. */
 	if (adreno_profile != NULL && adreno_profile->uche_cmdq_config != 0) {
 		put(&adreno_core, "uche_cmdq_config", GPU_WORD(0x0e3c), adreno_profile->uche_cmdq_config);

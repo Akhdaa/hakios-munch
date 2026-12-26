@@ -959,7 +959,7 @@ void hm_mask_begin(const struct arcturus_engine_render_pass *pass, struct ca_pat
 
 /* folds.m */
 BOOL hm_spec_off(void);
-bool hm_spec_process_excluded(void);
+bool hm_spec_process_renderbox(void);
 unsigned hm_spec_words(void);
 uint64_t hm_fold_key(NSData *air, const arcturus_engine_constant *constants, unsigned count, int binding, unsigned length);
 BOOL hm_fold_known(uint64_t key, uint8_t *fold, unsigned length);
