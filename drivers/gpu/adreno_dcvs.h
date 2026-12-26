@@ -15,9 +15,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ADRENO_DCVS_UP          85
-#define ADRENO_DCVS_DOWN        45
-#define ADRENO_DCVS_HOT_KHZ     490000
+#define ADRENO_DCVS_UP          70
+#define ADRENO_DCVS_DOWN        40
+#define ADRENO_DCVS_HOT_KHZ     587000
 #define ADRENO_DCVS_WINDOW_MS   50
 
 static inline uint32_t
