@@ -240,6 +240,9 @@ if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 /redwood/lib/libhakios.search.dylib searchd
 /redwood/lib/libhakios.lsd.dylib lsd"
 fi
+if [ "${APPLEID:-0}" = 1 ] && [ -x "$DARWIN/rootfs/usr/sbin/fairplayd.H2" ]; then
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.fairplayd.H2"
+fi
 if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.anisette16.dylib akd
@@ -1156,6 +1159,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	# the prefix with the root on the flash, downloads every package and index there, and without it each
 	# download ended in "No such file or directory"
 	printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> root/etc/var.skel
+	# the local Files provider's root; /private/var is a fresh ramfs, so make it on every boot.
+	grep -q '	/private/var/mobile/Documents$' root/etc/var.skel ||
+		printf 'd\t755\t501\t501\t/private/var/mobile/Documents\n' >> root/etc/var.skel
 	# Metal's compiled shader stages (HakiosMetalCA.m: HM_CACHE_DIR): in /var/db so that var_store keeps them (it
 	# leaves tmp out), open to every user like tmp, since the window server may not be root
 	printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> root/etc/var.skel
