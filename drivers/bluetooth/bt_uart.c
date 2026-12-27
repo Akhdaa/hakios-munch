@@ -11,6 +11,7 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/board/drivers.h>
 #include <sys/board/bt.h>
 #include <sys/errno.h>
@@ -31,6 +32,8 @@ static vm_offset_t se, gcc, tlmm, wrapper, enable_read, enable_write;
 static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed;
 static uint32_t rail[8];                /* each supply's RPMh address while a vote of ours for it may be in force */
 static uint32_t saved_rcg[5], saved_pins[5];
+static uint32_t saved_enable_cfg, saved_enable_io;
+static unsigned clock_level, clock_hz = 7372800;
 static struct darwin_cc gcc_cc = { .name = "gcc" };
 static struct darwin_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
 static bool rf_added;                   /* ... and so for the RF clock */
@@ -85,7 +88,8 @@ resources(void)
 		darwin_say("bt-uart: invalid command database\n");
 		return false;
 	}
-	for (unsigned i = 0; i <= W->supply_count; i++) {
+	unsigned count = W->supply_count + (W->rf_clock != NULL ? 1u : 0u);
+	for (unsigned i = 0; i < count; i++) {
 		const char *name = i == W->supply_count ? W->rf_clock : W->supplies[i];
 		uint32_t address = darwin_soc_rpmh_address(name);
 
@@ -153,6 +157,12 @@ inspect(void)
 	} else if (!engine_ready()) {
 		return false;
 	}
+	if (W->enable_ppid == 0) {
+		saved_enable_cfg = rd(GPIO_CFG(W->enable_gpio));
+		saved_enable_io = rd(GPIO_IO(W->enable_gpio));
+		darwin_say("bt-uart: enable gpio%u cfg %#x level %u\n", W->enable_gpio, saved_enable_cfg, gpio_get(W->enable_gpio));
+		return resources();
+	}
 	if (!mapped) {
 		darwin_say("bt-uart: unsupported SPMI arbiter version %#x; stopping\n", arb.version);
 		return false;
@@ -218,24 +228,37 @@ power_on(void)
 			return false;
 		}
 	}
-	darwin_say("bt-uart: RF clock %s on\n", W->rf_clock);
-	if (!rf_clock_vote(true)) {
-		return false;
+	if (W->rf_clock != NULL) {
+		darwin_say("bt-uart: RF clock %s on\n", W->rf_clock);
+		if (!rf_clock_vote(true)) {
+			return false;
+		}
 	}
 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
 	sleep_ms(5);
 	enable_changed = true;
-	darwin_say("bt-uart: BT_EN low for 10 ms\n");
-	if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
-		return false;
+	if (W->enable_ppid != 0) {
+		darwin_say("bt-uart: BT_EN low for 10 ms\n");
+		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
+			return false;
+		}
+		sleep_ms(10);
+		if (!pmic_write(0x44, 0x80)) {
+			return false;
+		}
+		darwin_say("bt-uart: BT_EN high\n");
+		pins_changed = true;
+		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
+	} else {
+		darwin_say("bt-uart: BT_EN gpio%u low for 50 ms\n", W->enable_gpio);
+		gpio_set(W->enable_gpio, false);
+		gpio_configure(W->enable_gpio, 0, PULL_NONE, 2, true);
+		sleep_ms(50);
+		pins_changed = true;
+		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
+		gpio_set(W->enable_gpio, true);
+		darwin_say("bt-uart: BT_EN gpio%u high\n", W->enable_gpio);
 	}
-	sleep_ms(10);
-	if (!pmic_write(0x44, 0x80)) {
-		return false;
-	}
-	darwin_say("bt-uart: BT_EN high\n");
-	pins_changed = true;
-	gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
 	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
 		sleep_ms(1);
 	}
@@ -256,9 +279,30 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
 	return false;
 }
 
+static uint32_t
+sm8250_dfs_rate(unsigned level)
+{
+	static const uint32_t parent[] = { 19200000, 600000000, 0, 0, 0, 0, 300000000, 0 };
+	uint32_t cfg = rd(RCG(0x1c + 4 * level));
+	uint32_t div = cfg & 31;
+	uint64_t hz = parent[(cfg >> 8) & 7];
+
+	if (div != 0) {
+		hz = hz * 2 / (div + 1);
+	}
+	if (cfg & (3u << 12)) {
+		uint32_t m = rd(RCG(0x5c + 4 * level)) & 0xffff;
+		uint32_t n = (~rd(RCG(0x9c + 4 * level)) & 0xffff) + m;
+
+		hz = n != 0 ? hz * m / n : 0;
+	}
+	return (uint32_t)hz;
+}
+
 static bool
 clocks_on(void)
 {
+	bool is_sm8250 = strcmp(darwin_board()->soc, "sm8250") == 0;
 	uint32_t mask = 0;
 
 	for (unsigned i = 0; i < 5; i++) {
@@ -272,6 +316,27 @@ clocks_on(void)
 			return false;
 		}
 	}
+	if (is_sm8250 && (rd(RCG(0x14)) & 1)) {
+		unsigned found = 0;
+
+		clock_hz = 0;
+		for (unsigned i = 0; i < 8; i++) {
+			uint32_t hz = sm8250_dfs_rate(i);
+
+			if (hz != 0 && hz % (115200u * 16u) == 0) {
+				found = i;
+				clock_hz = hz;
+				break;
+			}
+		}
+		if (clock_hz == 0) {
+			darwin_say("bt-uart: no SM8250 SE DFS preset for 115200 baud\n");
+			return false;
+		}
+		clock_level = found;
+		darwin_say("bt-uart: GCC clocks on, SM8250 DFS level %u source %u Hz\n", clock_level, clock_hz);
+		return true;
+	}
 	if (!wait_clear(RCG(0), 1, 500)) {
 		darwin_say("bt-uart: RCG already busy\n");
 		return false;
@@ -280,17 +345,27 @@ clocks_on(void)
 		saved_rcg[i] = rd(RCG(4 * i));
 	}
 	rcg_changed = true;
-	/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
-	wr(RCG(8), 384);
-	wr(RCG(12), (~(15625u - 384)) & 0xffff);
-	wr(RCG(16), (~15625u) & 0xffff);
-	wr(RCG(4), 1 | (6 << 8) | (2 << 12));
+	if (is_sm8250) {
+		/* 19.2 MHz XO * 48/125 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
+		wr(RCG(8), 48);
+		wr(RCG(12), (~(125u - 48u)) & 0xffff);
+		wr(RCG(16), (~125u) & 0xffff);
+		wr(RCG(4), (saved_rcg[1] & ~0x371fu) | 0x2001);
+	} else {
+		/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
+		wr(RCG(8), 384);
+		wr(RCG(12), (~(15625u - 384)) & 0xffff);
+		wr(RCG(16), (~15625u) & 0xffff);
+		wr(RCG(4), 1 | (6 << 8) | (2 << 12));
+	}
+	clock_level = 0;
+	clock_hz = 7372800;
 	wr(RCG(0), rd(RCG(0)) | 1);
 	if (!wait_clear(RCG(0), 1, 500)) {
 		darwin_say("bt-uart: RCG update timed out\n");
 		return false;
 	}
-	darwin_say("bt-uart: GCC clocks on, SE source 7372800 Hz\n");
+	darwin_say("bt-uart: GCC clocks on, SE source %u Hz\n", clock_hz);
 	return true;
 }
 
@@ -298,7 +373,11 @@ static bool
 uart_init(unsigned sampling, bool flow)
 {
 	uint32_t depth = (rd(SE(0xe24)) >> 16) & 0x3f;
-	unsigned div = 7372800 / (115200 * sampling);
+	unsigned div = clock_hz / (115200 * sampling);
+	if (div == 0) {
+		darwin_say("bt-uart: zero UART clock divider for %u Hz / %ux\n", clock_hz, sampling);
+		return false;
+	}
 
 	if (depth < 4 || ((rd(SE(0xe24)) >> 24) & 0x3f) != 32) {
 		darwin_say("bt-uart: unsupported TX FIFO geometry %#x\n", rd(SE(0xe24)));
@@ -346,7 +425,7 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x284), 0x0007b8ee);
 	wr(SE(0x288), 0x000fbeee);
 	wr(SE(0x254), 0);
-	wr(SE(0x7c), 0);
+	wr(SE(0x7c), clock_level);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
 	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
@@ -653,6 +732,22 @@ wait_segment(uint32_t number)
 	return false;
 }
 
+/* Darwin's address for the controller: /chosen mac-address-bluetooth0, if present and non-zero. */
+static bool
+darwin_address(uint8_t address[6])
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "mac-address-bluetooth0", &value, &size) != kSuccess || size < 6) {
+		return false;
+	}
+	memcpy(address, value, 6);
+	return (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) != 0;
+}
+
 /* The file NAME of the board's firmware directory sent to the controller, in segments: true when all were taken */
 static bool
 download(const char *name)
@@ -673,6 +768,20 @@ download(const char *name)
 	if (f.kind == BT_QCA_NOT_ONE) {
 		darwin_say("bt-uart: /%s/%s (%llu bytes) is neither a TLV file nor an ELF one\n", directory, name, (unsigned long long)size);
 		return false;
+	}
+	if (f.kind == BT_QCA_NVM && size <= 16384) {
+		static uint8_t nvm_copy[16384];
+		uint8_t addr[6];
+		bool has_addr = darwin_address(addr);
+		char said[256];
+		int changed;
+
+		memcpy(nvm_copy, data, (size_t)size);
+		changed = bt_qca_fit_nvm(nvm_copy, (uint32_t)size, 0, has_addr ? addr : NULL, said, sizeof(said));
+		if (changed >= 0) {
+			data = nvm_copy;
+			darwin_say("bt-uart: NVM fitted (%d tag%s): %s\n", changed, changed == 1 ? "" : "s", said);
+		}
 	}
 	count = bt_qca_segments((uint32_t)size);
 	darwin_say("bt-uart: sending /%s/%s: %s, %llu bytes in %u segments (download mode %u, product %#x, ROM build %#x, "
@@ -699,8 +808,14 @@ firmware(void)
 {
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
 
-	if (!download(W->rampatch) || (W->nvm != NULL && !download(W->nvm))) {
+	if (!download(W->rampatch)) {
 		return false;
+	}
+	if (W->nvm != NULL) {
+		sleep_ms(10);
+		if (!download(W->nvm)) {
+			return false;
+		}
 	}
 	darwin_say("bt-uart: sending HCI_Reset after the firmware\n");
 	return transmit(reset, sizeof(reset)) && wait_event(false);
@@ -711,7 +826,13 @@ static void
 bt_cleanup(void)
 {
 	if (enable_changed) {
-		(void)pmic_write(0x44, 0);
+		if (W->enable_ppid != 0) {
+			(void)pmic_write(0x44, 0);
+		} else {
+			wr(GPIO_IO(W->enable_gpio), 0);
+			wr(GPIO_IO(W->enable_gpio), saved_enable_io & 2);
+			wr(GPIO_CFG(W->enable_gpio), saved_enable_cfg);
+		}
 		enable_changed = false;
 		darwin_say("bt-uart: BT_EN low at quiesce\n");
 	}
@@ -752,11 +873,15 @@ bt_cleanup(void)
 		darwin_say("bt-uart: RF clock vote off\n");
 		rf_added = !rf_clock_vote(false);
 	}
-	for (unsigned i = W->supply_count; i-- > 0;) {
-		if (rail[i] != 0) {
-			const char *problem = darwin_soc_regulator_off(&rail[i], returning);
+	if (W->shared_supplies) {
+		darwin_say("bt-uart: keeping shared supplies active\n");
+	} else {
+		for (unsigned i = W->supply_count; i-- > 0;) {
+			if (rail[i] != 0) {
+				const char *problem = darwin_soc_regulator_off(&rail[i], returning);
 
-			darwin_say("bt-uart: supply %s enable vote %s\n", W->supplies[i], problem == NULL ? "off" : problem);
+				darwin_say("bt-uart: supply %s enable vote %s\n", W->supplies[i], problem == NULL ? "off" : problem);
+			}
 		}
 	}
 }
@@ -812,8 +937,23 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	uint64_t deadline = now_us() + wait_ms * 1000ull;
 	unsigned have = 0, length = 0, header;
 
-	if (room < 5 || !receive_byte(&h4[0], deadline)) {
+	if (room < 5) {
 		return 0;
+	}
+	for (;;) {
+		if (!receive_byte(&h4[0], deadline)) {
+			return 0;
+		}
+		if (h4[0] == 0xfd) {
+			static const uint8_t wake_ack = 0xfc;
+
+			(void)controller_send(&wake_ack, 1);
+			continue;
+		}
+		if (h4[0] == 0xfc || h4[0] == 0xfe) {
+			continue;
+		}
+		break;
 	}
 	have = 1;
 	/* (what a controller sends: ACL 2, SCO 3, an event 4, ISO 5; its header has the length) */
@@ -863,7 +1003,11 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	se = ml_io_map(W->serial_engine, 0x4000);
 	wrapper = ml_io_map(W->wrapper, 0x1000);
 	gcc = ml_io_map(b->clocks.gcc, 0x60000);
-	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
+	{
+		vm_offset_t tlmm_phys = strcmp(b->soc, "sm8250") == 0 ? 0x0f900000UL : b->pins.tlmm;
+
+		tlmm = ml_io_map(tlmm_phys, TLMM_SIZE);
+	}
 	if (!se || !wrapper || !gcc || !tlmm) {
 		darwin_say("bt-uart: mapping failed\n");
 		goto done;
@@ -878,6 +1022,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	 * answer depends on; each way is tried in turn, the engine's own loopback first. */
 	{
 		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
+		bool is_sm8250 = strcmp(b->soc, "sm8250") == 0;
 		bool answered = false;
 
 		darwin_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
@@ -890,17 +1035,24 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			uart_state("after setup");
 			uart_loopback();
-			darwin_say("bt-uart: sending HCI_Reset\n");
-			answered = transmit(reset, sizeof(reset)) && wait_event(false);
+			if (is_sm8250) {
+				darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+				answered = transmit(getver, sizeof(getver)) && wait_event(true);
+			} else {
+				darwin_say("bt-uart: sending HCI_Reset\n");
+				answered = transmit(reset, sizeof(reset)) && wait_event(false);
+			}
 			uart_state(answered ? "answered" : "no answer");
 		}
 		if (!answered) {
 			goto failed;
 		}
 	}
-	darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
-		goto failed;
+	if (strcmp(b->soc, "sm8250") != 0) {
+		darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
+		if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+			goto failed;
+		}
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {
 		if (!firmware()) {
@@ -947,8 +1099,9 @@ darwin_bt_uart_init(void)
 	}
 	const struct darwin_board *b = darwin_board();
 
-	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
-	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db || !b->spmi.channels) {
+	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 ||
+	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db ||
+	    (W->enable_ppid != 0 && !b->spmi.channels)) {
 		darwin_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;
 	}

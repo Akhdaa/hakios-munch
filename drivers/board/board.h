@@ -332,6 +332,8 @@ struct darwin_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		uint8_t enable_gpio;            /* TLMM GPIO for BT_EN when enable_ppid is 0 */
+		bool shared_supplies;           /* keep RPMh supplies active on cleanup (shared with Wi-Fi) */
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];

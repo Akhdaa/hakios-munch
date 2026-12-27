@@ -138,11 +138,61 @@ answers(void)
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "one that says more than came: status");
 }
 
+/* fitting a 12-byte-tag QCA NVM TLV (tags 2, 17, 27, 161), idempotency, and refusing synthetic bytes */
+static void
+nvm_fit(void)
+{
+	static const uint8_t addr[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	uint8_t nvm[256], copy[256];
+	uint32_t off = 4;
+	char said[256];
+	int n;
+
+	memset(nvm, 0, sizeof(nvm));
+	/* tag 2: placeholder ad 5a 00 00 00 00 */
+	nvm[off] = 2; nvm[off + 2] = 6; off += 12;
+	nvm[off] = 0xad; nvm[off + 1] = 0x5a; off += 6;
+	/* tag 17: IBS on (0x95), baud 0x11 */
+	nvm[off] = 17; nvm[off + 2] = 6; off += 12;
+	nvm[off] = 0x95; nvm[off + 1] = 0x11; nvm[off + 2] = 0x22; off += 6;
+	/* tag 27: deep sleep on (0x01) */
+	nvm[off] = 27; nvm[off + 2] = 1; off += 12;
+	nvm[off] = 0x01; off += 1;
+	/* tag 161: bit 17 set (0x00020000) */
+	nvm[off] = 161; nvm[off + 2] = 4; off += 12;
+	nvm[off + 2] = 0x02; off += 4;
+
+	uint32_t len = off - 4;
+	nvm[0] = 2; nvm[1] = (uint8_t)len; nvm[2] = (uint8_t)(len >> 8); nvm[3] = (uint8_t)(len >> 16);
+
+	/* Test with explicit MSB-first address */
+	memcpy(copy, nvm, off);
+	n = bt_qca_fit_nvm(copy, off, 0, addr, said, sizeof(said));
+	CHECK(n == 4, "all 4 tags changed: %d (%s)", n, said);
+	CHECK(copy[16] == 0x55 && copy[17] == 0x44 && copy[21] == 0x02, "tag 2 reversed to LSB-first");
+	CHECK(copy[34] == 0x15 && copy[35] == 0x00, "tag 17 IBS cleared, baud 0: %02x %02x", copy[34], copy[35]);
+	CHECK(copy[52] == 0x00, "tag 27 deep sleep cleared: %02x", copy[52]);
+	CHECK(copy[67] == 0x00, "tag 161 bit 17 cleared: %02x", copy[67]);
+	CHECK(bt_qca_fit_nvm(copy, off, 0, addr, NULL, 0) == 0, "idempotent second fit");
+
+	/* Test fallback local unicast address when address == NULL */
+	memcpy(copy, nvm, off);
+	n = bt_qca_fit_nvm(copy, off, 0, NULL, NULL, 0);
+	CHECK(n == 4 && copy[16] == 0xad && copy[17] == 0x5a && copy[21] == 0x02, "placeholder replaced with local unicast");
+
+	/* Test non-tag synthetic NVM returns -1 untouched */
+	uint32_t raw_n = tlv(file, 2, 100);
+	memcpy(copy, file, raw_n);
+	CHECK(bt_qca_fit_nvm(copy, raw_n, 0, NULL, NULL, 0) == -1 && memcmp(copy, file, raw_n) == 0,
+	    "synthetic non-tag NVM refused untouched");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+		{ "nvm_fit", nvm_fit },
 	};
 
 	if (argc < 2) {
