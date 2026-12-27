@@ -255,6 +255,10 @@ static void apply_gsa_identity_headers(NSMutableURLRequest *req, NSDictionary *h
             [req setValue:v forHTTPHeaderField:k];
         }
     }
+    NSString *did = h[@"X-Mme-Device-Id"];
+    if ([did isKindOfClass:NSString.class] && did.length > 0) {
+        [req setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+    }
 }
 
 static void hook_req_add_anisette(NSMutableURLRequest *self, SEL cmd) {
@@ -409,7 +413,7 @@ static id hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clien
                     effData = [mData copy];
                 }
             }
-            os_log(OS_LOG_DEFAULT, "NABU AKD16 aias-aligned has_cpd=%{public}d", hasCpd);
+            os_log(OS_LOG_DEFAULT, "NABU AKD16 aias-aligned has_cpd=%{public}d did_len=%{public}lu ci_len=%{public}lu", hasCpd, (unsigned long)gsaDevId.length, (unsigned long)gsaCi.length);
         }
         t_in_aias_hook--;
     }
@@ -510,7 +514,7 @@ static void install_akd_hooks(void) {
         (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url);
     /* AKAppleIDPushHelperService (1) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=5 aias=%{public}d", n, orig_aias_req_with_url != NULL);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=6 aias=%{public}d", n, orig_aias_req_with_url != NULL);
 }
 
 static void install_aias_late(void) {

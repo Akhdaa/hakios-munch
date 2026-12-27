@@ -1462,6 +1462,12 @@ struct AnisetteState {
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string identity_path(void) const { return state_dir + "/identity.json"; }
+	std::string shared_identity_path(void) const {
+		if (state_dir.size() > 4u && state_dir.compare(state_dir.size() - 4u, 4u, "/adi") == 0) {
+			return state_dir.substr(0, state_dir.size() - 4u) + "/identity.json";
+		}
+		return std::string();
+	}
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
 	std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
 	std::string md_prof_path(uint64_t dsid) const {
@@ -1490,14 +1496,22 @@ struct AnisetteState {
 		};
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 		if (!json.length) return false;
-		return atomic_write_file(identity_path(), json.bytes, json.length, 0644);
+		bool ok = atomic_write_file(identity_path(), json.bytes, json.length, 0644);
+		std::string shared = shared_identity_path();
+		if (!shared.empty()) {
+			(void)atomic_write_file(shared, json.bytes, json.length, 0644);
+		}
+		return ok;
 	}
 
 	void ensure_identity_locked(void) {
-		if (device_id.empty() || local_user_hash.empty()) {
-			std::string boot_dev;
-			apple_auth::HardwareId boot_hw{};
-			if (read_bootarg_munch_id(boot_dev, boot_hw)) {
+		const char *id_src = "disk";
+		std::string boot_dev;
+		apple_auth::HardwareId boot_hw{};
+		if (read_bootarg_munch_id(boot_dev, boot_hw)) {
+			id_src = "munch_id";
+			bool changed = (device_id != boot_dev) || (memcmp(hw.data(), boot_hw.data(), hw.size()) != 0) || local_user_hash.empty();
+			if (changed) {
 				hw = boot_hw;
 				device_id = boot_dev;
 				std::string base = bytes_to_hex(hw.data(), hw.size(), false) + ":" + device_id;
@@ -1510,14 +1524,19 @@ struct AnisetteState {
 				CC_SHA256(g_seed.data(), (CC_LONG)g_seed.size(), g_raw);
 				store_guid = bytes_to_hex(g_raw, 6, true);
 				routing_info = RW_ANI_DEFAULT_RINFO;
-			} else {
-				arc4random_buf(hw.data(), hw.size());
-				uint8_t lu_raw[32];
-				arc4random_buf(lu_raw, sizeof(lu_raw));
-				local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
-				device_id = [[[NSUUID UUID] UUIDString] UTF8String];
-				routing_info = RW_ANI_DEFAULT_RINFO;
+				profile.reset();
+				store_profile.reset();
+				unlink(prof_path().c_str());
+				unlink(store_prof_path().c_str());
 			}
+		} else if (device_id.empty() || local_user_hash.empty()) {
+			id_src = "ephemeral";
+			arc4random_buf(hw.data(), hw.size());
+			uint8_t lu_raw[32];
+			arc4random_buf(lu_raw, sizeof(lu_raw));
+			local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+			device_id = [[[NSUUID UUID] UUIDString] UTF8String];
+			routing_info = RW_ANI_DEFAULT_RINFO;
 		}
 		if (store_guid.empty()) {
 			uint8_t g_raw[6];
@@ -1526,6 +1545,12 @@ struct AnisetteState {
 		}
 		hw_sn = derive_serial_number(hw, device_id);
 		(void)save_identity_locked();
+		static bool logged_identity = false;
+		if (!logged_identity) {
+			logged_identity = true;
+			fprintf(stderr, "[redwood_anisetted] identity source=%s dev_len=%zu\n",
+			    id_src, device_id.size());
+		}
 	}
 
 	bool save_meta_locked(void) const {
@@ -1686,9 +1711,21 @@ struct AnisetteState {
 			}
 			NSDictionary *endPl = [NSPropertyListSerialization propertyListWithData:endResp options:0 format:NULL error:nil];
 			NSDictionary *er = [endPl isKindOfClass:[NSDictionary class]] ? endPl[@"Response"] : nil;
+			NSDictionary *stDict = [er isKindOfClass:[NSDictionary class]] && [er[@"Status"] isKindOfClass:[NSDictionary class]]
+			    ? er[@"Status"] : nil;
+			NSNumber *ecNum = [stDict[@"ec"] isKindOfClass:[NSNumber class]] ? stDict[@"ec"] : nil;
+			if (ecNum && [ecNum integerValue] != 0) {
+				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				fprintf(stderr, "[redwood_anisetted] midFinishProvisioning rejected ec=%lld\n",
+				    [ecNum longLongValue]);
+				return false;
+			}
 			NSString *ptmB64 = [er isKindOfClass:[NSDictionary class]] ? er[@"ptm"] : nil;
 			NSString *tkB64 = [er isKindOfClass:[NSDictionary class]] ? er[@"tk"] : nil;
-			NSString *ri = [er isKindOfClass:[NSDictionary class]] ? er[@"X-Apple-I-MD-RINFO"] : nil;
+			id riObj = [er isKindOfClass:[NSDictionary class]] ? er[@"X-Apple-I-MD-RINFO"] : nil;
+			NSString *ri = [riObj isKindOfClass:[NSString class]] ? (NSString *)riObj
+			             : [riObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)riObj stringValue]
+			             : nil;
 			NSData *ptm = [ptmB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:ptmB64 options:0] : nil;
 			NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
 			if (!ptm.length || tk.length != 16) {
