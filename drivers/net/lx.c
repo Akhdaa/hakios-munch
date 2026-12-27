@@ -37,6 +37,13 @@
 #include "cache.h"
 #include "board.h"
 
+extern bool umi_wifi_is_board(void);
+extern bool umi_wifi_normal_session(void);
+extern bool umi_wifi_init(void);
+extern int umi_wifi_radio_boot(void);
+extern void umi_wifi_radio_reset(void);
+extern bool darwin_wifi_radio_map_at(uint64_t physical, uint64_t size, unsigned long long address);
+
 #define say darwin_wifi_say
 
 static LCK_GRP_DECLARE(lx_lock_group, "darwin-lx");
@@ -61,7 +68,7 @@ lx_os_free(void *memory, unsigned long size)
  * Only lx_os_radio_memory may map it to the radio, after PCIe and the SMMU have been initialized.
  * Boot lifetime, like the driver's pool itself. A failed reservation leaves the normal allocation
  * path available; no device or page table is touched here. */
-static vm_offset_t lx_early_pool;
+static vm_offset_t lx_early_pool, lx_early_pool_base;
 static unsigned long lx_early_pool_bytes;
 
 static void
@@ -72,6 +79,8 @@ lx_reserve_radio_pool(void)
     if (board == NULL || board->wifi.early_pool_mb == 0 || lx_early_pool != 0) return;
     lx_early_pool_bytes = (unsigned long)board->wifi.early_pool_mb << 20;
     if (kmem_alloc_contig(kernel_map, &lx_early_pool, lx_early_pool_bytes,
+        (2u << 20) - 1, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS &&
+        kmem_alloc_contig(kernel_map, &lx_early_pool, lx_early_pool_bytes,
         0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
         lx_early_pool = 0;
         say("lx: early %u MiB radio pool reservation failed\n", board->wifi.early_pool_mb);
@@ -95,10 +104,15 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	size = round_page(size);
     if (size <= lx_early_pool_bytes && lx_early_pool != 0) {
         /* (a pool as large as the board asked for, or larger: what the driver asks for fits in it) */
-        cached = lx_early_pool;
+        uint64_t base_physical = kvtophys(lx_early_pool);
+        uint64_t slack = ((base_physical + (2ull << 20) - 1) & ~((2ull << 20) - 1)) - base_physical;
+
+        lx_early_pool_base = lx_early_pool;
+        /* start at a 2 MB boundary of physical memory when the pool has the room: the SMMU then maps blocks, not pages */
+        cached = lx_early_pool + (size + slack <= lx_early_pool_bytes ? slack : 0);
         lx_early_pool = 0; /* exactly one consumer; the pool retains ownership */
         early = true;
-        say("lx: using the early radio pool\n");
+        say("lx: using the early radio pool (2 MB aligned: %s)\n", cached != lx_early_pool_base || slack == 0 ? "yes" : "no");
     } else if (kmem_alloc_contig(kernel_map, &cached, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		say("lx: no %lu bytes of memory in one piece\n", size);
@@ -115,7 +129,7 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 			darwin_io_unmap(uncached, size);
 		}
 		if (early) {
-			lx_early_pool = cached;
+			lx_early_pool = lx_early_pool_base;
 		} else {
 			kmem_free(kernel_map, cached, size);
 		}
@@ -130,12 +144,37 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
  * registers can be in (drivers/net/wifi.c) is that let through.
  */
 void *
+lx_os_radio_memory_at(unsigned long size, unsigned long long address)
+{
+	vm_offset_t cached = 0, uncached;
+	uint64_t physical;
+	size = round_page(size);
+	if (kmem_alloc_contig(kernel_map, &cached, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return NULL;
+	physical = kvtophys(cached);
+	bzero((void *)cached, size);
+	darwin_cache_flush(cached, cached + size);
+	uncached = ml_io_map_unmappable(physical, size, VM_WIMG_WCOMB);
+	if (uncached == 0 || !darwin_wifi_radio_map_at(physical, size, address)) {
+		if (uncached != 0) ml_io_unmap(uncached, size);
+		kmem_free(kernel_map, cached, size);
+		return NULL;
+	}
+	return (void *)uncached;
+}
+
+void *
 lx_os_map_registers(unsigned long long physical, unsigned long size)
 {
 	unsigned long long page = trunc_page(physical);
 	uint64_t window = 0, window_size = 0;
 	vm_offset_t mapped;
 
+	/* QCA6390 on PCIe maps the endpoint's BAR (0x60300000, 1 MB). */
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		if (size == 0) return NULL;
+		mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
+		return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+	}
 	if (!darwin_wifi_radio_window(&window, &window_size) || size == 0 || physical < window || physical - window > window_size ||
 	    size > window_size - (physical - window)) {
 		say("lx: %#lx bytes at %#llx are not where the radio's registers can be: not mapped\n", size, physical);
@@ -259,6 +298,19 @@ lx_os_random(void *buffer, unsigned long size)
 unsigned
 lx_os_option(const char *name)
 {
+	if (umi_wifi_is_board()) {
+		if (strcmp(name, "wifi_umi") == 0) return 1;
+		if (strcmp(name, "wifi_lx") == 0) return 2;
+		if (strcmp(name, "wifi_irq") == 0) { uint32_t irq = 0; (void)PE_parse_boot_argn("umi_wifi_irq", &irq, sizeof(irq)); return irq; }
+		if (strcmp(name, "wifi_scan") == 0) return umi_wifi_normal_session() ? 0 : 1;
+		if (strcmp(name, "wifi_station") == 0) return umi_wifi_normal_session() ? 1 : 0;
+		if (strcmp(name, "wifi_ba") == 0 || strcmp(name, "wifi_wide") == 0 || strcmp(name, "wifi_quiet") == 0) return 1;
+		if (strcmp(name, "wifi_he") == 0 || strcmp(name, "wifi_mimo") == 0 || strcmp(name, "wifi_ht_ampdu") == 0) {
+			uint32_t v = strcmp(name, "wifi_ht_ampdu") == 0 ? 3 : 1;
+			(void)PE_parse_boot_argn(name, &v, sizeof(v));
+			return v;
+		}
+	}
 	return darwin_wifi_option(name);
 }
 
@@ -287,7 +339,14 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
+	if (umi_wifi_is_board()) return umi_wifi_radio_boot();
 	return darwin_wifi_dsp_is_up() ? 0 : ENXIO;
+}
+
+void
+lx_os_rproc_shutdown(void)
+{
+	if (umi_wifi_is_board()) umi_wifi_radio_reset();
 }
 
 int
@@ -641,3 +700,6 @@ darwin_lx_prepare(void)
 {
 	return lx_prepare();
 }
+
+/* ---- QCA6390 on PCIe0/MHI (board's wifi { } radio-model = 1) ---- */
+#include "lx_qca6390.inc"

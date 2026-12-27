@@ -68,6 +68,7 @@
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {
+		wifi-stream = <0x1c01 0x0>;
 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
 		ipa-stream = <0x5c0 0x0>;       // for mobile data: the IPA's (the iommus of ipa_smmu_ap), and its
 		ipa-uc-stream = <0x5c2 0x0>;    // microcontroller's (of ipa_smmu_uc)

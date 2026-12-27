@@ -129,7 +129,7 @@ fi
 DRIVER="core hal qmi ce hw fw htc wmi mac reg peer dp dp_rx dp_tx hal_rx hal_tx dbring p2p"
 export IPHONEOS_DEPLOYMENT_TARGET=16.5
 CC="clang -target arm64-apple-darwin"
-LD=$XNUDEPS/host/bin/ld64
+LD=${LD:-$XNUDEPS/host/bin/ld64}
 CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fno-strict-aliasing
 	-funsigned-char -nostdinc -std=gnu17 -O2 -g -w
 	-D__FreeBSD__=15 -D_KERNEL -DKLD_MODULE -DHAVE_KERNEL_OPTION_HEADERS -include opt_global.h

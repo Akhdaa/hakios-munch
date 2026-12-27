@@ -710,6 +710,39 @@ join_kinds_not_built(void)
 }
 
 /* what the card says it can do: WPA2 among it, and neither protected management frames (52) nor SAE (75), not done */
+/* Darwin 26/27 ASSOCIATE (20): 656 bytes with 32-bit mode/auth_lower/auth_upper (+4 byte shift for later fields) */
+static void
+join_656(void)
+{
+	struct apple80211_assoc_26 assoc;
+	unsigned before = joins;
+
+	memset(&assoc, 0, sizeof(assoc));
+	assoc.version = 1;
+	assoc.mode = 1;
+	assoc.auth_lower = 1;
+	assoc.auth_upper = 8;
+	assoc.ssid_length = 6;
+	memcpy(assoc.ssid, "mywifi", 6);
+	assoc.key_version = 1;
+	assoc.key_length = 12;
+	assoc.key_cipher = CIPHER_PASSPHRASE;
+	memcpy(assoc.key, "secretpass12", 12);
+	CHECK(request(true, 20, &assoc, sizeof(assoc), NULL) == 0 && joins == before + 1, "656-byte WPA2-PSK accepted");
+	CHECK(asked_join.security == DARWIN_STA_WPA2_PSK && asked_join.ssid_length == 6 &&
+	    memcmp(asked_join.ssid, "mywifi", 6) == 0 && asked_join.passphrase_length == 12 &&
+	    memcmp(asked_join.passphrase, "secretpass12", 12) == 0, "656-byte fields decoded");
+	join_by_darwin = true;
+	darwin_apple80211_event(DARWIN_STA_JOIN_DONE, 0);
+	CHECK(fake_last_event.event_code == EVENT_ASSOC_DONE && fake_last_event_length == 16 + sizeof(struct apple80211_assoc_done),
+	    "event 9 carries 0x21c-byte async assoc payload: %u bytes", fake_last_event_length);
+	{
+		struct apple80211_assoc_done done;
+		memcpy(&done, fake_last_event_data + 16, sizeof(done));
+		CHECK(done.result == 1 && done.has_result == 1, "event 9 result=%u has_result=%u", done.result, done.has_result);
+	}
+}
+
 static void
 capabilities(void)
 {
@@ -733,7 +766,7 @@ main(int argc, char **argv)
 		{ "rates_in_two_elements", rates_in_two_elements }, { "a_cut_off_element", a_cut_off_element }, { "refusals", refusals },
 		{ "power_and_state", power_and_state }, { "channels_marked", channels_marked }, { "rssi_bounds", rssi_bounds }, { "link_changes", link_changes }, { "the_most_rates", the_most_rates },
 		{ "sets_by_root_alone", sets_by_root_alone }, { "scan_asked_while_read", scan_asked_while_read },
-		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "capabilities", capabilities },
+		{ "join_not_darwins", join_not_darwins }, { "join_kinds_not_built", join_kinds_not_built }, { "join_656", join_656 }, { "capabilities", capabilities },
 	};
 
 	if (argc < 2) {

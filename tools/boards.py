@@ -378,8 +378,8 @@ def feature_needs(feature, board, soc):
     if feature == 'gpu-a660' and clocks_missing(soc, ('gcc_disp_ahb_cbcr',)):
         needs.append(f'gcc_disp_ahb_cbcr in [clocks] of {soc_file}')
     radio = board.get('wifi')
-    if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and 'dsp_memory' in radio and 'dsp_memory_size' in radio):
-        needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
+    if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and ((radio.get('radio_model') == 1 and 'early_pool_mb' in radio) or ('dsp_memory' in radio and 'dsp_memory_size' in radio))):
+        needs.append('early_pool_mb in [wifi] of the board file' if (isinstance(radio, dict) and radio.get('radio_model') == 1) else 'dsp_memory and dsp_memory_size in [wifi] of the board file')
     return needs
 
 
@@ -401,7 +401,7 @@ def feature_requirements(feature):
     if section:
         of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + list(TOUCH_NEEDS.get(feature, ()))
     if feature == 'wifi-wcn6750':
-        of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
+        of_board['wifi'] = ['radio_model', 'early_pool_mb'] if (isinstance(radio, dict) and radio.get('radio_model') == 1) else ['radio_model', 'dsp_memory', 'dsp_memory_size']
     return of_soc, of_board
 
 

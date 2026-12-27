@@ -1268,6 +1268,11 @@ static bool(*const steps[])(void) = {
 void
 darwin_wifi_stop(void)
 {
+	{
+		extern bool umi_wifi_is_board(void);
+		extern void umi_wifi_stop(void);
+		if (umi_wifi_is_board()) { umi_wifi_stop(); return; }
+	}
 	/*
 	 * (a radio that is still on its way up is told to go no further, and the step it is in is let end first: within
 	 * seconds -- the driver's start, which waits up to a minute for a calibration, looks at `ending` while it waits.
@@ -1456,6 +1461,11 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
  * waits until the steps are over (see darwin_adreno_init()); with wifi=1 it does not.
  */
 void
+darwin_wifi_join_file(void)
+{
+}
+
+void
 darwin_wifi_init(void)
 {
 	uint32_t failed;
@@ -1470,6 +1480,10 @@ darwin_wifi_init(void)
 	if (last_step == 0 && on != 1) {
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
 		return;
+	}
+	{
+		extern bool umi_wifi_init(void);
+		if (umi_wifi_init()) return;
 	}
 	if (!darwin_board_has(DARWIN_HAS_WIFI_WCN6750)) {
 		if (last_step != 0 && PE_parse_boot_argn("wifi_lx", &back, sizeof(back)) && back) {

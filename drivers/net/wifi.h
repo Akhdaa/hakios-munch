@@ -29,6 +29,7 @@ extern bool darwin_wifi_log_kept(void);
 extern void darwin_wifi_log_show_kept(void);
 /* On the way back to the loader: no lock is taken any more, and the kernel's own log is not written. */
 extern void darwin_wifi_log_leave(void);
+extern size_t darwin_wifi_last_tell(char *out, size_t size, uint64_t *at_ns);
 
 /* ---- drivers/net/wifi.c ---- */
 
@@ -45,6 +46,10 @@ extern void darwin_wifi_pause(void);
 
 /* Memory of ours shown to the radio, and at which address it sees it. */
 extern bool darwin_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address);
+extern bool darwin_wifi_radio_map_at(uint64_t physical, uint64_t size, unsigned long long address);
+extern int darwin_wifi_umi_smmu_test(void);
+extern int darwin_wifi_umi_smmu_run(int (*action)(void *), void *context);
+extern void darwin_wifi_umi_smmu_quiesce(void);
 /* Where it writes, and what, to raise an interrupt of its, and the GIC's number of the first. */
 extern bool darwin_wifi_radio_msi(unsigned long long *address, uint32_t *data, uint32_t *first_spi);
 /* wifi_smmu=1: its stream looked for in the SMMU; and =2 without a driver: a context taken for it, and given back. */
@@ -68,6 +73,7 @@ extern const uint8_t *darwin_wifi_driver_file(const char *name, uint64_t *size);
 extern bool darwin_wifi_radio_address(uint8_t *address);
 /* The network to join: name and passphrase, the buffers' sizes in and the lengths out. */
 extern bool darwin_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length);
+extern void darwin_wifi_join_file(void);
 
 /* ---- drivers/net/wlfw.c: step 15 of wifi_step=N ---- */
 

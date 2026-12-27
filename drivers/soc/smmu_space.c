@@ -121,6 +121,7 @@ smmu_enter(struct darwin_smmu_space *space, uint64_t address, uint64_t physical,
 				const uint64_t value = physical | attributes | (level == 2 ? ENTRY_PAGE : ENTRY_BLOCK);
 
 				if (*entry != 0 && *entry != value) {
+					space->say("%s: smmu_enter: address %#llx level %u already holds %#llx (wanted %#llx)\n", space->who, address, level, *entry, value);
 					return false;
 				}
 				smmu_entry_set(entry, value);
@@ -131,6 +132,7 @@ smmu_enter(struct darwin_smmu_space *space, uint64_t address, uint64_t physical,
 			}
 			table = smmu_table_behind(space, entry);
 			if (table == NULL) {
+				space->say("%s: smmu_enter: no table behind level %u of %#llx (entry %#llx, tables %u)\n", space->who, level, address, *entry, space->table_count);
 				return false;
 			}
 		}
@@ -160,7 +162,17 @@ darwin_smmu_map(struct darwin_smmu_space *space, uint64_t address, uint64_t phys
 {
 	const bool entered = smmu_enter(space, address, physical, size, attributes);
 
-	return entered && (!space->on || smmu_forget(space));
+	if (!entered) {
+		LOUD(space, "%s: smmu_enter failed (%#llx -> %#llx, size %#llx, tables %u/%u)\n",
+		    space->who, physical, address, size, space->table_count, SMMU_SPACE_TABLES);
+		return false;
+	}
+	if (space->on && !smmu_forget(space)) {
+		LOUD(space, "%s: smmu_forget timed out (%#llx -> %#llx, size %#llx)\n",
+		    space->who, physical, address, size);
+		return false;
+	}
+	return true;
 }
 
 bool

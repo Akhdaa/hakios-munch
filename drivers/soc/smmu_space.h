@@ -31,7 +31,7 @@
 extern lck_mtx_t darwin_smmu_lock;
 
 #define SMMU_SPACE_STREAMS      2u
-#define SMMU_SPACE_TABLES       128u            /* the most tables of 4 KB a space has */
+#define SMMU_SPACE_TABLES       256u            /* the most tables of 4 KB a space has */
 
 /*
  * How memory is seen by the device: a descriptor's attributes, to which its kind and its address are added. Both are Linux's

@@ -80,6 +80,30 @@ darwin_wifi_driver_file(const char *name, uint64_t *size)
 	const char *last = strrchr(name, '/'), *found;
 
 	last = last == NULL ? name : last + 1;
+	/* QCA6390 firmware files (radio_model 1: PCIe0 + MHI). */
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1) {
+		static const char *const amss_names[] = { "qca6390/amss20.bin", "amss20.bin", "qca6390/amss.bin", "amss.bin" };
+		static const char *const m3_names[] = { "qca6390/m3.bin", "m3.bin" };
+		static const char *const reg_names[] = { "qca6390/regdb.bin", "regdb.bin" };
+		static const char *const bd_names[] = { "qca6390/bd_l11rgl.elf", "qca6390/bd_l11r.elf", "qca6390/bdwlan.elf", "bd_l11rgl.elf", "bdwlan.elf" };
+		const char *const *list = NULL;
+		unsigned count = 0;
+		if (strcmp(last, "amss.bin") == 0 || strcmp(last, "amss20.bin") == 0) { list = amss_names; count = 4; }
+		else if (strcmp(last, "m3.bin") == 0) { list = m3_names; count = 2; }
+		else if (strcmp(last, "regdb.bin") == 0) {
+			const uint8_t *d = darwin_board()->wifi.regdb[0] ? darwin_image_file("fw", darwin_board()->wifi.regdb, size, NULL) : NULL;
+			if (d != NULL) return d;
+			list = reg_names; count = 2;
+		} else if (strcmp(last, "board.bin") == 0) {
+			const uint8_t *d = darwin_board()->wifi.board_data[0] ? darwin_image_file("fw", darwin_board()->wifi.board_data, size, NULL) : NULL;
+			if (d != NULL) return d;
+			list = bd_names; count = 5;
+		}
+		for (unsigned i = 0; i < count; i++) {
+			const uint8_t *d = darwin_image_file("fw", list[i], size, NULL);
+			if (d != NULL) return d;
+		}
+	}
 	if (strcmp(last, "board.bin") == 0 || strcmp(last, "regdb.bin") == 0) {
 		return darwin_wifi_calibration(last[0] == 'r', &found, size);
 	}
@@ -145,6 +169,48 @@ darwin_wifi_radio_address(uint8_t *address)
 	const void *given;
 	unsigned int size = 0;
 
+	/* Prefer explicit wifi_mac=, then phone's fw/wlan_mac.bin or fw/mac (never logged). */
+	{
+		static const char *const mac_files[] = { "wlan_mac.bin", "mac" };
+		if (!(PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) && text[0] != 0)) {
+			for (unsigned mf = 0; mf < 2; mf++) {
+				uint64_t fsz = 0;
+				const uint8_t *fdata = darwin_image_file("fw", mac_files[mf], &fsz, NULL);
+				if (fdata == NULL || fsz < 12) continue;
+				char buf[64];
+				size_t n = fsz < sizeof(buf) - 1 ? (size_t)fsz : sizeof(buf) - 1;
+				memcpy(buf, fdata, n);
+				buf[n] = 0;
+				const char *p = strchr(buf, '=');
+				p = p != NULL ? p + 1 : buf;
+				while (*p == ' ' || *p == '\t') p++;
+				size_t len = 0;
+				while (p[len] && p[len] != '\n' && p[len] != '\r' && p[len] != ' ' && p[len] != '\t') len++;
+				if (len == 12 && strchr(p, ':') == NULL) {
+					bool ok = true;
+					for (unsigned i = 0; i < 6; i++) {
+						int hi = p[2*i]>='0'&&p[2*i]<='9'?p[2*i]-'0':p[2*i]>='a'&&p[2*i]<='f'?p[2*i]-'a'+10:p[2*i]>='A'&&p[2*i]<='F'?p[2*i]-'A'+10:-1;
+						int lo = p[2*i+1]>='0'&&p[2*i+1]<='9'?p[2*i+1]-'0':p[2*i+1]>='a'&&p[2*i+1]<='f'?p[2*i+1]-'a'+10:p[2*i+1]>='A'&&p[2*i+1]<='F'?p[2*i+1]-'A'+10:-1;
+						if (hi < 0 || lo < 0) { ok = false; break; }
+						bytes[i] = (uint8_t)(hi << 4 | lo);
+					}
+					if (ok && address_of_a_station(bytes)) {
+						memcpy(address, bytes, ADDRESS_BYTES);
+						darwin_wifi_say("wifi: the driver asks for the radio's address: fw/%s (%llu bytes)\n", mac_files[mf], (unsigned long long)fsz);
+						return true;
+					}
+				} else if (len > 0 && len < sizeof(text)) {
+					memcpy(text, p, len);
+					text[len] = 0;
+					if (address_parse(text, bytes) && address_of_a_station(bytes)) {
+						memcpy(address, bytes, ADDRESS_BYTES);
+						darwin_wifi_say("wifi: the driver asks for the radio's address: fw/%s (%llu bytes)\n", mac_files[mf], (unsigned long long)fsz);
+						return true;
+					}
+				}
+			}
+		}
+	}
 	if (PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) && text[0] != 0) {
 		const bool good = address_parse(text, bytes) && address_of_a_station(bytes);
 

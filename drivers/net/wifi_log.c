@@ -5,6 +5,7 @@
  * if the radio does not come up. What that log is for is said with darwin_wifi_tell().
  */
 #include <kern/locks.h>
+#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <sys/systm.h>
 #include "log.h"
@@ -19,6 +20,8 @@ static bool leaving;                    /* on the way back to the loader: no loc
 static char kept[64 * 1024];            /* a ring: */
 static uint32_t kept_at;                /* ... where the next character goes */
 static bool kept_wrapped;               /* ... and all of it has been written once */
+static char last_tell_msg[200];
+static uint64_t last_tell_ns;
 
 static void
 keep(const char *line)
@@ -68,7 +71,19 @@ darwin_wifi_tell(const char *format, ...)
 	va_start(list, format);
 	length = wifi_line(true, format, list);
 	va_end(list);
+	va_start(list, format);
+	vsnprintf(last_tell_msg, sizeof(last_tell_msg), format, list);
+	va_end(list);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &last_tell_ns);
 	return length;
+}
+
+size_t
+darwin_wifi_last_tell(char *out, size_t size, uint64_t *at_ns)
+{
+	strlcpy(out, last_tell_msg, size);
+	if (at_ns != NULL) *at_ns = last_tell_ns;
+	return strlen(out);
 }
 
 bool

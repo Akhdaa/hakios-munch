@@ -17,4 +17,6 @@ int	lx_station_send(const unsigned char *frame, unsigned long length);	/* lx_802
 int	lx_station_offer(void);	/* lx_80211.c: the station given to the kernel to ask (sys/board/sta.h); 0, or an errno */
 void	lx_station_withdraw(void);	/* lx_80211.c: ... and taken back */
 
+extern int lx_os_radio_firmware_memory(unsigned type, unsigned long size, void **memory, unsigned long long *address);
+extern void lx_os_rproc_shutdown(void);
 #endif

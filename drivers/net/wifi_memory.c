@@ -143,9 +143,20 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 	if (size > RADIO_ADDRESSES_SIZE - next_address) {
 		return false;
 	}
+	/* QCA6390: its firmware regions have fixed addresses at 0xa1000000-0xa1cc0000 (lx_qca6390.inc): what does not fit below them goes above. */
+	if (darwin_board() != NULL && darwin_board()->wifi.radio_model == 1 && next_address < 0x2000000ull && next_address + size > 0x1000000ull) {
+		next_address = 0x2000000ull;
+	}
+	/* Align large regions to 2 MB so SMMU uses block entries and stays well under table limits. */
+	if (size >= (2ull << 20)) {
+		uint64_t aligned = (next_address + ((2ull << 20) - 1)) & ~((2ull << 20) - 1);
+		if (aligned <= RADIO_ADDRESSES_SIZE && size <= RADIO_ADDRESSES_SIZE - aligned) {
+			next_address = aligned;
+		}
+	}
 	*address = RADIO_ADDRESSES + next_address;
 	next_address += size;
-	if (darwin_wifi_option("wifi_smmu") != 2) {
+	if (darwin_wifi_option("wifi_smmu") != 2 && !(darwin_board() != NULL && darwin_board()->wifi.radio_model == 1)) {
 		darwin_wifi_say("wifi: THE RADIO IS NOT SHOWN the %llu KB of ours at %#llx that the driver will know as %#llx: that takes "
 		    "a context of the SMMU (wifi_smmu=2)\n", size >> 10, physical, *address);
 		return true;
@@ -153,7 +164,9 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 	lck_mtx_lock(&darwin_smmu_lock);       /* (the sound may be looking for a free context at the same time) */
 	if (!radio_space.on && !radio_space_find()) {
 		next_address -= size;              /* (the addresses given back, for a try that comes after) */
-	} else if (darwin_smmu_map(&radio_space, *address, physical, size, attributes)) {
+	} else if (!darwin_smmu_map(&radio_space, *address, physical, size, attributes)) {
+		darwin_wifi_say("wifi: darwin_smmu_map failed for %llu KB (%#llx -> %#llx)\n", size >> 10, physical, *address);
+	} else {
 		darwin_wifi_say("wifi: the radio is to see %llu KB of ours (%#llx) at %#llx\n", size >> 10, physical, *address);
 		shown = radio_space.on || radio_space_on();
 	}
@@ -209,4 +222,63 @@ darwin_wifi_memory_try(void)
 	darwin_wifi_memory_off(false);
 	darwin_wifi_say("wifi: %s\n", as_found ? "THE SMMU TOOK A CONTEXT FOR THE RADIO'S STREAM, and it has been taken back" :
 	    "THE SMMU DID NOT TAKE A CONTEXT FOR THE RADIO'S STREAM");
+}
+
+/* ---- QCA6390 (PCIe0 + MHI) fixed-IOVA and protected boot helpers ---- */
+bool
+darwin_wifi_radio_map_at(uint64_t physical, uint64_t size, unsigned long long address)
+{
+	bool ok = false;
+	if (size == 0 || (physical | size | address) & (PAGE_SIZE - 1)) return false;
+	lck_mtx_lock(&darwin_smmu_lock);
+	if (!radio_space.on && !radio_space_find())
+		darwin_wifi_say("wifi: no free SMMU context for fixed mapping at %#llx\n", address);
+	else if (darwin_smmu_map(&radio_space, address, physical, size, SMMU_MEMORY))
+		ok = radio_space.on || radio_space_on();
+	lck_mtx_unlock(&darwin_smmu_lock);
+	return ok;
+}
+
+int
+darwin_wifi_umi_smmu_test(void)
+{
+	int error = EIO;
+	if (darwin_board() == NULL || darwin_board()->wifi.radio_model != 1) return ENODEV;
+	lck_mtx_lock(&darwin_smmu_lock);
+	if (radio_space_find() && darwin_smmu_map(&radio_space, RADIO_ADDRESSES, 0, 0, SMMU_MEMORY) && radio_space_on()) {
+		error = 0;
+		darwin_smmu_off(&radio_space);
+	}
+	lck_mtx_unlock(&darwin_smmu_lock);
+	return error;
+}
+
+int
+darwin_wifi_umi_smmu_run(int (*action)(void *), void *context)
+{
+	int error = EIO;
+	if (darwin_board() == NULL || darwin_board()->wifi.radio_model != 1) return ENODEV;
+	lck_mtx_lock(&darwin_smmu_lock);
+	if (radio_space.on || radio_space.found || next_address) {
+		lck_mtx_unlock(&darwin_smmu_lock);
+		return EBUSY;
+	}
+	if (!radio_space_find() || !darwin_smmu_map(&radio_space, RADIO_ADDRESSES, 0, 0, SMMU_MEMORY) || !radio_space_on()) {
+		darwin_smmu_off(&radio_space);
+		lck_mtx_unlock(&darwin_smmu_lock);
+		return error;
+	}
+	lck_mtx_unlock(&darwin_smmu_lock);
+	error = action(context);
+	lck_mtx_lock(&darwin_smmu_lock);
+	darwin_smmu_off(&radio_space);
+	next_address = 0;
+	lck_mtx_unlock(&darwin_smmu_lock);
+	return error;
+}
+
+void
+darwin_wifi_umi_smmu_quiesce(void)
+{
+	darwin_wifi_memory_off(true);
 }

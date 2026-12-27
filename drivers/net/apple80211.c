@@ -173,6 +173,19 @@ struct apple80211_assoc {
 	uint8_t rest[0x250 - 0x88];
 };
 
+/* ASSOCIATE (20) on iOS 26/27: 656 bytes; mode, auth_lower, auth_upper are 32-bit, shifting later fields by +4 bytes */
+struct apple80211_assoc_26 {
+	uint32_t version;
+	uint32_t mode, auth_lower, auth_upper;
+	uint32_t ssid_length;
+	uint8_t ssid[32];
+	uint8_t bssid[6], unused_1[2];
+	uint32_t key_version, key_length, key_cipher;
+	uint16_t key_flags, key_index;
+	uint8_t key[64];
+	uint8_t rest[0x290 - 0x8c];
+};
+
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
 
@@ -226,6 +239,8 @@ struct apple80211_link_changed {
 
 _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
     "the association request as Darwin 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc_26) == 656 && offsetof(struct apple80211_assoc_26, key) == 0x4c,
+    "the association request as Darwin 26/27 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as Darwin 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as Darwin 16.5 has it");
@@ -265,6 +280,27 @@ struct apple80211_lqm {
 
 _Static_assert(sizeof(struct apple80211_lqm) == 0x250 && offsetof(struct apple80211_lqm, snr) == 0x0c &&
                offsetof(struct apple80211_lqm, noise) == 0x10, "the LQM event as IO80211 of 27.2 reads it");
+
+/*
+ * Async association completion (event 9, EVENT_ASSOC_DONE): IO80211's __dispatchAsyncAssocEvent of 27.2 reads
+ * 10 attempt records of 0x34 bytes (bssid[6] at +0x00), extended status at 0x210, assoc result at 0x214
+ * (1 = success -> error 0 in __errorForAssociateResult), and has_result flag at 0x218 (1: use 0x214 directly,
+ * 0: query get 21 ASSOCIATE_RESULT). Posting 0 bytes leaves __dispatchAsyncAssocEvent reading garbage past the
+ * kernel event buffer and reporting -3902 ("Unable to Join") to Settings even after a successful join.
+ */
+struct apple80211_assoc_done {
+	uint8_t attempts[10][0x34];             /* 0x000..0x207 (bssid[6] at attempts[0][0..5]) */
+	uint32_t info;                          /* 0x208 */
+	uint32_t unused_0;                      /* 0x20c */
+	uint32_t ext_status;                    /* 0x210 */
+	uint32_t result;                        /* 0x214: Apple80211 associate result (1 = success) */
+	uint32_t has_result;                    /* 0x218: 1 = result field is valid */
+};
+
+_Static_assert(sizeof(struct apple80211_assoc_done) == 0x21c &&
+               offsetof(struct apple80211_assoc_done, result) == 0x214 &&
+               offsetof(struct apple80211_assoc_done, has_result) == 0x218,
+               "the async assoc event as IO80211 of 27.2 reads it");
 
 /* the noise floor a signal is said against when the station side does not say one (ath11k's own: -95 dBm) */
 #define NOISE_FLOOR     (-95)
@@ -688,8 +724,37 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (asked == NULL || what == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	if (request->req_len >= sizeof(struct apple80211_assoc_26)) {
+		struct apple80211_assoc_26 *asked26 = kalloc_data(sizeof(*asked26), Z_WAITOK | Z_ZERO);
+		if (asked26 == NULL) {
+			error = ENOMEM;
+			goto out;
+		}
+		error = copyin(request->req_data, asked26, offsetof(struct apple80211_assoc_26, rest));
+		if (error == 0) {
+			asked->version = asked26->version;
+			asked->mode = (uint16_t)asked26->mode;
+			asked->auth_lower = (uint16_t)asked26->auth_lower;
+			asked->auth_upper = (uint16_t)asked26->auth_upper;
+			asked->ssid_length = asked26->ssid_length;
+			memcpy(asked->ssid, asked26->ssid, sizeof(asked->ssid));
+			memcpy(asked->bssid, asked26->bssid, sizeof(asked->bssid));
+			asked->key_version = asked26->key_version;
+			asked->key_length = asked26->key_length;
+			asked->key_cipher = asked26->key_cipher;
+			asked->key_flags = asked26->key_flags;
+			asked->key_index = asked26->key_index;
+			memcpy(asked->key, asked26->key, sizeof(asked->key));
+		}
+		kfree_data(asked26, sizeof(*asked26));
+		if (error != 0) {
+			goto out;
+		}
+	} else if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
 		goto out;
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
@@ -856,7 +921,7 @@ darwin_apple80211_event(enum darwin_sta_event event, int status)
 	if (said < 200) {
 		said++;
 		printf("apple80211: the station says: %s, %d\n", event == DARWIN_STA_POWER ? "power" : event == DARWIN_STA_SCAN_DONE ?
-		    "a scan is over" : event == DARWIN_STA_JOIN_DONE ? "a join is over" : "the link", status);
+		    "a scan is over" : event == DARWIN_STA_JOIN_DONE ? "a join is over" : event == DARWIN_STA_QUALITY ? "quality" : "the link", status);
 	}
 	switch (event) {
 	case DARWIN_STA_POWER:
@@ -868,7 +933,7 @@ darwin_apple80211_event(enum darwin_sta_event event, int status)
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
-	case DARWIN_STA_JOIN_DONE:
+	case DARWIN_STA_JOIN_DONE: {
 		/*
 		 * Only the end of a join Darwin asked for is its outcome: one the kernel asked for itself (its own network, as
 		 * the radio comes on, after it was lost, or after Darwin's join failed) would be taken for that of Darwin's,
@@ -877,11 +942,29 @@ darwin_apple80211_event(enum darwin_sta_event event, int status)
 		if (!darwin_sta_join_by_darwin()) {
 			break;
 		}
+		uint32_t res = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		lck_mtx_lock(&apple80211_lock);
-		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+		join_result = res;
 		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		struct apple80211_assoc_done *done = kalloc_data(sizeof(*done), Z_WAITOK | Z_ZERO);
+		if (done != NULL) {
+			struct darwin_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+			if (state != NULL) {
+				darwin_sta_state(state);
+				if (status == 0) {
+					memcpy(done->attempts[0], state->bss.bssid, 6);
+				}
+				kfree_data(state, sizeof(*state));
+			}
+			done->result = res;
+			done->has_result = 1;
+			post(EVENT_ASSOC_DONE, done, sizeof(*done));
+			kfree_data(done, sizeof(*done));
+		} else {
+			post(EVENT_ASSOC_DONE, NULL, 0);
+		}
 		break;
+	}
 	case DARWIN_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
