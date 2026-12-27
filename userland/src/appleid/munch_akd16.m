@@ -247,9 +247,17 @@ static void hook_apc_erase_comp(id self, SEL cmd, void(^comp)(BOOL, NSError *)) 
  * Ensures X-MMe-Client-Info, X-Mme-Device-Id, X-Apple-I-SRL-NO, and X-Apple-I-MD-LU
  * match the identity provisioned by munch_anisetted instead of iPhone10,3 / iOS 16.5,
  * preventing GSA HTTP 433 / -29004 environment mismatch and -22410 failures. */
+static BOOL ak_want_mac_client_info(void) {
+    FILE *f = fopen("/private/var/nabu_auth/gsa_mac_ci", "r");
+    if (!f) return NO;
+    int ch = fgetc(f);
+    fclose(f);
+    return ch == '1';
+}
+
 static void apply_gsa_identity_headers(NSMutableURLRequest *req, NSDictionary *h) {
     if (!req || !h) return;
-    for (NSString *k in @[@"X-MMe-Client-Info", @"X-Mme-Device-Id", @"X-Apple-I-SRL-NO", @"X-Apple-I-MD-LU"]) {
+    for (NSString *k in @[@"X-Mme-Device-Id", @"X-Apple-I-SRL-NO", @"X-Apple-I-MD-LU"]) {
         NSString *v = h[k];
         if ([v isKindOfClass:NSString.class] && v.length > 0) {
             [req setValue:v forHTTPHeaderField:k];
@@ -259,6 +267,12 @@ static void apply_gsa_identity_headers(NSMutableURLRequest *req, NSDictionary *h
     if ([did isKindOfClass:NSString.class] && did.length > 0) {
         [req setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
     }
+    if (ak_want_mac_client_info()) {
+        NSString *ci = h[@"X-Munch-GSA-Client-Info"] ?: h[@"X-MMe-Client-Info"];
+        if ([ci isKindOfClass:NSString.class] && ci.length > 0) {
+            [req setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+        }
+    }
 }
 
 static void hook_req_add_anisette(NSMutableURLRequest *self, SEL cmd) {
@@ -266,6 +280,7 @@ static void hook_req_add_anisette(NSMutableURLRequest *self, SEL cmd) {
     NSError *e = nil;
     NSDictionary *h = local_headers(&e);
     for (NSString *k in h) {
+        if ([k hasPrefix:@"X-Munch-"]) continue;
         if ([h[k] isKindOfClass:NSString.class] && [h[k] length] > 0) {
             [self setValue:h[k] forHTTPHeaderField:k];
         }
@@ -299,6 +314,47 @@ static void hook_req_add_prov_udid(NSMutableURLRequest *self, SEL cmd) {
     if (orig_req_add_prov_udid) orig_req_add_prov_udid(self, cmd);
     NSError *e = nil;
     apply_gsa_identity_headers(self, local_headers(&e));
+}
+
+static void (*orig_req_add_lu)(id, SEL);
+static void hook_req_add_lu(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_req_add_lu) orig_req_add_lu(self, cmd);
+    NSError *e = nil;
+    apply_gsa_identity_headers(self, local_headers(&e));
+}
+
+static void ak_align_srl_request(NSMutableURLRequest *req) {
+    if (![req isKindOfClass:NSMutableURLRequest.class]) return;
+    NSError *e = nil;
+    NSDictionary *h = local_headers(&e);
+    for (NSString *k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"]) {
+        if ([h[k] isKindOfClass:NSString.class] && [h[k] length] > 0) {
+            [req setValue:h[k] forHTTPHeaderField:k];
+        }
+    }
+    apply_gsa_identity_headers(req, h);
+}
+
+static void (*orig_ak_srl_sign)(id, SEL, NSMutableURLRequest *);
+static void hook_ak_srl_sign(id self, SEL cmd, NSMutableURLRequest *req) {
+    if (orig_ak_srl_sign) orig_ak_srl_sign(self, cmd, req);
+    ak_align_srl_request(req);
+}
+
+static void (*orig_ak_srl_common)(id, SEL, NSMutableURLRequest *);
+static void hook_ak_srl_common(id self, SEL cmd, NSMutableURLRequest *req) {
+    if (orig_ak_srl_common) orig_ak_srl_common(self, cmd, req);
+    ak_align_srl_request(req);
+}
+
+static void (*orig_ak_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *));
+static void hook_ak_srl_sign_comp(id self, SEL cmd, NSMutableURLRequest *req, void (^completion)(BOOL, NSError *)) {
+    if (!orig_ak_srl_sign_comp) { if (completion) completion(YES, nil); return; }
+    void (^cb)(BOOL, NSError *) = completion ? [completion copy] : nil;
+    orig_ak_srl_sign_comp(self, cmd, req, ^(BOOL ok, NSError *err) {
+        if (ok) ak_align_srl_request(req);
+        if (cb) cb(ok, err);
+    });
 }
 
 static void (*orig_req_add_attest)(id, SEL);
@@ -359,15 +415,15 @@ static id hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clien
         t_in_aias_hook++;
         NSError *e = nil;
         NSDictionary *h = local_headers(&e);
-        NSString *gsaCi = h[@"X-MMe-Client-Info"];
+        NSString *gsaCi = h[@"X-Munch-GSA-Client-Info"] ?: h[@"X-MMe-Client-Info"];
         NSString *gsaDevId = h[@"X-Mme-Device-Id"];
-        if ([gsaCi isKindOfClass:NSString.class] && gsaCi.length > 0 &&
-            [gsaDevId isKindOfClass:NSString.class] && gsaDevId.length > 0) {
-            effClientInfo = gsaCi;
+        BOOL useMacCi = ak_want_mac_client_info() && [gsaCi isKindOfClass:NSString.class] && gsaCi.length > 0;
+        if ([gsaDevId isKindOfClass:NSString.class] && gsaDevId.length > 0) {
+            if (useMacCi) effClientInfo = gsaCi;
             NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:NSDictionary.class]
                 ? [(NSDictionary *)additionalHeaders mutableCopy]
                 : [NSMutableDictionary dictionaryWithCapacity:8];
-            ak_dict_set_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
+            if (useMacCi) ak_dict_set_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
             ak_dict_set_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
             if (ak_dict_get_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id") != nil) {
                 ak_dict_set_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
@@ -389,7 +445,7 @@ static id hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clien
                     NSMutableDictionary *mData = [dd mutableCopy];
                     NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
                     ak_dict_set_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
-                    if (ak_dict_get_ci(mCpd, @"X-MMe-Client-Info") != nil) {
+                    if (useMacCi && ak_dict_get_ci(mCpd, @"X-MMe-Client-Info") != nil) {
                         ak_dict_set_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
                     }
                     if (ak_dict_get_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id") != nil) {
@@ -413,7 +469,7 @@ static id hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clien
                     effData = [mData copy];
                 }
             }
-            os_log(OS_LOG_DEFAULT, "NABU AKD16 aias-aligned has_cpd=%{public}d did_len=%{public}lu ci_len=%{public}lu", hasCpd, (unsigned long)gsaDevId.length, (unsigned long)gsaCi.length);
+            os_log(OS_LOG_DEFAULT, "NABU AKD16 aias-aligned has_cpd=%{public}d did_len=%{public}lu mac_ci=%{public}d", hasCpd, (unsigned long)gsaDevId.length, useMacCi ? 1 : 0);
         }
         t_in_aias_hook--;
     }
@@ -500,13 +556,18 @@ static void install_akd_hooks(void) {
     n += replace_method("AKAnisetteProvisioningController", "syncWithSIMData:completion:", (IMP)hook_apc_sync_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "provisionWithCompletion:", (IMP)hook_apc_prov_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "eraseWithCompletion:", (IMP)hook_apc_erase_comp, NULL);
-    /* NSMutableURLRequest (6) */
+    /* NSMutableURLRequest (7) - selectors verified against 20F66 AuthKit/akd */
     n += replace_method("NSMutableURLRequest", "ak_addAnisetteHeaders", (IMP)hook_req_add_anisette, NULL);
     n += replace_method("NSMutableURLRequest", "ak_addAttestationDataHeaders", (IMP)hook_req_add_attest, (IMP *)&orig_req_add_attest);
     n += replace_method("NSMutableURLRequest", "ak_addClientInfoHeader", (IMP)hook_req_add_client_info, (IMP *)&orig_req_add_client_info);
-    n += replace_method("NSMutableURLRequest", "ak_addSerialNumberHeader", (IMP)hook_req_add_serial, (IMP *)&orig_req_add_serial);
+    n += replace_method("NSMutableURLRequest", "ak_addDeviceSerialNumberHeader", (IMP)hook_req_add_serial, (IMP *)&orig_req_add_serial);
     n += replace_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader", (IMP)hook_req_add_udid, (IMP *)&orig_req_add_udid);
     n += replace_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader", (IMP)hook_req_add_prov_udid, (IMP *)&orig_req_add_prov_udid);
+    n += replace_method("NSMutableURLRequest", "ak_addLocalUserUUIDHashHeader", (IMP)hook_req_add_lu, (IMP *)&orig_req_add_lu);
+    /* AKAppleIDServerResourceLoadDelegate (3) - used by AKGrandSlamRequestProvider / AKAuthModeRequestProvider */
+    n += replace_method("AKAppleIDServerResourceLoadDelegate", "signRequest:", (IMP)hook_ak_srl_sign, (IMP *)&orig_ak_srl_sign);
+    n += replace_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", (IMP)hook_ak_srl_common, (IMP *)&orig_ak_srl_common);
+    n += replace_method("AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:", (IMP)hook_ak_srl_sign_comp, (IMP *)&orig_ak_srl_sign_comp);
     /* AIASSession (AppleIDAuthSupport.framework) */
     dlopen("/System/Library/PrivateFrameworks/AppleIDAuthSupport.framework/AppleIDAuthSupport", RTLD_NOW | RTLD_LOCAL);
     n += replace_method("AIASSession",
@@ -514,7 +575,7 @@ static void install_akd_hooks(void) {
         (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url);
     /* AKAppleIDPushHelperService (1) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=6 aias=%{public}d", n, orig_aias_req_with_url != NULL);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=7 aias=%{public}d mac_ci=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_mac_client_info() ? 1 : 0);
 }
 
 static void install_aias_late(void) {

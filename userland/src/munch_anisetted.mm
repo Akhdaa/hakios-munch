@@ -1748,8 +1748,8 @@ struct AnisetteState {
 			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
 			rw_ani_backoff_on_success(&gsa_backoff);
-			fprintf(stderr, "[redwood_anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
-			    blob.size(), routing_info.c_str());
+			fprintf(stderr, "[redwood_anisetted] provisioned OK (blob=%zu B, rinfo_hex=0x%llx)\n",
+			    blob.size(), strtoull(routing_info.c_str(), NULL, 10));
 			return true;
 		} catch (const std::exception &e) {
 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
@@ -1770,7 +1770,7 @@ struct AnisetteState {
 				NSDictionary *d = @{
 					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
-					@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+					@"X-Munch-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
 					@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 					@"X-Apple-I-SRL-NO": rw_safe_nsstr(hw_sn.c_str(), @""),
 					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),

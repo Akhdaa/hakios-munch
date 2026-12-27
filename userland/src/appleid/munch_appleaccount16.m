@@ -551,7 +551,20 @@ static id task_with_request(id self,SEL cmd,NSURLRequest *request,void(^completi
         ++final_callback_count;
 #endif
         final_request_diagnostic(observed.currentRequest?:request);
-        os_log(OS_LOG_DEFAULT,"NABU AA16 final-response status=%{public}ld body_bytes=%{public}lu error=%{public}ld",(long)[(NSHTTPURLResponse *)response statusCode],(unsigned long)data.length,(long)error.code);
+        long httpSt=(long)[(NSHTTPURLResponse *)response statusCode];
+        os_log(OS_LOG_DEFAULT,"NABU AA16 final-response status=%{public}ld body_bytes=%{public}lu error=%{public}ld",httpSt,(unsigned long)data.length,(long)error.code);
+        if(httpSt!=200 && data.length>0){
+            NSString *rc=[(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"x-apple-reason-code"]?:@"none";
+            os_log(OS_LOG_DEFAULT,"NABU AA16 err-reason code=%{public}s",rc.UTF8String?:"none");
+            id pl=[NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+            if([pl isKindOfClass:NSDictionary.class]){
+                NSDictionary *pd=(NSDictionary *)pl;
+                for(NSString *ek in @[@"status",@"status-message",@"ErrorID",@"description",@"title",@"message"]){
+                    id ev=pd[ek];
+                    if(ev) os_log(OS_LOG_DEFAULT,"NABU AA16 err-field key=%{public}s val=%{public}s",ek.UTF8String,[[ev description] UTF8String]?:"");
+                }
+            }
+        }
         completion(data,response,error);
     });observed=task;return task;
 }
@@ -633,19 +646,27 @@ static void nabu_dict_set_ci(NSMutableDictionary *d, NSString *name, NSString *v
     d[name] = val;
 }
 
+static BOOL nabu_want_mac_client_info(void) {
+    FILE *f = fopen("/private/var/nabu_auth/gsa_mac_ci", "r");
+    if (!f) return NO;
+    int ch = fgetc(f);
+    fclose(f);
+    return ch == '1';
+}
+
 static void nabu_align_icloud_mreq(NSMutableURLRequest *mreq, const char *tag) {
     if (!mreq || !nabu_is_icloud_host(mreq.URL.host)) return;
     NSError *err = nil;
     NSDictionary *h = local_headers(&err);
-    NSString *ci = h[@"X-MMe-Client-Info"];
+    NSString *ci = h[@"X-Munch-GSA-Client-Info"] ?: h[@"X-MMe-Client-Info"];
     NSString *did = h[@"X-Mme-Device-Id"];
     NSString *lu = h[@"X-Apple-I-MD-LU"];
     NSString *srl = h[@"X-Apple-I-SRL-NO"];
     NSString *md = h[@"X-Apple-I-MD"];
     NSString *mdm = h[@"X-Apple-I-MD-M"];
-    if (![ci isKindOfClass:NSString.class] || !ci.length ||
-        ![did isKindOfClass:NSString.class] || !did.length) return;
-    [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+    if (![did isKindOfClass:NSString.class] || !did.length) return;
+    BOOL useMacCi = nabu_want_mac_client_info() && [ci isKindOfClass:NSString.class] && ci.length > 0;
+    if (useMacCi) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
     [mreq setValue:did forHTTPHeaderField:@"X-Mme-Device-Id"];
     [mreq setValue:did forHTTPHeaderField:@"Device-UDID"];
     [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
@@ -657,8 +678,8 @@ static void nabu_align_icloud_mreq(NSMutableURLRequest *mreq, const char *tag) {
         [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
         [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
     }
-    os_log(OS_LOG_DEFAULT, "NABU AA16 aligned tag=%{public}s ci=%{public}lu did=%{public}lu srl=%{public}lu",
-           tag, (unsigned long)ci.length, (unsigned long)did.length, (unsigned long)srl.length);
+    os_log(OS_LOG_DEFAULT, "NABU AA16 aligned tag=%{public}s mac_ci=%{public}d did=%{public}lu srl=%{public}lu",
+           tag, useMacCi ? 1 : 0, (unsigned long)did.length, (unsigned long)srl.length);
 }
 
 static id (*original_aa_base_request)(id, SEL);
@@ -727,16 +748,16 @@ static void hook_get_appleid_hdrs(id self,SEL cmd,id session,NSURLSessionTask *t
         if (cont) {
             NSError *err = nil;
             NSDictionary *ah = local_headers(&err);
-            NSString *ci = ah[@"X-MMe-Client-Info"];
+            NSString *ci = ah[@"X-Munch-GSA-Client-Info"] ?: ah[@"X-MMe-Client-Info"];
             NSString *did = ah[@"X-Mme-Device-Id"];
             NSString *lu = ah[@"X-Apple-I-MD-LU"];
             NSString *srl = ah[@"X-Apple-I-SRL-NO"];
-            if ([ci isKindOfClass:NSString.class] && ci.length &&
-                [did isKindOfClass:NSString.class] && did.length) {
+            BOOL useMacCi = nabu_want_mac_client_info() && [ci isKindOfClass:NSString.class] && ci.length > 0;
+            if ([did isKindOfClass:NSString.class] && did.length) {
                 NSMutableDictionary *m = [hdrs isKindOfClass:NSDictionary.class]
                     ? [hdrs mutableCopy]
                     : [NSMutableDictionary dictionaryWithCapacity:10];
-                nabu_dict_set_ci(m, @"X-MMe-Client-Info", ci);
+                if (useMacCi) nabu_dict_set_ci(m, @"X-MMe-Client-Info", ci);
                 nabu_dict_set_ci(m, @"X-Mme-Device-Id", did);
                 nabu_dict_set_ci(m, @"Device-UDID", did);
                 nabu_dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", did);
@@ -871,7 +892,7 @@ int nabu_appleaccount16_install(void){
         if (m1) { orig_aa_add_devid = (void *)method_setImplementation(m1, (IMP)hook_aa_add_devid); ++count; }
         Method m2 = class_getInstanceMethod(rq, sel_registerName("ak_addClientInfoHeader"));
         if (m2) { orig_aa_ak_ci = (void *)method_setImplementation(m2, (IMP)hook_aa_ak_ci); ++count; }
-        Method m3 = class_getInstanceMethod(rq, sel_registerName("ak_addSerialNumberHeader"));
+        Method m3 = class_getInstanceMethod(rq, sel_registerName("ak_addDeviceSerialNumberHeader"));
         if (m3) { orig_aa_ak_srl = (void *)method_setImplementation(m3, (IMP)hook_aa_ak_srl); ++count; }
         Method m4 = class_getInstanceMethod(rq, sel_registerName("ak_addDeviceUDIDHeader"));
         if (m4) { orig_aa_ak_udid = (void *)method_setImplementation(m4, (IMP)hook_aa_ak_udid); ++count; }
@@ -897,7 +918,7 @@ int nabu_appleaccount16_install(void){
     if(enqueue){original_aa_enqueue=(void *)method_setImplementation(enqueue,(IMP)aa_enqueue_request);++count;}
     Method wire=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
     if(wire){original_get_appleid_hdrs=(void *)method_setImplementation(wire,(IMP)hook_get_appleid_hdrs);}
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=18 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=19 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){
