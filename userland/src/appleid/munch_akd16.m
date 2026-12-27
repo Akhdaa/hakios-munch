@@ -243,7 +243,20 @@ static void hook_apc_prov_comp(id self, SEL cmd, void(^comp)(BOOL, NSError *)) {
 static void hook_apc_sync_comp(id self, SEL cmd, id sim, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; answer_anisette_reset("apc_sync", comp); }
 static void hook_apc_erase_comp(id self, SEL cmd, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; answer_anisette_reset("apc_erase", comp); }
 
-/* NSMutableURLRequest ak_addAnisetteHeaders */
+/* NSMutableURLRequest ak_addAnisetteHeaders and GSA identity-header alignment.
+ * Ensures X-MMe-Client-Info, X-Mme-Device-Id, X-Apple-I-SRL-NO, and X-Apple-I-MD-LU
+ * match the identity provisioned by munch_anisetted instead of iPhone10,3 / iOS 16.5,
+ * preventing GSA HTTP 433 / -29004 environment mismatch and -22410 failures. */
+static void apply_gsa_identity_headers(NSMutableURLRequest *req, NSDictionary *h) {
+    if (!req || !h) return;
+    for (NSString *k in @[@"X-MMe-Client-Info", @"X-Mme-Device-Id", @"X-Apple-I-SRL-NO", @"X-Apple-I-MD-LU"]) {
+        NSString *v = h[k];
+        if ([v isKindOfClass:NSString.class] && v.length > 0) {
+            [req setValue:v forHTTPHeaderField:k];
+        }
+    }
+}
+
 static void hook_req_add_anisette(NSMutableURLRequest *self, SEL cmd) {
     (void)cmd;
     NSError *e = nil;
@@ -253,6 +266,28 @@ static void hook_req_add_anisette(NSMutableURLRequest *self, SEL cmd) {
             [self setValue:h[k] forHTTPHeaderField:k];
         }
     }
+    apply_gsa_identity_headers(self, h);
+}
+
+static void (*orig_req_add_client_info)(id, SEL);
+static void hook_req_add_client_info(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_req_add_client_info) orig_req_add_client_info(self, cmd);
+    NSError *e = nil;
+    apply_gsa_identity_headers(self, local_headers(&e));
+}
+
+static void (*orig_req_add_serial)(id, SEL);
+static void hook_req_add_serial(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_req_add_serial) orig_req_add_serial(self, cmd);
+    NSError *e = nil;
+    apply_gsa_identity_headers(self, local_headers(&e));
+}
+
+static void (*orig_req_add_udid)(id, SEL);
+static void hook_req_add_udid(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_req_add_udid) orig_req_add_udid(self, cmd);
+    NSError *e = nil;
+    apply_gsa_identity_headers(self, local_headers(&e));
 }
 
 /* AKAppleIDPushHelperService _publicAPSToken fast-nil guard (avoids 30s APSTokenPopulate wait) */
@@ -330,11 +365,14 @@ static void install_akd_hooks(void) {
     n += replace_method("AKAnisetteProvisioningController", "syncWithSIMData:completion:", (IMP)hook_apc_sync_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "provisionWithCompletion:", (IMP)hook_apc_prov_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "eraseWithCompletion:", (IMP)hook_apc_erase_comp, NULL);
-    /* NSMutableURLRequest (1) */
+    /* NSMutableURLRequest (4) */
     n += replace_method("NSMutableURLRequest", "ak_addAnisetteHeaders", (IMP)hook_req_add_anisette, NULL);
+    n += replace_method("NSMutableURLRequest", "ak_addClientInfoHeader", (IMP)hook_req_add_client_info, (IMP *)&orig_req_add_client_info);
+    n += replace_method("NSMutableURLRequest", "ak_addSerialNumberHeader", (IMP)hook_req_add_serial, (IMP *)&orig_req_add_serial);
+    n += replace_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader", (IMP)hook_req_add_udid, (IMP *)&orig_req_add_udid);
     /* AKAppleIDPushHelperService (1) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=3", n);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=4", n);
 }
 
 static void on_image_added(const struct mach_header *hdr, intptr_t slide) {

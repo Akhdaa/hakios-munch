@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <string.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <os/log.h>
 
@@ -312,6 +313,133 @@ static void absinthe_headers(id self,SEL cmd,id data,void(^completion)(id,NSErro
     os_log(OS_LOG_DEFAULT,"NABU AA16 hardware-signing omitted=1");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{completion(nil,nil);});
 }
+
+/* Ported from SunuWijaya/hakios-xiaomi-munch 8ee511be and 7561c780:
+ * iOS 16.5 AAURLSessionContext uses _additionalAbsintheHeadersForRequest:completion:
+ * (and newer variants use withFlowID:completion:); AKAbsintheSigner exposes
+ * signatureForURLRequest[:completionHandler:]. Sign via bridge conf or munch_nacd. */
+static void (*original_absinthe_headers_flow)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
+static int g_late_absHdrFlow = 0;
+static int g_late_akSync = 0;
+static int g_late_akAsync = 0;
+static int g_late_absReq = 0;
+
+static NSData *munch_nac_sign_any(NSData *bodyCopy) {
+    if (!bodyCopy || bodyCopy.length == 0) return nil;
+    nabu_nac_conf_t conf;
+    if (nabu_read_nac_conf(&conf)) {
+        nabu_nac_conf_t confCopy = conf;
+        NSData *sig = nabu_nac_bridge_sign(&confCopy, bodyCopy);
+        os_log(OS_LOG_DEFAULT, "NABU AA16 nac-bridge ok=%{public}d in=%{public}lu out=%{public}lu",
+               sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+        return sig;
+    }
+    NSData *sig = munch_nacd_http_sign(bodyCopy);
+    os_log(OS_LOG_DEFAULT, "NABU AA16 munch-nacd ok=%{public}d in=%{public}lu out=%{public}lu",
+           sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+    return sig;
+}
+
+static void absinthe_headers_flow(id self, SEL cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *)) {
+    (void)self; (void)cmd; (void)flowID;
+    if (!completion) return;
+    void (^cb)(NSDictionary *, NSError *) = [completion copy];
+    NSData *bodyCopy = [data isKindOfClass:NSData.class] ? [data copy] : [NSData data];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = munch_nac_sign_any(bodyCopy);
+            NSString *b64 = sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+            os_log(OS_LOG_DEFAULT, "NABU AA16 hdrflow ok=%{public}d in=%{public}lu out=%{public}lu",
+                   b64 != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+            cb(b64 ? @{@"X-MMe-Nas-Qualify": b64} : nil, nil);
+        }
+    });
+}
+
+static void absinthe_headers_request(id self, SEL cmd, id arg, void (^completion)(id, NSError *)) {
+    (void)self; (void)cmd;
+    NSData *body = [NSData data];
+    if ([arg isKindOfClass:NSURLRequest.class]) {
+        NSURLRequest *req = (NSURLRequest *)arg;
+        if (req.HTTPBody) body = [req.HTTPBody copy];
+    } else if ([arg isKindOfClass:NSData.class]) {
+        body = [(NSData *)arg copy];
+    }
+    if (!completion) return;
+    void (^cb)(id, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = munch_nac_sign_any(body);
+            NSString *b64 = sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+            os_log(OS_LOG_DEFAULT, "NABU AA16 hdrreq ok=%{public}d in=%{public}lu out=%{public}lu",
+                   b64 != nil, (unsigned long)body.length, (unsigned long)sig.length);
+            cb(b64 ? @{@"X-MMe-Nas-Qualify": b64} : nil, nil);
+        }
+    });
+}
+
+static int nabu_hook_abs_request_classes(void) {
+    SEL sel = sel_registerName("_additionalAbsintheHeadersForRequest:completion:");
+    int num = objc_getClassList(NULL, 0);
+    if (num <= 0) return 0;
+    Class *classes = (Class *)malloc((size_t)num * sizeof(Class));
+    if (!classes) return 0;
+    num = objc_getClassList(classes, num);
+    int hooked = 0;
+    for (int i = 0; i < num; i++) {
+        Class cls = classes[i];
+        if (!cls) continue;
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) continue;
+        if (method_getImplementation(m) == (IMP)absinthe_headers_request) continue;
+        method_setImplementation(m, (IMP)absinthe_headers_request);
+        os_log(OS_LOG_DEFAULT, "NABU AA16 hooked-absreq class=%{public}s", class_getName(cls));
+        ++hooked;
+    }
+    free(classes);
+    return hooked;
+}
+
+static NSString *ak_absinthe_sig_req(id self, SEL cmd, NSURLRequest *request) {
+    (void)self; (void)cmd;
+    NSData *body = ([request isKindOfClass:NSURLRequest.class] && request.HTTPBody) ? [request.HTTPBody copy] : [NSData data];
+    NSData *sig = munch_nac_sign_any(body);
+    return sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+}
+
+static void ak_absinthe_sig_req_comp(id self, SEL cmd, NSURLRequest *request, void (^completion)(NSString *, NSError *)) {
+    (void)self; (void)cmd;
+    if (!completion) return;
+    void (^cb)(NSString *, NSError *) = [completion copy];
+    NSData *bodyCopy = ([request isKindOfClass:NSURLRequest.class] && request.HTTPBody) ? [request.HTTPBody copy] : [NSData data];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = munch_nac_sign_any(bodyCopy);
+            cb(sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+        }
+    });
+}
+
+static void nabu_install_late_absinthe_hooks(void) {
+    if (!g_late_absHdrFlow) {
+        Method m = class_getInstanceMethod(objc_getClass("AAURLSessionContext"), sel_registerName("_additionalAbsintheHeadersForData:withFlowID:completion:"));
+        if (m) { original_absinthe_headers_flow = (void *)method_setImplementation(m, (IMP)absinthe_headers_flow); g_late_absHdrFlow = 1; }
+    }
+    if (!g_late_akSync) {
+        Method m = class_getInstanceMethod(objc_getClass("AKAbsintheSigner"), sel_registerName("signatureForURLRequest:"));
+        if (m) { method_setImplementation(m, (IMP)ak_absinthe_sig_req); g_late_akSync = 1; }
+    }
+    if (!g_late_akAsync) {
+        Method m = class_getInstanceMethod(objc_getClass("AKAbsintheSigner"), sel_registerName("signatureForURLRequest:completionHandler:"));
+        if (m) { method_setImplementation(m, (IMP)ak_absinthe_sig_req_comp); g_late_akAsync = 1; }
+    }
+    if (!g_late_absReq && nabu_hook_abs_request_classes() > 0) g_late_absReq = 1;
+}
+
+static void nabu_on_image_added(const struct mach_header *hdr, intptr_t slide) {
+    (void)hdr; (void)slide;
+    nabu_install_late_absinthe_hooks();
+}
 static void (*original_done)(id,SEL,id,id,id);
 static void final_request_diagnostic(NSURLRequest *request){
     NSDictionary *headers=request.allHTTPHeaderFields;
@@ -558,6 +686,13 @@ int nabu_appleaccount16_install(void){
     if(absHdr){original_absinthe_headers=(void *)method_setImplementation(absHdr,(IMP)absinthe_headers);++count;}
     Method absSign=class_getInstanceMethod(objc_getClass("AAAbsintheSigner"),sel_registerName("signatureForData:completion:"));
     if(absSign){original_absinthe_sign=(void *)method_setImplementation(absSign,(IMP)hook_absinthe_sign);++count;}
+    Method absHdrFlow=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("_additionalAbsintheHeadersForData:withFlowID:completion:"));
+    if(absHdrFlow){original_absinthe_headers_flow=(void *)method_setImplementation(absHdrFlow,(IMP)absinthe_headers_flow);g_late_absHdrFlow=1;++count;}
+    { int nreq = nabu_hook_abs_request_classes(); if (nreq > 0) { g_late_absReq = 1; count += (unsigned)nreq; } }
+    Method akSync=class_getInstanceMethod(objc_getClass("AKAbsintheSigner"),sel_registerName("signatureForURLRequest:"));
+    if(akSync){method_setImplementation(akSync,(IMP)ak_absinthe_sig_req);g_late_akSync=1;++count;}
+    Method akAsync=class_getInstanceMethod(objc_getClass("AKAbsintheSigner"),sel_registerName("signatureForURLRequest:completionHandler:"));
+    if(akAsync){method_setImplementation(akAsync,(IMP)ak_absinthe_sig_req_comp);g_late_akAsync=1;++count;}
     Method done=class_getInstanceMethod(objc_getClass("AARequest"),sel_registerName("_handleDataTaskCompletionWithData:response:error:"));
     if(done){original_done=(void *)method_setImplementation(done,(IMP)completed);++count;}
     Method login=class_getInstanceMethod(objc_getClass("AALoginAccountRequest"),sel_registerName("urlRequest"));
@@ -576,7 +711,7 @@ int nabu_appleaccount16_install(void){
     if(enqueue){original_aa_enqueue=(void *)method_setImplementation(enqueue,(IMP)aa_enqueue_request);++count;}
     Method wire=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
     if(wire){original_get_appleid_hdrs=(void *)method_setImplementation(wire,(IMP)hook_get_appleid_hdrs);}
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=15 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=16 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){
@@ -584,7 +719,7 @@ static int wants_aa_hooks(const char *p){
                  !strcmp(p,"AAUIFollowUpExtension") || !strcmp(p,"AppleIDSettings") ||
                  !strcmp(p,"AppleAccountUIService") || !strcmp(p,"AppleIDSetupUIService"));
 }
-__attribute__((constructor)) static void initialize(void){if(wants_aa_hooks(getprogname()))nabu_appleaccount16_install();}
+__attribute__((constructor)) static void initialize(void){if(wants_aa_hooks(getprogname())){nabu_appleaccount16_install();_dyld_register_func_for_add_image(nabu_on_image_added);}}
 #else
 @interface NABURequestFixture : NSURLProtocol
 @end

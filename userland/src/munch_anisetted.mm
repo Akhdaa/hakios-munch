@@ -1733,6 +1733,7 @@ struct AnisetteState {
 				NSDictionary *d = @{
 					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
+					@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
 					@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 					@"X-Apple-I-SRL-NO": rw_safe_nsstr(hw_sn.c_str(), @""),
 					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
