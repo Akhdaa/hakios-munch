@@ -713,8 +713,10 @@ static id login_request(id self,SEL cmd){
 static void (*original_get_appleid_hdrs)(id,SEL,id,id,id,void(^)(BOOL,NSDictionary *));
 static void hook_get_appleid_hdrs(id self,SEL cmd,id session,NSURLSessionTask *task,id response,void(^completion)(BOOL,NSDictionary *)){
     NSURLRequest *req=task.currentRequest?:task.originalRequest;
-    BOOL target=[req.URL.host isEqual:@"setup.icloud.com"] && [req.URL.path isEqual:@"/setup/signin/v2/login"];
-    if(!target || !completion){
+    BOOL isApple = nabu_is_icloud_host(req.URL.host);
+    BOOL isLogin = ([req.URL.host isEqual:@"setup.icloud.com"] || [req.URL.host isEqual:@"setup.icloud.com.cn"]) &&
+                   [req.URL.path isEqual:@"/setup/signin/v2/login"];
+    if(!isApple || !completion){
         if(original_get_appleid_hdrs)original_get_appleid_hdrs(self,cmd,session,task,response,completion);
         return;
     }
@@ -745,14 +747,84 @@ static void hook_get_appleid_hdrs(id self,SEL cmd,id session,NSURLSessionTask *t
                 outHdrs = [m copy];
             }
         }
-        os_log(OS_LOG_DEFAULT,"NABU AA16 wire-summary continue=%{public}d count=%{public}lu",cont?1:0,(unsigned long)outHdrs.count);
-        for(NSString *k in [outHdrs.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]){
-            NSString *v=[outHdrs[k] description]?:@"";
-            os_log(OS_LOG_DEFAULT,"NABU AA16 wire-header name=%{public}s bytes=%{public}lu",k.UTF8String,(unsigned long)v.length);
+        if (isLogin) {
+            os_log(OS_LOG_DEFAULT,"NABU AA16 wire-summary continue=%{public}d count=%{public}lu",cont?1:0,(unsigned long)outHdrs.count);
+            for(NSString *k in [outHdrs.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]){
+                NSString *v=[outHdrs[k] description]?:@"";
+                os_log(OS_LOG_DEFAULT,"NABU AA16 wire-header name=%{public}s bytes=%{public}lu",k.UTF8String,(unsigned long)v.length);
+            }
         }
         cb(cont,outHdrs);
     });
 }
+
+static void nabu_align_webview_mreq(NSMutableURLRequest *req, const char *tag) {
+    if (![req isKindOfClass:NSMutableURLRequest.class] || !nabu_is_icloud_host(req.URL.host)) return;
+    NSError *err = nil;
+    NSDictionary *h = local_headers(&err);
+    for (NSString *k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"]) {
+        if ([h[k] isKindOfClass:NSString.class] && [h[k] length] > 0) {
+            [req setValue:h[k] forHTTPHeaderField:k];
+        }
+    }
+    nabu_align_icloud_mreq(req, tag);
+}
+
+static void (*orig_aa_add_devid)(id, SEL);
+static void hook_aa_add_devid(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_add_devid) orig_aa_add_devid(self, cmd);
+    nabu_align_icloud_mreq(self, "aa_addDeviceID");
+}
+
+static void (*orig_aa_ak_ci)(id, SEL);
+static void hook_aa_ak_ci(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_ak_ci) orig_aa_ak_ci(self, cmd);
+    nabu_align_icloud_mreq(self, "ak_addClientInfo");
+}
+
+static void (*orig_aa_ak_srl)(id, SEL);
+static void hook_aa_ak_srl(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_ak_srl) orig_aa_ak_srl(self, cmd);
+    nabu_align_icloud_mreq(self, "ak_addSerial");
+}
+
+static void (*orig_aa_ak_udid)(id, SEL);
+static void hook_aa_ak_udid(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_ak_udid) orig_aa_ak_udid(self, cmd);
+    nabu_align_icloud_mreq(self, "ak_addDeviceUDID");
+}
+
+static id (*orig_aa_delegates_req)(id, SEL);
+static id hook_aa_delegates_req(id self, SEL cmd) {
+    id reqObj = orig_aa_delegates_req ? orig_aa_delegates_req(self, cmd) : nil;
+    if (![reqObj isKindOfClass:NSURLRequest.class]) return reqObj;
+    NSMutableURLRequest *mreq = [reqObj isKindOfClass:NSMutableURLRequest.class]
+        ? (NSMutableURLRequest *)reqObj
+        : [(NSURLRequest *)reqObj mutableCopy];
+    if (mreq) nabu_align_icloud_mreq(mreq, "AADelegates");
+    return mreq ?: reqObj;
+}
+
+static void (*orig_srl_sign_req)(id, SEL, NSMutableURLRequest *);
+static void hook_srl_sign_req(id self, SEL cmd, NSMutableURLRequest *req) {
+    if (orig_srl_sign_req) orig_srl_sign_req(self, cmd, req);
+    nabu_align_webview_mreq(req, "srl_sign");
+}
+
+static void (*orig_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *));
+static void hook_srl_sign_comp(id self, SEL cmd, NSMutableURLRequest *req, void (^completion)(BOOL, NSError *)) {
+    if (orig_srl_sign_comp) {
+        void (^cb)(BOOL, NSError *) = completion ? [completion copy] : nil;
+        orig_srl_sign_comp(self, cmd, req, ^(BOOL ok, NSError *err) {
+            if (ok) nabu_align_webview_mreq(req, "srl_sign_comp");
+            if (cb) cb(ok, err);
+        });
+    } else {
+        nabu_align_webview_mreq(req, "srl_sign_comp");
+        if (completion) completion(YES, nil);
+    }
+}
+
 static unsigned replace(const char *cls,const char *selector,IMP replacement){
     Method method=class_getInstanceMethod(objc_getClass(cls),sel_registerName(selector));if(!method)return 0;
     method_setImplementation(method,replacement);return 1;
@@ -791,6 +863,26 @@ int nabu_appleaccount16_install(void){
     if(aaReq){original_aa_base_request=(void *)method_setImplementation(aaReq,(IMP)aa_base_request);++count;}
     Method login=class_getInstanceMethod(objc_getClass("AALoginAccountRequest"),sel_registerName("urlRequest"));
     if(login && login!=aaReq){original_login_request=(void *)method_setImplementation(login,(IMP)login_request);++count;}
+    Method dlg=class_getInstanceMethod(objc_getClass("AALoginDelegatesRequest"),sel_registerName("urlRequest"));
+    if(dlg && dlg!=aaReq && dlg!=login){orig_aa_delegates_req=(void *)method_setImplementation(dlg,(IMP)hook_aa_delegates_req);++count;}
+    {
+        Class rq = objc_getClass("NSMutableURLRequest");
+        Method m1 = class_getInstanceMethod(rq, sel_registerName("aa_addDeviceIDHeader"));
+        if (m1) { orig_aa_add_devid = (void *)method_setImplementation(m1, (IMP)hook_aa_add_devid); ++count; }
+        Method m2 = class_getInstanceMethod(rq, sel_registerName("ak_addClientInfoHeader"));
+        if (m2) { orig_aa_ak_ci = (void *)method_setImplementation(m2, (IMP)hook_aa_ak_ci); ++count; }
+        Method m3 = class_getInstanceMethod(rq, sel_registerName("ak_addSerialNumberHeader"));
+        if (m3) { orig_aa_ak_srl = (void *)method_setImplementation(m3, (IMP)hook_aa_ak_srl); ++count; }
+        Method m4 = class_getInstanceMethod(rq, sel_registerName("ak_addDeviceUDIDHeader"));
+        if (m4) { orig_aa_ak_udid = (void *)method_setImplementation(m4, (IMP)hook_aa_ak_udid); ++count; }
+    }
+    {
+        Class srl = objc_getClass("AKAppleIDServerResourceLoadDelegate");
+        Method ms1 = class_getInstanceMethod(srl, sel_registerName("signRequest:"));
+        if (ms1) { orig_srl_sign_req = (void *)method_setImplementation(ms1, (IMP)hook_srl_sign_req); ++count; }
+        Method ms2 = class_getInstanceMethod(srl, sel_registerName("signRequest:withCompletionHandler:"));
+        if (ms2) { orig_srl_sign_comp = (void *)method_setImplementation(ms2, (IMP)hook_srl_sign_comp); ++count; }
+    }
     NSURLSession *session=[NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
     Method task=class_getInstanceMethod(object_getClass(session),@selector(dataTaskWithRequest:completionHandler:));
     if(task){original_task=(void *)method_setImplementation(task,(IMP)task_with_request);++count;}
@@ -805,7 +897,7 @@ int nabu_appleaccount16_install(void){
     if(enqueue){original_aa_enqueue=(void *)method_setImplementation(enqueue,(IMP)aa_enqueue_request);++count;}
     Method wire=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
     if(wire){original_get_appleid_hdrs=(void *)method_setImplementation(wire,(IMP)hook_get_appleid_hdrs);}
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=17 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=18 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){

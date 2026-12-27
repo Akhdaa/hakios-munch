@@ -290,6 +290,137 @@ static void hook_req_add_udid(NSMutableURLRequest *self, SEL cmd) {
     apply_gsa_identity_headers(self, local_headers(&e));
 }
 
+static void (*orig_req_add_prov_udid)(id, SEL);
+static void hook_req_add_prov_udid(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_req_add_prov_udid) orig_req_add_prov_udid(self, cmd);
+    NSError *e = nil;
+    apply_gsa_identity_headers(self, local_headers(&e));
+}
+
+static void (*orig_req_add_attest)(id, SEL);
+static void hook_req_add_attest(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_req_add_attest) orig_req_add_attest(self, cmd);
+    NSError *e = nil;
+    NSDictionary *h = local_headers(&e);
+    for (NSString *k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"]) {
+        if ([h[k] isKindOfClass:NSString.class] && [h[k] length] > 0) {
+            [self setValue:h[k] forHTTPHeaderField:k];
+        }
+    }
+    apply_gsa_identity_headers(self, h);
+}
+
+/* AIASSession (AppleIDAuthSupport.framework): align GSA GsService2 headers + nested
+ * Request.cpd dictionary to munch_anisetted's provisioned identity (ported from
+ * tiann/iauth auth_compat.mm). Prevents GSA -29004 / -22410 mismatch on AKSRPRequest. */
+static id ak_dict_get_ci(NSDictionary *d, NSString *name) {
+    if (![d isKindOfClass:NSDictionary.class] || !name.length) return nil;
+    for (NSString *k in d) {
+        if ([k isKindOfClass:NSString.class] && [k caseInsensitiveCompare:name] == NSOrderedSame) {
+            return d[k];
+        }
+    }
+    return nil;
+}
+
+static void ak_dict_set_ci(NSMutableDictionary *d, NSString *name, id val) {
+    if (!d || !name.length || !val) return;
+    for (NSString *k in [d.allKeys copy]) {
+        if ([k isKindOfClass:NSString.class] && [k caseInsensitiveCompare:name] == NSOrderedSame) {
+            [d removeObjectForKey:k];
+        }
+    }
+    d[name] = val;
+}
+
+static BOOL ak_is_gsa_url(NSURL *url) {
+    NSString *host = url.host.lowercaseString;
+    if (!host.length) return NO;
+    return [host isEqual:@"gsa.apple.com"] || [host isEqual:@"gsas.apple.com"] ||
+           [host isEqual:@"gsa.apple.com.cn"] || [host isEqual:@"gsas.apple.com.cn"] ||
+           [host hasPrefix:@"gsa"] || [host hasSuffix:@".apple.com"];
+}
+
+static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
+static _Thread_local int t_in_aias_hook = 0;
+
+static id hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
+                                     id proxiedClientInfo, id companionClientInfo,
+                                     id teamId, id clientId, id additionalHeaders) {
+    id effData = data;
+    id effClientInfo = clientInfo;
+    id effAddHdrs = additionalHeaders;
+
+    if (t_in_aias_hook == 0 && [url isKindOfClass:NSURL.class] && ak_is_gsa_url((NSURL *)url)) {
+        t_in_aias_hook++;
+        NSError *e = nil;
+        NSDictionary *h = local_headers(&e);
+        NSString *gsaCi = h[@"X-MMe-Client-Info"];
+        NSString *gsaDevId = h[@"X-Mme-Device-Id"];
+        if ([gsaCi isKindOfClass:NSString.class] && gsaCi.length > 0 &&
+            [gsaDevId isKindOfClass:NSString.class] && gsaDevId.length > 0) {
+            effClientInfo = gsaCi;
+            NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:NSDictionary.class]
+                ? [(NSDictionary *)additionalHeaders mutableCopy]
+                : [NSMutableDictionary dictionaryWithCapacity:8];
+            ak_dict_set_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
+            ak_dict_set_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
+            if (ak_dict_get_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id") != nil) {
+                ak_dict_set_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+            }
+            for (NSString *k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO"]) {
+                id v = h[k];
+                if ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) {
+                    ak_dict_set_ci(mHdrs, k, v);
+                }
+            }
+            effAddHdrs = [mHdrs copy];
+
+            int hasCpd = 0;
+            if ([data isKindOfClass:NSDictionary.class]) {
+                NSDictionary *dd = (NSDictionary *)data;
+                id cpdObj = dd[@"cpd"];
+                if ([cpdObj isKindOfClass:NSDictionary.class]) {
+                    hasCpd = 1;
+                    NSMutableDictionary *mData = [dd mutableCopy];
+                    NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
+                    ak_dict_set_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
+                    if (ak_dict_get_ci(mCpd, @"X-MMe-Client-Info") != nil) {
+                        ak_dict_set_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
+                    }
+                    if (ak_dict_get_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id") != nil) {
+                        ak_dict_set_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+                    }
+                    id srlVal = h[@"X-Apple-I-SRL-NO"];
+                    if ([srlVal isKindOfClass:NSString.class] && [(NSString *)srlVal length] > 0 &&
+                        ak_dict_get_ci(mCpd, @"X-Apple-I-SRL-NO") != nil) {
+                        ak_dict_set_ci(mCpd, @"X-Apple-I-SRL-NO", srlVal);
+                    }
+                    for (NSString *k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"]) {
+                        id v = h[k];
+                        if (![v isKindOfClass:NSString.class] || [(NSString *)v length] == 0) continue;
+                        if ([k isEqual:@"X-Apple-I-MD-RINFO"] && [ak_dict_get_ci(mCpd, k) isKindOfClass:NSNumber.class]) {
+                            ak_dict_set_ci(mCpd, k, @(strtoull([(NSString *)v UTF8String], NULL, 10)));
+                        } else {
+                            ak_dict_set_ci(mCpd, k, v);
+                        }
+                    }
+                    mData[@"cpd"] = [mCpd copy];
+                    effData = [mData copy];
+                }
+            }
+            os_log(OS_LOG_DEFAULT, "NABU AKD16 aias-aligned has_cpd=%{public}d", hasCpd);
+        }
+        t_in_aias_hook--;
+    }
+
+    return orig_aias_req_with_url
+        ? orig_aias_req_with_url(self, cmd, url, effData, effClientInfo,
+                                 proxiedClientInfo, companionClientInfo,
+                                 teamId, clientId, effAddHdrs)
+        : nil;
+}
+
 /* AKAppleIDPushHelperService _publicAPSToken fast-nil guard (avoids 30s APSTokenPopulate wait) */
 static NSData *(*orig_public_aps_token)(id, SEL);
 static _Thread_local int in_aps_probe = 0;
@@ -365,19 +496,36 @@ static void install_akd_hooks(void) {
     n += replace_method("AKAnisetteProvisioningController", "syncWithSIMData:completion:", (IMP)hook_apc_sync_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "provisionWithCompletion:", (IMP)hook_apc_prov_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "eraseWithCompletion:", (IMP)hook_apc_erase_comp, NULL);
-    /* NSMutableURLRequest (4) */
+    /* NSMutableURLRequest (6) */
     n += replace_method("NSMutableURLRequest", "ak_addAnisetteHeaders", (IMP)hook_req_add_anisette, NULL);
+    n += replace_method("NSMutableURLRequest", "ak_addAttestationDataHeaders", (IMP)hook_req_add_attest, (IMP *)&orig_req_add_attest);
     n += replace_method("NSMutableURLRequest", "ak_addClientInfoHeader", (IMP)hook_req_add_client_info, (IMP *)&orig_req_add_client_info);
     n += replace_method("NSMutableURLRequest", "ak_addSerialNumberHeader", (IMP)hook_req_add_serial, (IMP *)&orig_req_add_serial);
     n += replace_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader", (IMP)hook_req_add_udid, (IMP *)&orig_req_add_udid);
+    n += replace_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader", (IMP)hook_req_add_prov_udid, (IMP *)&orig_req_add_prov_udid);
+    /* AIASSession (AppleIDAuthSupport.framework) */
+    dlopen("/System/Library/PrivateFrameworks/AppleIDAuthSupport.framework/AppleIDAuthSupport", RTLD_NOW | RTLD_LOCAL);
+    n += replace_method("AIASSession",
+        "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
+        (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url);
     /* AKAppleIDPushHelperService (1) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=4", n);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=5 aias=%{public}d", n, orig_aias_req_with_url != NULL);
+}
+
+static void install_aias_late(void) {
+    if (orig_aias_req_with_url != NULL) return;
+    if (replace_method("AIASSession",
+        "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
+        (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url)) {
+        os_log(OS_LOG_DEFAULT, "NABU AKD16 late-hook aias=1");
+    }
 }
 
 static void on_image_added(const struct mach_header *hdr, intptr_t slide) {
     (void)hdr; (void)slide;
     install_akd_hooks();
+    install_aias_late();
 }
 
 __attribute__((constructor)) static void initialize(void) {
