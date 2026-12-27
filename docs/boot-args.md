@@ -194,7 +194,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 |---|---|---|
 | `lang` | (unset) | Seed RAM preferences before launchd (e.g. zh-Hans, zh-Hant). |
 | `logsave` | 1 | 0 disables capturing the console into RAM-backed /private/var/log/hakios. |
-| `logsave_rotate` | 16 | Rotate logs at N MiB and compress closed segments (0: one file per boot). |
+| `logsave_rotate` | 4 | Rotate logs at N MiB and compress closed segments (0: one file per boot). |
 | `loader_return_wall` | 0 | 1 counts loader_return_after on CNTVCT_EL0 so sleep still counts toward the deadline. |
 | `lsd_hrn` | 1 | 0 leaves +[LSHRNSupport deviceConfiguredForHRN] unpatched. |
 | `mad_eap` | 0 | 1 makes the 802.1X client's MobileActivation query return unavailable immediately. |
