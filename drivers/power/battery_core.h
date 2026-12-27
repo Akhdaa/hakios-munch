@@ -225,4 +225,19 @@ bat_time_minutes(const struct bat_time *t, int charge_uah, int full_uah)
 	return minutes > BAT_TIME_MOST_MINUTES ? BAT_TIME_UNKNOWN : (int)minutes;
 }
 
+/*
+ * Low-battery guard (battery_stop=N): trips after 3 consecutive valid readings
+ * at or below stop_percent while discharging (current_ma < 0).
+ */
+static inline bool
+bat_stop_tripped(unsigned *strikes, uint32_t stop_percent, int soc_percent, int current_ma)
+{
+	if (stop_percent != 0 && soc_percent >= 0 && (uint32_t)soc_percent <= stop_percent && current_ma < 0) {
+		(*strikes)++;
+	} else {
+		*strikes = 0;
+	}
+	return *strikes >= 3;
+}
+
 #endif /* DARWIN_BATTERY_CORE_H */

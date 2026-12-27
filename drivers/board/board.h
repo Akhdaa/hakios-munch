@@ -72,6 +72,7 @@ enum {
 	                                         * as redwood has it (drivers/bluetooth/bt_wcn6750.c, drivers/bluetooth/bt_host.c) */
 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (drivers/input/synaptics.c) */
+	DARWIN_HAS_BATTERY_BQ27Z561 = 1u << 26, /* TI bq27z561 I2C fuel gauge and optional read-only PMIC charger telemetry (drivers/power/battery.c) */
 };
 
 /* how the panel's light is set (drivers/video/backlight.c) */
@@ -253,6 +254,14 @@ struct darwin_board {
 		uint16_t peripheral;            /* its RTC_RW block: the seconds counter and its control register */
 		const char *name;               /* for the log: "the PMK8350's RTC" */
 	} rtc;
+
+	/* the fuel gauge on I2C and optional read-only PMIC charger telemetry (board: battery { }) */
+	struct {
+		uint8_t sda, scl;               /* I2C bus pins on the SoC */
+		uint8_t address;                /* 7-bit I2C address (bq27z561: 0x55) */
+		uint16_t charger_usbin;         /* optional PMIC USBIN PPID (e.g. 0x213), 0 if none */
+		uint16_t charger_chgr;          /* optional PMIC CHGR PPID (e.g. 0x210), 0 if none */
+	} battery;
 
 	/* the vibration motor's chip (board: haptic { }): which of the SoC's pins it is on, and this motor's calibration */
 	struct {

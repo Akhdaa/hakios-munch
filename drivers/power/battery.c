@@ -54,6 +54,7 @@ static volatile struct loader_battery *shared_battery;
 static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
 static int battery_temperature_c = -273, battery_present, battery_charger_present;
 static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
+static uint32_t battery_stop_percent;
 static uint64_t battery_updates, battery_failures;
 
 SYSCTL_NODE(_kern, OID_AUTO, darwin, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "the values Darwin' drivers keep");
@@ -497,6 +498,211 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+
+#ifndef DARWIN_BATTERY_HOST_TEST
+#include "mmio.h"
+#include "spmi.h"
+
+static vm_offset_t bq_tlmm;
+#define DARWIN_TLMM             bq_tlmm
+#include "tlmm.h"
+#include "i2c_gpio.h"
+
+#define BQ_REG_TEMPERATURE      0x06
+#define BQ_REG_VOLTAGE          0x08
+#define BQ_REG_STATUS           0x0a
+#define BQ_REG_CURRENT          0x0c
+#define BQ_REG_REMAINING        0x10
+#define BQ_REG_FULL             0x12
+#define BQ_REG_CYCLES           0x2a
+#define BQ_REG_SOC              0x2c
+#define BQ_REG_DESIGN           0x3c
+#define BQ_STATUS_DISCHARGING   (1u << 6)
+#define BQ_STATUS_FULL          (1u << 5)
+
+#define PMIC_USBIN_PLUGIN       (1u << 4)
+#define PMIC_PORT_SDP           (1u << 0)
+#define PMIC_PORT_CDP           (1u << 2)
+#define PMIC_PORT_DCP           (1u << 3)
+#define PMIC_PORT_QC2           (1u << 5)
+#define PMIC_PORT_QC3           (1u << 6)
+#define PMIC_CHARGER_TRICKLE    1
+#define PMIC_CHARGER_TAPER      4
+#define PMIC_CHARGER_TERMINATED 5
+
+static bool
+bq_read_word(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint16_t *value)
+{
+	bool ok;
+
+	i2c_gpio_start(bus);
+	ok = i2c_gpio_write(bus, (uint8_t)(addr << 1)) && i2c_gpio_write(bus, reg);
+	if (ok) {
+		i2c_gpio_start(bus);
+		ok = i2c_gpio_write(bus, (uint8_t)(addr << 1 | 1));
+		if (ok) {
+			uint8_t low = i2c_gpio_read(bus, true);
+			uint8_t high = i2c_gpio_read(bus, false);
+
+			*value = (uint16_t)((unsigned)high << 8 | low);
+		}
+	}
+	i2c_gpio_stop(bus);
+	return ok;
+}
+
+/* Read-only SMBus word snapshot of the bq27z561; never writes a data byte to the gauge. */
+static bool
+bq27z561_sample(struct i2c_gpio *bus, uint8_t addr, uint16_t values[9])
+{
+	static const uint8_t regs[9] = {
+		BQ_REG_SOC, BQ_REG_VOLTAGE, BQ_REG_CURRENT, BQ_REG_TEMPERATURE, BQ_REG_STATUS,
+		BQ_REG_REMAINING, BQ_REG_FULL, BQ_REG_DESIGN, BQ_REG_CYCLES
+	};
+	bool ok = true;
+
+	i2c_gpio_take(bus);
+	if (!i2c_gpio_level(bus->sda) || !i2c_gpio_level(bus->scl)) {
+		i2c_gpio_line(bus->sda, true);
+		i2c_gpio_line(bus->scl, true);
+		for (int i = 0; i < 9 && !i2c_gpio_level(bus->sda); i++) {
+			i2c_gpio_line(bus->scl, false);
+			i2c_gpio_half_bit();
+			i2c_gpio_line(bus->scl, true);
+			i2c_gpio_half_bit();
+		}
+		i2c_gpio_stop(bus);
+	}
+	for (unsigned i = 0; i < 9 && ok; i++) {
+		ok = bq_read_word(bus, addr, regs[i], &values[i]);
+		if (!ok) {
+			ok = bq_read_word(bus, addr, regs[i], &values[i]);
+		}
+	}
+	i2c_gpio_give_back(bus);
+	return ok;
+}
+
+/* Read-only PMIC charger telemetry through the SPMI arbiter; never writes a PMIC register. */
+static bool
+pmic_charger_read(uint16_t usbin_id, uint16_t chgr_id, uint8_t *input_status, uint8_t *port_kind, uint8_t *charger_state)
+{
+	static struct darwin_spmi arb;
+	static bool tried, usable;
+	static uint32_t usbin_ch, chgr_ch;
+	bool err;
+
+	if (usbin_id == 0 || chgr_id == 0) {
+		return false;
+	}
+	if (!tried) {
+		bool found_u = false, found_c = false;
+
+		tried = true;
+		if (!darwin_spmi_map(&arb)) {
+			return false;
+		}
+		for (uint32_t n = 0; n < arb.channels; n++) {
+			uint16_t id = (uint16_t)SPMI_ID_OF(darwin_spmi_channel_map(&arb, n));
+
+			if (id == usbin_id && (!found_u || darwin_spmi_channel_owner(&arb, n) == arb.system)) {
+				usbin_ch = n;
+				found_u = true;
+			}
+			if (id == chgr_id && (!found_c || darwin_spmi_channel_owner(&arb, n) == arb.system)) {
+				chgr_ch = n;
+				found_c = true;
+			}
+		}
+		usable = found_u && found_c;
+	}
+	if (!usable) {
+		return false;
+	}
+	darwin_spmi_lock();
+	err = darwin_spmi_read(darwin_spmi_observer(&arb, usbin_ch), 0x10, input_status, 1) != NULL ||
+	      darwin_spmi_read(darwin_spmi_observer(&arb, usbin_ch), 0x08, port_kind, 1) != NULL ||
+	      darwin_spmi_read(darwin_spmi_observer(&arb, chgr_ch), 0x06, charger_state, 1) != NULL;
+	darwin_spmi_unlock();
+	return !err;
+}
+
+static void
+bq27z561_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	const struct darwin_board *board = darwin_board();
+	struct i2c_gpio bus = { .sda = board->battery.sda, .scl = board->battery.scl };
+	const uint8_t addr = board->battery.address;
+	const uint16_t usbin_id = board->battery.charger_usbin;
+	const uint16_t chgr_id = board->battery.charger_chgr;
+	unsigned strikes = 0;
+	uint64_t reads = 0, failures = 0;
+
+	for (unsigned tick = 0;; tick++) {
+		uint16_t v[9] = { 0 };
+		bool ok = bq27z561_sample(&bus, addr, v);
+		reads++;
+		if (!ok || v[0] > 100 || v[1] < 2500 || v[1] > 5000) {
+			failures++;
+			if (failures <= 3 || failures % 30 == 0) {
+				printf("battery: bq27z561 read failed (%llu of %llu, soc=%u mv=%u)\n",
+				    failures, reads, v[0], v[1]);
+			}
+		} else {
+			struct darwin_battery_state b;
+			int16_t current_ma = (int16_t)v[2];
+			bool discharging = (v[4] & BQ_STATUS_DISCHARGING) != 0;
+			bool full = (v[4] & BQ_STATUS_FULL) != 0;
+			uint8_t input = 0, port = 0, state = 0;
+			bool pmic = pmic_charger_read(usbin_id, chgr_id, &input, &port, &state);
+
+			memset(&b, 0, sizeof(b));
+			b.percent_hundredths = (int32_t)v[0] * 100;
+			b.voltage_uv = (int32_t)v[1] * 1000;
+			b.current_ua = (int32_t)current_ma * 1000;
+			b.temperature_hundredths = ((int32_t)v[3] - 2731) * 10;
+			b.present = 1;
+			b.charge_uah = (int32_t)v[5] * 1000;
+			b.full_uah = (int32_t)v[6] * 1000;
+			b.design_uah = (int32_t)v[7] * 1000;
+			b.cycles = (int32_t)v[8];
+			if (pmic) {
+				state &= 7;
+				b.external = (input & PMIC_USBIN_PLUGIN) != 0;
+				b.status = !b.external ? 2 :
+				    (state == PMIC_CHARGER_TERMINATED || full) ? 4 :
+				    (state >= PMIC_CHARGER_TRICKLE && state <= PMIC_CHARGER_TAPER) ? 1 : 3;
+				b.usb_type = !b.external ? 0 :
+				    (port & (PMIC_PORT_DCP | PMIC_PORT_QC2 | PMIC_PORT_QC3)) ? 2 :
+				    (port & PMIC_PORT_CDP) ? 3 :
+				    (port & PMIC_PORT_SDP) ? 1 : 5;
+				b.usb_voltage_uv = b.external ? 5000000 : 0;
+				b.usb_current_ua = !b.external ? 0 : b.usb_type == 1 ? 500000 : 1500000;
+			} else {
+				b.external = !discharging && (current_ma > 0 || full);
+				b.status = b.external ? (full ? 4 : current_ma > 0 ? 1 : 3) : 2;
+			}
+			if (tick % 30 == 0) {
+				printf("battery: bq27z561: %u%%, %u mV, %d mA, %d.%d C, status %#x (%s), %u/%u mAh (design %u), %u cycles%s\n",
+				    v[0], v[1], current_ma, b.temperature_hundredths / 100,
+				    (b.temperature_hundredths < 0 ? -b.temperature_hundredths : b.temperature_hundredths) % 100 / 10,
+				    v[4],
+				    b.status == 1 ? "charging" : b.status == 4 ? "full" : b.status == 3 ? "not charging" : "discharging",
+				    v[5], v[6], v[7], v[8], pmic ? " [pmic]" : "");
+			}
+			darwin_battery_report(&b);
+			if (bat_stop_tripped(&strikes, battery_stop_percent, (int)v[0], current_ma)) {
+				printf("battery: bq27z561: %u%% <= battery_stop=%u (%d mA discharging, 3 reads): returning to loader\n",
+				    v[0], battery_stop_percent, current_ma);
+				darwin_drivers_stop();
+				loader_return();
+			}
+		}
+		delay_for_interval(10000, NSEC_PER_MSEC);
+	}
+}
+#endif /* DARWIN_BATTERY_HOST_TEST */
+
 void
 darwin_battery_init(void)
 {
@@ -505,9 +711,31 @@ darwin_battery_init(void)
 	vm_offset_t page;
 	thread_t thread;
 
-	if (!darwin_board_has(DARWIN_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
+	/* battery_stop=N: return to the loader after 3 discharging reads at or below N percent (0: off) */
+	PE_parse_boot_argn("battery_stop", &battery_stop_percent, sizeof(battery_stop_percent));
+#ifndef DARWIN_BATTERY_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_BATTERY_BQ27Z561)) {
+		const struct darwin_board *board = darwin_board();
+
+		if (board->pins.tlmm == 0) {
+			printf("battery: bq27z561: no TLMM base in board description\n");
+			return;
+		}
+		if (board->soc != NULL && strcmp(board->soc, "sm8250") == 0) {
+			bq_tlmm = ml_io_map(0x0f500000UL, TLMM_SIZE);
+		} else {
+			bq_tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
+		}
+		printf("battery: bq27z561 at %#x on gpio%u/%u (read-only), pmic usbin %#x chgr %#x, battery_stop=%u\n",
+		    board->battery.address, board->battery.sda, board->battery.scl,
+		    board->battery.charger_usbin, board->battery.charger_chgr, battery_stop_percent);
+		if (kernel_thread_start(bq27z561_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+		return;
+	}
+#endif
+	if (!darwin_board_has(DARWIN_HAS_BATTERY_UEFI)) return;
 	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");

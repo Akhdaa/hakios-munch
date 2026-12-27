@@ -8,7 +8,7 @@
 	soc = "sm8250";
 
 	// Empty for safe first boot (phone_first); features are enabled one by one afterwards.
-	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660", "haptic-aw86927", "torch-pm8150l", "wifi-wcn6750";
+	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660", "haptic-aw86927", "torch-pm8150l", "wifi-wcn6750", "battery-bq27z561";
 
 	// Stage 1 bring-up uses software dimming; POCO F4 uses the L11R 38_08_0a command-mode AMOLED panel
 	// (MIPI DCS 0x51, 2 bytes msb-first, 1..2047) to be enabled after the first boot.
@@ -25,6 +25,16 @@
 		reset = <130>;
 		interrupt = <129>;
 		f0-calibration = <0x3e>;
+	};
+
+	// TI bq27z561 fuel gauge on QUP2 SE16 I2C (SM8250 south tile: GPIO 48/49, addr 0x55)
+	// and read-only PM8150B charger status (SID 2 USBIN 0x1300, CHGR 0x1000).
+	battery {
+		sda = <48>;
+		scl = <49>;
+		address = <0x55>;
+		charger-usbin = <0x213>;
+		charger-chgr = <0x210>;
 	};
 
 	// PM8150L flash LED torch (SID 5 0xd300) and temp alarm (SID 4 0x2400).
@@ -98,7 +108,7 @@
 	boot {
 		fastboot-product = "munch";
 		cpus = <7>;
-		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "gpu_fair_ms=8", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=800", "th_clear=750", "th_critical=1050", "backlight=2", "fb_hz=120", "haptic=5", "torch=3", "wifi=1", "metal_procs=SystemCheck";
+		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "gpu_fair_ms=8", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=800", "th_clear=750", "th_critical=1050", "backlight=2", "fb_hz=120", "haptic=5", "torch=3", "wifi=1", "battery=1", "battery_stop=15", "metal_procs=SystemCheck";
 	};
 
 	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz, verified from device FDT & gcc-kona.c).

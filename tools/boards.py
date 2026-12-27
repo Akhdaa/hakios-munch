@@ -140,6 +140,8 @@ BOARD_SCHEMA = {
                   'byte_order': (('msb-first', 'lsb-first'), False)},
     'thermal': {'floor_mhz': ([int], False)},
     'torch': {'flash': (int, True), 'alarm': (int, True)},
+    'battery': {'sda': (int, True), 'scl': (int, True), 'address': (int, True),
+                'charger_usbin': (int, False), 'charger_chgr': (int, False)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
@@ -195,6 +197,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'torch-pm8150l': ('spmi',), 'ddr-rpmh': ('rpmh',),
+                 'battery-bq27z561': ('pins', 'spmi'),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
@@ -220,6 +223,7 @@ FEATURE_BOOTARGS = {
     'cpufreq-epss': 'cpufreq=1',
     'ddr-rpmh': 'ddr=1 looks; ddr=2 with cpufreq=1 votes',
     'battery-uefi': 'battery=1',
+    'battery-bq27z561': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
@@ -246,6 +250,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
+                          'battery-bq27z561': 'battery',
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-spi': 'touch', 'touch-synaptics': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750',
@@ -712,6 +717,16 @@ def load(problems=None):
                     problems.add(rel, f'backlight type "dcs" needs [{section}] in soc.dtsi{soft}')
             if clocks_missing(soc):
                 problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi{soft}')
+        batt = data.get('battery')
+        if batt is not None:
+            if not (0 <= batt['sda'] <= 255 and 0 <= batt['scl'] <= 255 and batt['sda'] != batt['scl']):
+                problems.add(f'{rel} [battery]', 'sda and scl are two different pins of the SoC, 0 to 255')
+            if not 0x08 <= batt['address'] <= 0x77:
+                problems.add(f'{rel} [battery]', 'address is the chip\'s 7-bit I2C address, 0x08 to 0x77 (bq27z561: 0x55)')
+            for key in ('charger_usbin', 'charger_chgr'):
+                val = batt.get(key, 0)
+                if val and (not 0 < val <= 0xfff or val & 0xff == 0):
+                    problems.add(f'{rel} [battery]', f'{key} = {val:#x}: SPMI slave << 8 | high byte of peripheral')
         motor = data.get('haptic')
         if motor is not None:
             wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt')]
@@ -1133,6 +1148,10 @@ def table_text(socs, boards):
         if clock:
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
             out.append(f'\t\t.rtc = {{ .peripheral = {clock["peripheral"]:#05x}{name} }},')
+        batt = board.get('battery')
+        if batt:
+            out.append(f'\t\t.battery = {{ .sda = {batt["sda"]}, .scl = {batt["scl"]}, .address = {batt["address"]:#04x}, '
+                       f'.charger_usbin = {batt.get("charger_usbin", 0):#05x}, .charger_chgr = {batt.get("charger_chgr", 0):#05x} }},')
         motor = board.get('haptic')
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '

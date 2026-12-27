@@ -130,6 +130,7 @@ static int said_while_reported(const char *format, ...) __attribute__((format(pr
 #define darwin_say said_while_reported
 #define memcpy copy_while_updated
 #define mach_absolute_time driver_clock
+#define DARWIN_BATTERY_HOST_TEST 1
 #include "board/battery.c"
 #undef mach_absolute_time
 #undef memcpy
@@ -1130,6 +1131,26 @@ time_asked_for_none(void)
 	CHECK(told()->charge_uah == 2500000 && s("battery_soc") == 63, "the rest as ever");
 }
 
+static void
+stop_guard(void)
+{
+	unsigned strikes = 0;
+
+	/* Disabled when stop_percent == 0 */
+	CHECK(!bat_stop_tripped(&strikes, 0, 5, -500) && strikes == 0, "disabled when 0");
+	/* Trips only on 3rd consecutive discharging reading <= threshold */
+	CHECK(!bat_stop_tripped(&strikes, 15, 15, -200) && strikes == 1, "strike 1");
+	CHECK(!bat_stop_tripped(&strikes, 15, 14, -100) && strikes == 2, "strike 2");
+	/* Charging resets strikes */
+	CHECK(!bat_stop_tripped(&strikes, 15, 14, 100) && strikes == 0, "charging resets");
+	CHECK(!bat_stop_tripped(&strikes, 15, 14, -100) && strikes == 1, "strike 1 again");
+	/* Above threshold resets strikes */
+	CHECK(!bat_stop_tripped(&strikes, 15, 16, -100) && strikes == 0, "above threshold resets");
+	CHECK(!bat_stop_tripped(&strikes, 15, 12, -300) && strikes == 1, "trip 1");
+	CHECK(!bat_stop_tripped(&strikes, 15, 11, -300) && strikes == 2, "trip 2");
+	CHECK(bat_stop_tripped(&strikes, 15, 10, -300) && strikes == 3, "trip 3");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1149,6 +1170,7 @@ main(int argc, char **argv)
 		{ "time_arithmetic", time_arithmetic }, { "time_to_empty", time_to_empty }, { "time_to_full", time_to_full },
 		{ "time_not_said", time_not_said }, { "time_without_a_charge", time_without_a_charge },
 		{ "time_asked_for_none", time_asked_for_none },
+		{ "stop_guard", stop_guard },
 	};
 
 	if (argc < 2) {
