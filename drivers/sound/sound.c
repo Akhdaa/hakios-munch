@@ -190,9 +190,45 @@ static struct {
 static uint32_t found_cfg[TDM_PINS], found_io[TDM_PINS];
 static bool pins_taken;
 
+static inline bool
+sound_is_tfa(void)
+{
+	return darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874);
+}
+
+static uint32_t tfa_i2s_bits = 32;
+static uint32_t tfa_port_rate = 96000;
+#define TFA_PORT_TERT_MI2S_RX   0x1004
+#define TFA_CLOCK_TERT_MI2S     0x104
+#define AFE_PARAM_ID_I2S_CONFIG 0x0001020du
+struct afe_i2s {
+	uint32_t version;
+	uint16_t bits, lines, stereo, word_select;
+	uint32_t rate;
+	uint16_t data_format, reserved;
+} __attribute__((packed));
+
 static void
 pins_on(void)
 {
+	if (sound_is_tfa()) {
+		static const struct { unsigned pin; uint32_t fn; const char *what; } mi2s[TDM_PINS] = {
+			{ 133, 1, "bit clock" }, { 135, 1, "word select" },
+			{ 134, 1, "data 0" },    { 137, 3, "data 1" },
+		};
+		for (unsigned i = 0; i < TDM_PINS; i++) {
+			tdm_pins[i].pin = mi2s[i].pin;
+			snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", mi2s[i].pin, mi2s[i].what);
+			found_cfg[i] = get(&tlmm, tdm_pins[i].name, GPIO_CFG(mi2s[i].pin));
+			found_io[i] = get(&tlmm, tdm_pins[i].name, GPIO_IO(mi2s[i].pin));
+		}
+		pins_taken = true;
+		for (unsigned i = 0; i < TDM_PINS; i++) {
+			put(&tlmm, tdm_pins[i].name, GPIO_IO(mi2s[i].pin), 0);
+			put(&tlmm, tdm_pins[i].name, GPIO_CFG(mi2s[i].pin), CFG_8MA | (mi2s[i].fn << 2));
+		}
+		return;
+	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		tdm_pins[i].pin = darwin_board()->speaker.sound_pin[i];
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
@@ -400,6 +436,11 @@ static bool clock_on, group_on, port_on;
 static bool
 afe_clock(bool on)
 {
+	if (sound_is_tfa()) {
+		struct afe_clock_set clock = { 1, TFA_CLOCK_TERT_MI2S, tfa_port_rate * 2 * tfa_i2s_bits, 1, 0, on };
+		return afe_service_param(on ? "the MI2S bit clock, on" : "the MI2S bit clock, off", AFE_MODULE_CLOCK_SET,
+		           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+	}
 	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
 
 	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
@@ -421,8 +462,32 @@ afe_on(void)
 	};
 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	uint16_t start[2] = { PORT, 0 };
+	uint16_t start[2] = { sound_is_tfa() ? TFA_PORT_TERT_MI2S_RX : PORT, 0 };
 
+	if (sound_is_tfa()) {
+		struct afe_i2s i2s = { 1, (uint16_t)tfa_i2s_bits, 2, 1, 1, tfa_port_rate, 0, 0 };
+		uint8_t packet[16 + sizeof(struct afe_param) + sizeof(i2s)];
+		struct afe_param *p = (struct afe_param *)(packet + 16);
+
+		announce("the DSP is asked for the TERT_MI2S_RX bit clock, port 0x1004 and start (AFE)");
+		clock_on = afe_clock(true);
+		if (!clock_on) {
+			return false;
+		}
+		bzero(packet, sizeof(packet));
+		*(uint16_t *)packet = TFA_PORT_TERT_MI2S_RX;
+		*(uint16_t *)(packet + 2) = (uint16_t)(sizeof(*p) + sizeof(i2s));
+		p->module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+		p->param = AFE_PARAM_ID_I2S_CONFIG;
+		p->size = sizeof(i2s);
+		memcpy(packet + 16 + sizeof(*p), &i2s, sizeof(i2s));
+		if (!command("the port 0x1004: I2S 2ch on SD1", APR_SVC_AFE, 0, AFE_PORT_CMD_SET_PARAM_V2,
+		    packet, sizeof(packet), 0, NULL)) {
+			return false;
+		}
+		port_on = command("the port 0x1004, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+		return port_on;
+	}
 	say("sound: the amplifiers' TDM interface: %u (speaker { } tdm), its port %#x in group %#x (with %#x), its bit clock %#x\n", TDM,
 	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
 	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
@@ -450,7 +515,7 @@ afe_on(void)
 static void
 afe_off(void)
 {
-	uint16_t stop[2] = { PORT, 0 };
+	uint16_t stop[2] = { sound_is_tfa() ? TFA_PORT_TERT_MI2S_RX : PORT, 0 };
 	struct afe_group_enable disable = { GROUP, 0 };
 
 	if (port_on) {
@@ -656,7 +721,9 @@ stream_on(void)
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint8_t map[8];
-	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, PORT, 0xffff, ADM_TOPOLOGY_NONE, 2, ADM_BITS, RATE,
+	} __attribute__((packed)) open = { 0, ADM_PATH_PLAYBACK, sound_is_tfa() ? TFA_PORT_TERT_MI2S_RX : PORT, 0xffff,
+		                           ADM_TOPOLOGY_NONE, 2, sound_is_tfa() ? (uint16_t)(tfa_i2s_bits == 16 ? 16 : 24) : ADM_BITS,
+		                           sound_is_tfa() ? tfa_port_rate : RATE,
 		                           { PCM_CHANNEL_FL, PCM_CHANNEL_FR } };
 	struct {
 		uint32_t matrix, sessions;
@@ -686,7 +753,7 @@ stream_on(void)
 	mapped = true;
 	map_handle = answer.words[0];
 	say("sound: our %u KB at %#llx are the DSP's handle %#x\n", BUFFER_BYTES / 1024, buffer_address, map_handle);
-	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, PORT,
+	if (!command("a device path to the port: playback, no processing, 2 channels of 24 bits at 48 kHz", APR_SVC_ADM, sound_is_tfa() ? TFA_PORT_TERT_MI2S_RX : PORT,
 	    ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), ADM_CMDRSP_DEVICE_OPEN_V5, &answer)) {
 		return false;
 	}
@@ -964,6 +1031,9 @@ period_fill_darwin(unsigned period)
 	fed_frames += kept;
 	dropped_frames += n - kept;
 	silent_frames += PERIOD_FRAMES - kept;
+	if (sound_is_tfa()) {
+		darwin_speaker_scale(samples, PERIOD_FRAMES);
+	}
 	if (kept != 0 && darwin_audio_recording_fed()) {
 		darwin_audio_record_fed(samples, kept);
 	}
@@ -1256,7 +1326,8 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
 	if (level >= 3) {
-		if (!darwin_firmware_read(&acf, darwin_board()->adsp.firmware, "aw882xx_acf.bin", ACF_MOST)) {
+		const char *amp_file = sound_is_tfa() ? "tfa98xx.cnt" : "aw882xx_acf.bin";
+		if (!darwin_firmware_read(&acf, darwin_board()->adsp.firmware, amp_file, ACF_MOST)) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
 			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
 			goto out;
@@ -1360,11 +1431,17 @@ darwin_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261)) {
-		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261) && !darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-tfa9874\"\n");
 		level = 0;
 		return;
+	}
+	if (sound_is_tfa()) {
+		PE_parse_boot_argn("sound_bits", &tfa_i2s_bits, sizeof(tfa_i2s_bits));
+		PE_parse_boot_argn("sound_rate", &tfa_port_rate, sizeof(tfa_port_rate));
+		darwin_speaker_slots(tfa_i2s_bits);
+		say("sound: TERT_MI2S_RX %u Hz, 2x%u-bit slots, bit clock %u Hz\n",
+		    tfa_port_rate, tfa_i2s_bits, tfa_port_rate * 2 * tfa_i2s_bits);
 	}
 	if (darwin_board()->pins.tlmm == 0 || darwin_board()->smmu.apps == 0) {
 		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");
@@ -1376,7 +1453,9 @@ darwin_sound_dsp_up(void)
 		level = 4;
 	}
 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
-	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+	if (!PE_parse_boot_argn("sound_below", &below, sizeof(below)) && sound_is_tfa()) {
+		below = 96;     /* 12 dB under full scale for TFA9874 */
+	}
 	if (below > DARWIN_AUDIO_BELOW_MOST) {
 		/*
 		 * Further under than the amplifiers go is as far as they go. Not left as it was: sound=4 adds Darwin's own

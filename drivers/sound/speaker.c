@@ -686,9 +686,41 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+#include "tfa9874.inc"
+
+void
+darwin_speaker_slots(uint32_t bits)
+{
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		tfa9874_slots(bits);
+	}
+#else
+	(void)bits;
+#endif
+}
+
+void
+darwin_speaker_scale(int16_t *frames, uint32_t count)
+{
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		tfa9874_scale(frames, count);
+	}
+#else
+	(void)frames;
+	(void)count;
+#endif
+}
+
 bool
 darwin_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		return tfa9874_prepare(acf, size);
+	}
+#endif
 	if (!darwin_board_has(DARWIN_HAS_SPEAKER_AW88261) || darwin_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
 		return false;
@@ -787,6 +819,11 @@ darwin_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 darwin_speaker_start(void)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		return tfa9874_start();
+	}
+#endif
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -867,6 +904,11 @@ darwin_speaker_start(void)
 bool
 darwin_speaker_volume(uint32_t below, uint32_t step_ms)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		return tfa9874_volume(below, step_ms);
+	}
+#endif
 	uint16_t status;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -922,6 +964,11 @@ darwin_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 darwin_speaker_healthy(void)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		return tfa9874_healthy();
+	}
+#endif
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -966,6 +1013,12 @@ monitor_row(const struct amplifier *a, bool temperature, int value, int before)
 uint32_t
 darwin_speaker_monitor(bool tell)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		(void)tell;
+		return 0;
+	}
+#endif
 	uint32_t wanted = 0;
 
 	for (unsigned i = 0; i < 2; i++) {
@@ -1012,6 +1065,12 @@ darwin_speaker_monitor(bool tell)
 void
 darwin_speaker_stop(void)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		tfa9874_stop();
+		return;
+	}
+#endif
 	if (broken) {
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
@@ -1048,6 +1107,12 @@ darwin_speaker_stop(void)
 void
 darwin_speaker_quiesce(void)
 {
+#ifndef DARWIN_SPEAKER_HOST_TEST
+	if (darwin_board_has(DARWIN_HAS_SPEAKER_TFA9874)) {
+		tfa9874_quiesce();
+		return;
+	}
+#endif
 	bool any = false, interrupted;
 	struct i2c_gpio as_found;
 

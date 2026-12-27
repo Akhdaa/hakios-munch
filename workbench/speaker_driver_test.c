@@ -108,6 +108,7 @@ void darwin_speaker_quiesce(void);
 #define put speaker_put
 #include "board/board.c"
 #include "board/soc.c"
+#define DARWIN_SPEAKER_HOST_TEST 1
 #include "board/speaker.c"
 #undef get
 #undef put

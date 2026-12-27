@@ -209,6 +209,8 @@ bool darwin_speaker_healthy(void) { return speakers_play; }
 void darwin_speaker_stop(void) { speaker_stops++; }
 void darwin_speaker_quiesce(void) { }
 uint32_t darwin_speaker_monitor(bool tell __unused) { return 0; }
+void darwin_speaker_slots(uint32_t bits __unused) { }
+void darwin_speaker_scale(int16_t *frames __unused, uint32_t count __unused) { }
 void darwin_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
 static volatile uint32_t guard_attenuation;

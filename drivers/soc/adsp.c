@@ -1105,7 +1105,9 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr.peer, services);
 		darwin_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, drivers/sound/sound.c) */
 		darwin_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, drivers/sound/mic.c) */
-		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
+		if (!darwin_board_has(DARWIN_HAS_BATTERY_BQ27Z561)) {
+			battmgr_start();        /* (how the battery is, from the DSP; battmgr=0: not asked) */
+		}
 		darwin_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: drivers/soc/fastrpc.c) */
 		darwin_ssc_dsp_up(&qrtr.ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: drivers/sensors/ssc.c) */
 	} else {

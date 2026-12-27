@@ -73,6 +73,7 @@ enum {
 	DARWIN_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	DARWIN_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* a Synaptics TCM touch screen on SPI, wired as touch { } says (drivers/input/synaptics.c) */
 	DARWIN_HAS_BATTERY_BQ27Z561 = 1u << 26, /* TI bq27z561 I2C fuel gauge and optional read-only PMIC charger telemetry (drivers/power/battery.c) */
+	DARWIN_HAS_SPEAKER_TFA9874  = 1u << 27, /* two NXP TFA9874 amplifiers on I2C + TERT_MI2S_RX (drivers/sound/speaker.c, drivers/sound/sound.c) */
 };
 
 /* how the panel's light is set (drivers/video/backlight.c) */

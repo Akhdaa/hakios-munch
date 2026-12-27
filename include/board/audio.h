@@ -33,6 +33,8 @@ void darwin_speaker_stop(void);        /* faded out, muted, powered down, in And
 void darwin_speaker_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
 /* the amplifiers' own temperature and battery voltage read (every second while they play): the reduction they call for */
 uint32_t darwin_speaker_monitor(bool tell);
+void darwin_speaker_slots(uint32_t bits);
+void darwin_speaker_scale(int16_t *frames, uint32_t count);
 
 /*
  * The speakers' guard (drivers/sound/guard.c): what the samples go through in the feeder on their
