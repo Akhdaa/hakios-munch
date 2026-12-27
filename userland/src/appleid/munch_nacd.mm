@@ -54,6 +54,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <utility>
@@ -387,9 +388,37 @@ struct SyntheticIdentity {
     return true;
   }
 
+  static bool try_load_from_bootargs(SyntheticIdentity& out_id) {
+    char args[4096];
+    size_t len = sizeof(args) - 1;
+    memset(args, 0, sizeof(args));
+    if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return false;
+    const char* p = strstr(args, "munch_id=");
+    while (p != NULL && p != args && p[-1] != ' ' && p[-1] != '\t') {
+      p = strstr(p + 1, "munch_id=");
+    }
+    if (!p) return false;
+    p += 9;
+    if (strlen(p) < 36 + 1 + 40 || p[36] != ':') return false;
+    std::string devStr(p, 36);
+    std::string hwLower(p + 37, 40);
+    for (char& c : hwLower) {
+      if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    derive_from_seed(devStr, hwLower + ":" + devStr + ":nac-arm64-v1", out_id);
+    out_id.from_identity_json = true;
+    return true;
+  }
+
   static SyntheticIdentity load_from_state_dir(const std::string& state_dir) {
     SyntheticIdentity id;
     const std::string path = state_dir + "/identity.json";
+    if (try_load_from_state_dir(state_dir, id)) return id;
+    if (try_load_from_bootargs(id)) {
+      logf("INIT   loaded NAC identity from boot-args munch_id (sn=%s)", id.hw_sn.c_str());
+      return id;
+    }
     // Retry briefly in case munch_anisetted is still writing identity.json at boot.
     for (int attempt = 0; attempt < 5; ++attempt) {
       if (try_load_from_state_dir(state_dir, id)) return id;

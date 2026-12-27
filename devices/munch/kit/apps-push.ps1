@@ -14,7 +14,7 @@ function New-AppsPush {
 }
 
 function Hide-KitBootSecrets([string]$Text) {
-    $Text -replace '(?i)(?<!\S)(apps_token|wifi_mac)=\S*', '$1=<hidden>' -replace ' {2,}', ' '
+    $Text -replace '(?i)(?<!\S)(apps_token|wifi_mac|munch_id)=\S*', '$1=<hidden>' -replace ' {2,}', ' '
 }
 
 # settings.txt (made by assemble, changed later with settings.bat): boot-args put on the kernel's line at every start,
@@ -33,7 +33,7 @@ function Read-KitSettings([string]$Root) {
                 continue
             }
             $key = ($word -split '=', 2)[0]
-            if ($key -match '^(?:epoch|apps_token|apps_url|wifi_mac|dsu_\w+|ufs(?:_\w+)?|root_apfs|var_store|var_hfs(?:_new)?|rd|munch_passcode)$') {
+            if ($key -match '^(?:epoch|apps_token|apps_url|wifi_mac|munch_id|dsu_\w+|ufs(?:_\w+)?|root_apfs|var_store|var_hfs(?:_new)?|rd|munch_passcode)$') {
                 Write-Host "settings.txt: $key is set by the launcher itself: not used" -ForegroundColor Yellow
                 continue
             }
@@ -42,6 +42,35 @@ function Read-KitSettings([string]$Root) {
         }
     }
     return ,$out.ToArray()
+}
+
+# Local per-package synthetic Apple ID / NAC identity (never shared or committed): kept in ios-munch/identity.json
+# and passed as munch_id=<uuid>:<40-hex> so munch_anisetted and munch_nacd share the same identity across RAM boots.
+function Read-OrCreate-KitIdentity([string]$Root, [switch]$NoCreate) {
+    $file = Join-Path $Root 'identity.json'
+    $uuidRe = '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+    $hexRe = '^[0-9A-Fa-f]{40}$'
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        try {
+            $obj = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+            $devId = [string]$obj.device_id
+            $hwHex = ([string]$obj.hardware_hex).ToLowerInvariant()
+            if ($devId -match $uuidRe -and $hwHex -match $hexRe) {
+                return "munch_id=$($devId.ToUpperInvariant()):$hwHex"
+            }
+        } catch { }
+        if ($NoCreate) { return $null }
+    } elseif ($NoCreate) {
+        return $null
+    }
+    $devId = [Guid]::NewGuid().ToString().ToUpperInvariant()
+    $bytes = New-Object byte[] 20
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $hwHex = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    $json = "{`"device_id`":`"$devId`",`"hardware_hex`":`"$hwHex`"}`n"
+    [IO.File]::WriteAllText($file, $json, [Text.UTF8Encoding]::new($false))
+    return "munch_id=${devId}:$hwHex"
 }
 
 function Update-KitPayload {

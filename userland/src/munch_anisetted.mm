@@ -48,7 +48,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1407,11 +1409,45 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
  * Persistent Clean-Room ADI State Manager
  * ============================================================================ */
 
+static bool read_bootarg_munch_id(std::string &out_dev_id, apple_auth::HardwareId &out_hw) {
+	char args[4096];
+	size_t len = sizeof(args) - 1;
+	memset(args, 0, sizeof(args));
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) return false;
+	const char *p = strstr(args, "munch_id=");
+	while (p != NULL && p != args && p[-1] != ' ' && p[-1] != '\t') {
+		p = strstr(p + 1, "munch_id=");
+	}
+	if (!p) return false;
+	p += 9;
+	if (strlen(p) < 36 + 1 + 40) return false;
+	if (p[36] != ':') return false;
+	std::string dev(p, 36);
+	std::string hw_hex(p + 37, 40);
+	apple_auth::HardwareId parsed{};
+	if (!hex_to_bytes(hw_hex.c_str(), parsed.data(), parsed.size())) return false;
+	out_dev_id = std::move(dev);
+	out_hw = parsed;
+	return true;
+}
+
+static std::string derive_serial_number(const apple_auth::HardwareId &hw, const std::string &dev_id) {
+	std::string seed = bytes_to_hex(hw.data(), hw.size(), false) + ":" + dev_id + ":nac-arm64-v1";
+	uint8_t d[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256(seed.data(), (CC_LONG)seed.size(), d);
+	static const char kAlpha[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+	char ser[11];
+	for (int i = 0; i < 10; i++) ser[i] = kAlpha[d[16 + i] & 31u];
+	ser[10] = '\0';
+	return ser;
+}
+
 struct AnisetteState {
 	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 	std::string state_dir = RW_ANI_DEFAULT_STATE_DIR;
 	apple_auth::HardwareId hw{};
 	std::string device_id;
+	std::string hw_sn;
 	std::string local_user_hash;
 	std::string store_guid;
 	std::string routing_info = RW_ANI_DEFAULT_RINFO;
@@ -1425,6 +1461,7 @@ struct AnisetteState {
 	rw_ani_backoff_t store_backoff = { 0u, 0LL };
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
+	std::string identity_path(void) const { return state_dir + "/identity.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
 	std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
 	std::string md_prof_path(uint64_t dsid) const {
@@ -1444,20 +1481,51 @@ struct AnisetteState {
 		}
 	}
 
+	bool save_identity_locked(void) const {
+		if (device_id.empty()) return false;
+		NSDictionary *d = @{
+			@"device_id": rw_safe_nsstr(device_id.c_str(), @""),
+			@"hardware_hex": rw_safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
+			@"serial_number": rw_safe_nsstr(hw_sn.c_str(), @""),
+		};
+		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+		if (!json.length) return false;
+		return atomic_write_file(identity_path(), json.bytes, json.length, 0644);
+	}
+
 	void ensure_identity_locked(void) {
 		if (device_id.empty() || local_user_hash.empty()) {
-			arc4random_buf(hw.data(), hw.size());
-			uint8_t lu_raw[32];
-			arc4random_buf(lu_raw, sizeof(lu_raw));
-			local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
-			device_id = [[[NSUUID UUID] UUIDString] UTF8String];
-			routing_info = RW_ANI_DEFAULT_RINFO;
+			std::string boot_dev;
+			apple_auth::HardwareId boot_hw{};
+			if (read_bootarg_munch_id(boot_dev, boot_hw)) {
+				hw = boot_hw;
+				device_id = boot_dev;
+				std::string base = bytes_to_hex(hw.data(), hw.size(), false) + ":" + device_id;
+				std::string lu_seed = base + ":lu-v1";
+				uint8_t lu_raw[CC_SHA256_DIGEST_LENGTH];
+				CC_SHA256(lu_seed.data(), (CC_LONG)lu_seed.size(), lu_raw);
+				local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+				std::string g_seed = base + ":guid-v1";
+				uint8_t g_raw[CC_SHA256_DIGEST_LENGTH];
+				CC_SHA256(g_seed.data(), (CC_LONG)g_seed.size(), g_raw);
+				store_guid = bytes_to_hex(g_raw, 6, true);
+				routing_info = RW_ANI_DEFAULT_RINFO;
+			} else {
+				arc4random_buf(hw.data(), hw.size());
+				uint8_t lu_raw[32];
+				arc4random_buf(lu_raw, sizeof(lu_raw));
+				local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+				device_id = [[[NSUUID UUID] UUIDString] UTF8String];
+				routing_info = RW_ANI_DEFAULT_RINFO;
+			}
 		}
 		if (store_guid.empty()) {
 			uint8_t g_raw[6];
 			arc4random_buf(g_raw, sizeof(g_raw));
 			store_guid = bytes_to_hex(g_raw, sizeof(g_raw), true);
 		}
+		hw_sn = derive_serial_number(hw, device_id);
+		(void)save_identity_locked();
 	}
 
 	bool save_meta_locked(void) const {
@@ -1494,6 +1562,7 @@ struct AnisetteState {
 		if (!hex_to_bytes(hwHex.UTF8String, parsed_hw.data(), parsed_hw.size())) return;
 		hw = parsed_hw;
 		device_id = devId.UTF8String;
+		hw_sn = derive_serial_number(hw, device_id);
 		local_user_hash = lu.UTF8String;
 		if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
 			store_guid = sg.UTF8String;
@@ -1664,6 +1733,8 @@ struct AnisetteState {
 				NSDictionary *d = @{
 					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
+					@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
+					@"X-Apple-I-SRL-NO": rw_safe_nsstr(hw_sn.c_str(), @""),
 					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
 					@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
 					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
@@ -3240,6 +3311,10 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		pthread_mutex_lock(&g_state.mu);
 		g_state.load_from_disk_locked();
+		(void)mkdir(g_state.state_dir.c_str(), 0700);
+		(void)chmod(g_state.state_dir.c_str(), 0700);
+		g_state.ensure_identity_locked();
+		(void)g_state.save_meta_locked();
 		pthread_mutex_unlock(&g_state.mu);
 	}
 

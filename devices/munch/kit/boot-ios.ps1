@@ -16,6 +16,8 @@ if (!$Check -and !$Persist -and !$UpdateDsu -and !$Archive -and !$Storage) {
     $kitApps = New-AppsPush -Root $PSScriptRoot
     $kitSettings = Read-KitSettings $PSScriptRoot
     if ($kitSettings.Count) { Write-Host "Settings (settings.txt): $($kitSettings -join ' ')" }
+    $kitIdentity = Read-OrCreate-KitIdentity -Root $PSScriptRoot -NoCreate:$DryRun
+    if ($kitIdentity) { $kitSettings = @($kitSettings) + @($kitIdentity) }
     if (!$DryRun) {
         # This boot's session token, for fetch-phone-log.ps1 (alioth 6753306); the next start replaces it.
         Set-Content -LiteralPath (Join-Path $PSScriptRoot 'session-token.txt') -Value $kitApps.Token -Encoding ascii
