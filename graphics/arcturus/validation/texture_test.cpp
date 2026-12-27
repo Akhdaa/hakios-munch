@@ -84,7 +84,7 @@ TEST(texture_pitch_is_mesas_layout_rule) {
     CHECK(formatInfo(PixelFormat::kRGBA8UnormSrgb)->srgb && !formatInfo(PixelFormat::kRGBA8Unorm)->srgb);
     CHECK(formatInfo(PixelFormat::kBGRA8Unorm)->swap == a6xx::WXYZ && formatInfo(PixelFormat::kRGBA8Unorm)->swap == a6xx::WZYX);
     // a format outside them is nobody's
-    CHECK(formatInfo(PixelFormat(93)) == nullptr);   // RGB9E5Float
+    CHECK(formatInfo(PixelFormat(999)) == nullptr);  // unserved format
     // the integer ones, each its FMT and class: what tex_copy's lanes measured on the phone (probe 7g) rests on these
     CHECK(formatInfo(PixelFormat::kR8Uint)->fmt6 == a6xx::FMT6_8_UINT && formatInfo(PixelFormat::kR8Uint)->element == kElemUint);
     CHECK(formatInfo(PixelFormat::kRG16Sint)->fmt6 == a6xx::FMT6_16_16_SINT && formatInfo(PixelFormat::kRG16Sint)->element == kElemInt);
@@ -157,8 +157,8 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
         }
     }
     d = TextureDesc{};
-    d.format = PixelFormat(93);
-    CHECK(has(refusedMake(r, d), "pixel format 93: not one of the formats served"));
+    d.format = PixelFormat(999);
+    CHECK(has(refusedMake(r, d), "pixel format 999: not one of the formats served"));
     d = TextureDesc{};
     d.width = 0;
     CHECK(has(refusedMake(r, d), "a texture of 0 x 1: each side is 1 to 32767"));
@@ -894,7 +894,8 @@ TEST(a_texture_view_names_a_level_or_a_slice_of_its_parents_memory) {
     if (prefix != nullptr) CHECK_EQ(prefix->levelAddress(1), mip->levelAddress(1));
     CHECK(Texture::view(mip, PixelFormat::kRG8Unorm, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
     CHECK(has(why, "as many bytes a pixel"));
-    CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why) == nullptr);
+    CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why) != nullptr);
+    CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::kCube, 0, 1, 0, 1, &why) == nullptr);
     CHECK(has(why, "served are"));
     CHECK(Texture::view(mip, PixelFormat::kRGBA8Unorm, TextureType::k2D, 3, 2, 0, 1, &why) == nullptr);
     CHECK(has(why, "outside the texture"));
@@ -964,12 +965,12 @@ TEST(a_textures_plan_is_the_memory_make_gives_it) {
         CHECK_EQ(pitch, t->bytesPerRow());
     }
     // what make refuses, plan refuses in the same words
-    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(93), 4, 4, 1, 1, 1, kTextureUsageRead);
+    TextureDesc bad = shaped(TextureType::k2D, PixelFormat(999), 4, 4, 1, 1, 1, kTextureUsageRead);
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     std::string why;
     CHECK(!Texture::plan(bad, &info, &pitch, &bytes, &why));
-    CHECK(has(why, "pixel format 93: not one of the formats served"));
+    CHECK(has(why, "pixel format 999: not one of the formats served"));
 }
 
 // A 1D array a kernel writes (Resident Evil 4 asks for a 512 x 1 R16Float one with usage 3): made, and stored through
@@ -1348,4 +1349,86 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     z.format = PixelFormat::kDepth32Float;
     auto depthOnly = Texture::make(r.gpu, z, &why);
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+}
+
+TEST(rgb9e5_float_is_sampled_only_and_decodes) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    const FormatInfo* fi = formatInfo(PixelFormat::kRGB9E5Float);
+    CHECK(fi != nullptr);
+    if (fi == nullptr) return;
+    CHECK_EQ(fi->fmt6, FMT6_9_9_9_E5_FLOAT);
+    CHECK_EQ(fi->bytesPerPixel, 4u);
+    CHECK_EQ(fi->hasAlpha, false);
+    CHECK_EQ(fi->sampledOnly, true);
+
+    TextureDesc d;
+    d.format = PixelFormat::kRGB9E5Float;
+    d.width = d.height = 4;
+    d.usage = kTextureUsageRead;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    const TexConst c = t->sampledDescriptor();
+    CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_9_9_9_E5_FLOAT));
+    CHECK_EQ((c.dword[0] & 0xffe0u), 0xa880u);   // SWIZ_W = ONE (no alpha)
+
+    // Refused as render target or shader write
+    TextureDesc bad = d;
+    bad.usage = kTextureUsageRenderTarget;
+    CHECK(Texture::make(r.gpu, bad, &why) == nullptr);
+    bad.usage = kTextureUsageWrite;
+    CHECK(Texture::make(r.gpu, bad, &why) == nullptr);
+}
+
+TEST(a_multi_level_view_starting_past_level_zero_matches_its_parent) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = d.height = 64;
+    d.mipLevels = 5;
+    d.usage = kTextureUsageRead;
+    auto parent = Texture::make(r.gpu, d, &why);
+    CHECK(parent != nullptr);
+    if (parent == nullptr) return;
+
+    auto v = Texture::view(parent, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 2, 0, 1, &why);
+    CHECK(v != nullptr);
+    if (v == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(v->width(), 32u);
+    CHECK_EQ(v->height(), 32u);
+    CHECK_EQ(v->levels(), 2u);
+    CHECK_EQ(v->levelAddress(0), parent->levelAddress(1));
+    CHECK_EQ(v->levelAddress(1), parent->levelAddress(2));
+    const TexConst s = v->sampledDescriptor();
+    CHECK_EQ((s.dword[0] & A6XX_TEX_CONST_0_MIPLVLS__MASK) >> A6XX_TEX_CONST_0_MIPLVLS__SHIFT, 1u);
+
+    // Replace via view level 0 and level 1, read back from parent level 1 and level 2
+    std::vector<uint8_t> lv1(32 * 32 * 4, 0x33), lv2(16 * 16 * 4, 0x77);
+    std::vector<uint8_t> got1(32 * 32 * 4, 0), got2(16 * 16 * 4, 0);
+    CHECK(v->replace(0, 0, 0, 32, 32, lv1.data(), 32 * 4, &why));
+    CHECK(v->replace(1, 0, 0, 16, 16, lv2.data(), 16 * 4, &why));
+    CHECK(parent->read(1, 0, 0, 32, 32, got1.data(), 32 * 4, &why));
+    CHECK(parent->read(2, 0, 0, 16, 16, got2.data(), 16 * 4, &why));
+    CHECK(got1 == lv1);
+    CHECK(got2 == lv2);
+
+    // Also a 3-level view reaching the tail mip (levels 1..3 of a 4-level 64x64 texture)
+    d.mipLevels = 4;
+    auto p4 = Texture::make(r.gpu, d, &why);
+    CHECK(p4 != nullptr);
+    if (p4 == nullptr) return;
+    auto v3 = Texture::view(p4, PixelFormat::kRGBA8Unorm, TextureType::k2D, 1, 3, 0, 1, &why);
+    CHECK(v3 != nullptr);
+    if (v3 != nullptr) {
+        CHECK_EQ(v3->levels(), 3u);
+        CHECK_EQ(v3->levelAddress(0), p4->levelAddress(1));
+        CHECK_EQ(v3->levelAddress(2), p4->levelAddress(3));
+    }
 }

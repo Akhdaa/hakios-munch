@@ -75,6 +75,7 @@ enum class PixelFormat : uint32_t {
     kRG32Float = 105,
     kRGBA16Float = 115,
     kRG11B10Float = 92,
+    kRGB9E5Float = 93,     // shared-exponent 9.9.9.E5 float (fd6_format_table.c:217 _T_): sampled only
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
     kRGBA32Uint = 123,
@@ -197,6 +198,8 @@ struct FormatInfo {
     // PVRTC1 at 2 or 4 bits a texel: stored as the RGBA8 it decodes to, the processor decoding a whole level when it is
     // written (decodePvrtc), since no A6xx unit reads it; 0 for every other format
     uint32_t pvrtcBpp = 0;
+    // sampled by the TP alone: no render-target or storage-image support (RGB9E5Float)
+    bool sampledOnly = false;
 };
 // PVRTC1 data of a W x H level (BPP 2 or 4) into W x H RGBA8 texels, row after row
 void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* rgba);

@@ -87,6 +87,7 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGR10_XR, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, false, kElemFloat, "BGR10_XR"},
     {PixelFormat::kBGR10_XR_sRGB, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, true, kElemFloat, "BGR10_XR_sRGB"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float", false, false, false, 1, 1, FMT6_NONE, 0, true},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kRGBA32Uint, FMT6_32_32_32_32_UINT, 16, WZYX, true, false, kElemUint, "RGBA32Uint"},
@@ -377,6 +378,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     if (info->blockW > 1 && desc.usage != kTextureUsageRead) {
         refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) + ": a compressed format is sampled alone (1), not stored or drawn into");
+        return false;
+    }
+    if (info->sampledOnly && (desc.usage & (kTextureUsageWrite | kTextureUsageRenderTarget)) != 0) {
+        refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) + ": served for shader sampling (1) alone");
         return false;
     }
     if (info->depth && desc.mipLevels != 1 && desc.samples != 1) {
@@ -883,7 +888,8 @@ a6xx::TexConst Texture::sampledDescriptor() const {
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
     a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
-                                 info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb, desc_.mipLevels, desc_.mipLevels > 1 ? buffer_->length() : 0);
+                                 info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb, desc_.mipLevels,
+                                 desc_.mipLevels > 1 ? (offset_ == 0 ? buffer_->length() : (offset_ < buffer_->length() ? buffer_->length() - offset_ : 0)) : 0);
     if (desc_.type == TextureType::k1D) {
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
     }
@@ -1373,6 +1379,27 @@ std::shared_ptr<Texture> Texture::viewOf(const std::shared_ptr<Texture>& parent,
         uint32_t pitchAlign = 0;
         while (pitchAlign < log2u(info->bytesPerPixel) && L.pitch % (64u << (pitchAlign + 1)) == 0) pitchAlign++;
         return adopt(new Texture(p.buffer_, d, info, L.pitch, p.offset_ + L.offset + uint64_t(baseSlice) * p.sliceBytes(), pitchAlign));
+    }
+    // a multi-level 2D subrange starting past level 0: valid when the tail chain from L0 has the exact linear pitches
+    // and offsets the TP computes from L0's pitch
+    if (type == TextureType::k2D && (p.type() == TextureType::k2D || layered) && baseLevel > 0 && levels > 1 && slices == 1 &&
+        !p.info().depth && !p.ubwc_) {
+        const TextureLevel L0 = p.level(baseLevel);
+        bool matches = L0.pitch == texturePitch(*info, L0.width);
+        for (uint32_t k = 0; k < levels && matches; k++) {
+            const TextureLevel pL = p.level(baseLevel + k);
+            const TextureLevel vL = textureLevel(*info, L0.width, L0.height, levels, k);
+            matches = vL.width == pL.width && vL.height == pL.height && vL.pitch == pL.pitch && vL.offset == pL.offset - L0.offset;
+        }
+        if (matches) {
+            d.width = L0.width;
+            d.height = L0.height;
+            d.mipLevels = levels;
+            d.depth = 1;
+            return adopt(new Texture(p.buffer_, d, info, L0.pitch,
+                                     p.offset_ + L0.offset + uint64_t(baseSlice) * p.sliceBytes(),
+                                     log2u(info->bytesPerPixel)));
+        }
     }
     // one layer of a one-level depth array as 2D (Resident Evil 4's shadow cascades: 32 layers of Depth32Float, each
     // drawn and then sampled on its own): a depth texture is tiled, so the linear rows the branch above gives a colour

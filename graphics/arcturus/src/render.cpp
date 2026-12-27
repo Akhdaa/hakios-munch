@@ -1088,6 +1088,9 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
             return refuse(why, "the " + n(t.width()) + " x " + n(t.height()) + " " + f.name + " texture" + of() +
                                    " was made without render-target usage (MTLTextureUsageRenderTarget, 4); a draw needs it");
         }
+        if (f.sampledOnly) {
+            return refuse(why, at() + std::string("a ") + f.name + " texture is sampled alone and cannot be a colour attachment");
+        }
         if (t.type() != TextureType::k2D && t.type() != TextureType::k2DMultisample && t.type() != TextureType::k2DArray && t.type() != TextureType::kCube &&
             t.type() != TextureType::k3D && t.type() != TextureType::kCubeArray) {
             return refuse(why, at() + "a colour attachment of texture type " + n(uint32_t(t.type())) +

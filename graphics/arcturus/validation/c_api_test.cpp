@@ -466,8 +466,8 @@ TEST(c_api_texture_replace_and_read_convert_the_stride) {
     CHECK(strstr(arcturus_engine_error(), "a cube array of 4 x 4 with 1 faces: square faces, 6 a cube") != nullptr);
     CHECK(arcturus_engine_texture_new(d, 8, 70, 4, 4, 1) == nullptr);   // past MTLTextureType
     CHECK(strstr(arcturus_engine_error(), "MTLTextureType is 0 to 7") != nullptr);
-    CHECK(arcturus_engine_texture_new(d, 2, 93, 4, 4, 1) == nullptr);   // RGB9E5Float
-    CHECK(strstr(arcturus_engine_error(), "pixel format 93: not one of the formats served") != nullptr);
+    CHECK(arcturus_engine_texture_new(d, 2, 999, 4, 4, 1) == nullptr);   // unserved format
+    CHECK(strstr(arcturus_engine_error(), "pixel format 999: not one of the formats served") != nullptr);
     CHECK(arcturus_engine_texture_new(d, 2, 70, 0, 4, 1) == nullptr);
     CHECK(strstr(arcturus_engine_error(), "each side is 1 to 32767") != nullptr);
     // the sampler: Metal's defaults encode to Gallium's words; a mode not served is NULL with the reason

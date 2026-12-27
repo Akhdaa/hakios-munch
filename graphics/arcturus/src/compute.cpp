@@ -255,7 +255,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
         // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
         // read through the same descriptor a draw uses, so every type a draw takes
-        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+        const bool storable = (tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D) &&
+                              !tex->info().sampledOnly;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +

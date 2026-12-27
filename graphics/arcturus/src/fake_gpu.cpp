@@ -64,6 +64,7 @@ uint32_t bytesPerPixel(uint32_t fmt) {
     case a6xx::FMT6_5_6_5_UNORM: return 2;
     case a6xx::FMT6_5_5_5_1_UNORM: return 2;
     case a6xx::FMT6_16_16_FLOAT: return 4;
+    case a6xx::FMT6_9_9_9_E5_FLOAT: return 4;
     case a6xx::FMT6_11_11_10_FLOAT: return 4;
     case a6xx::FMT6_10_10_10_2_UNORM: return 4;
     case a6xx::FMT6_10_10_10_2_UNORM_DEST: return 4;
@@ -131,6 +132,7 @@ uint32_t vertexElementBytes(uint32_t fmt) {
     case a6xx::FMT6_16_16_UINT: return 4;
     case a6xx::FMT6_16_16_SINT: return 4;
     case a6xx::FMT6_16_16_FLOAT: return 4;
+    case a6xx::FMT6_9_9_9_E5_FLOAT: return 4;
     case a6xx::FMT6_11_11_10_FLOAT: return 4;
     case a6xx::FMT6_10_10_10_2_UNORM: return 4;
     case a6xx::FMT6_10_10_10_2_UNORM_DEST: return 4;

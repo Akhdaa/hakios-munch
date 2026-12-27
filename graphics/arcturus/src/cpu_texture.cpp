@@ -176,7 +176,7 @@ bool codecOf(PixelFormat f, Codec* c) {
     case P::kR32Sint: *c = {kSint, 1, 32, false}; return true;
     case P::kRG32Sint: *c = {kSint, 2, 32, false}; return true;
     case P::kRGBA32Sint: *c = {kSint, 4, 32, false}; return true;
-    case P::kA8Unorm: case P::kB5G6R5Unorm: case P::kBGR5A1Unorm: case P::kRG11B10Float: case P::kRGB10A2Unorm: case P::kBGR10A2Unorm:
+    case P::kA8Unorm: case P::kB5G6R5Unorm: case P::kBGR5A1Unorm: case P::kRG11B10Float: case P::kRGB9E5Float: case P::kRGB10A2Unorm: case P::kBGR10A2Unorm:
         *c = {kOdd, 4, 0, false};
         return true;
     default: return false;
@@ -244,6 +244,14 @@ void decodeOdd(PixelFormat format, const uint8_t* data, const uint64_t* at, uint
             memcpy(&w, p, 4);
             r = smallToFloat(w & 0x7ff, 6), g = smallToFloat(w >> 11 & 0x7ff, 6), b = smallToFloat(w >> 22, 5);
             break;
+        case P::kRGB9E5Float: {
+            memcpy(&w, p, 4);
+            const float scale = ldexpf(1.0f, int((w >> 27) & 0x1fu) - 15 - 9);
+            r = float(w & 0x1ffu) * scale;
+            g = float((w >> 9) & 0x1ffu) * scale;
+            b = float((w >> 18) & 0x1ffu) * scale;
+            break;
+        }
         default:   // RGB10A2 and BGR10A2
             memcpy(&w, p, 4);
             r = float(w & 1023) / 1023.0f, g = float(w >> 10 & 1023) / 1023.0f, b = float(w >> 20 & 1023) / 1023.0f, a = float(w >> 30) / 3.0f;
@@ -303,7 +311,7 @@ ColorRange rangeOf(PixelFormat format) {
     case kUnorm: return ColorRange::kUnorm;
     case kSnorm: return ColorRange::kSnorm;
     case kUint: case kSint: return ColorRange::kInteger;
-    case kOdd: return format == PixelFormat::kRG11B10Float ? ColorRange::kFloat : ColorRange::kUnorm;
+    case kOdd: return (format == PixelFormat::kRG11B10Float || format == PixelFormat::kRGB9E5Float) ? ColorRange::kFloat : ColorRange::kUnorm;
     default: return ColorRange::kFloat;
     }
 }
@@ -439,6 +447,7 @@ void encodeTexels(PixelFormat format, uint8_t* data, const uint64_t* at, uint32_
         case P::kB5G6R5Unorm: h = uint16_t(unorm(b, 31) | unorm(g, 63) << 5 | unorm(r, 31) << 11); memcpy(p, &h, 2); break;
         case P::kBGR5A1Unorm: h = uint16_t(unorm(b, 31) | unorm(g, 31) << 5 | unorm(r, 31) << 10 | unorm(a, 1) << 15); memcpy(p, &h, 2); break;
         case P::kRG11B10Float: w = floatToSmall(r, 6) | floatToSmall(g, 6) << 11 | floatToSmall(b, 5) << 22; memcpy(p, &w, 4); break;
+        case P::kRGB9E5Float: break;
         default:
             if (format == P::kBGR10A2Unorm) std::swap(r, b);
             w = unorm(r, 1023) | unorm(g, 1023) << 10 | unorm(b, 1023) << 20 | unorm(a, 3) << 30;
