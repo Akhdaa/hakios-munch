@@ -250,7 +250,7 @@ if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 /redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService
 /redwood/lib/libhakios.store16.dylib accountsd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored
 /redwood/lib/libhakios.compat16.dylib AppStore appstored amsaccountsd installd
-/redwood/lib/libhakios.icloud16.dylib cdpd cloudd
+/redwood/lib/libhakios.icloud16.dylib cdpd cloudd findmydeviced
 /redwood/lib/libhakios.apns16.dylib apsd
 /redwood/lib/libhakios.fairplay.dylib fairplayd.H2"
 fi

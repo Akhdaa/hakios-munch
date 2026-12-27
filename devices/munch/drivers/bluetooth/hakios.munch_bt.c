@@ -626,7 +626,12 @@ apple_vendor_command(const uint8_t *packet, unsigned length)
 	}
 	reply[2] += extra;
 	munch_btsk_deliver(reply, 7 + extra);
-	bt_log("munch-bt: Apple vendor command %#x status %#x\n", opcode, reply[6]);
+	static unsigned bt_apple_vendor_lines;
+	if (bt_apple_vendor_lines < 32u) {
+		bt_apple_vendor_lines++;
+		bt_log("munch-bt: Apple vendor command %#x status %#x%s\n", opcode, reply[6],
+		    bt_apple_vendor_lines == 32u ? " (further suppressed)" : "");
+	}
 }
 
 /*
