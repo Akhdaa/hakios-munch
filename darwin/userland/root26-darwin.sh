@@ -456,6 +456,10 @@ echo "/darwin/lib/libdarwin-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.
 echo "/darwin/lib/libdarwin-bluetool.dylib BlueTool" >> $T/etc/inject.conf
 # SpringBoard: the Dynamic Island, round the camera's punch hole (boot-arg island=0: none; src: components/island/inject_island.c)
 echo "/darwin/lib/libdarwin-island.dylib SpringBoard" >> $T/etc/inject.conf
+# App OpenGL ES (OSMesa + Freedreno Adreno 650, ES 1/2/3): injected into SystemCheck when built (appgl26.sh)
+if [ -f "$OBJ/libdarwin-appgl.dylib" ] && [ -f "$OBJ/libOSMesa.8.dylib" ]; then
+	echo "/darwin/lib/libdarwin-appgl.dylib SystemCheck" >> $T/etc/inject.conf
+fi
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
 # components/brightness/inject_backlight.c)
 echo "/darwin/lib/libdarwin-backlight.dylib SpringBoard" >> $T/etc/inject.conf
