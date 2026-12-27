@@ -24,7 +24,7 @@ static NSError *local_error(NSInteger code) {
     return [NSError errorWithDomain:@"org.nabu.Anisette16" code:code userInfo:nil];
 }
 
-static NSDictionary *local_headers(NSError **error) {
+static NSDictionary *local_headers_mode(BOOL force_reprov, NSError **error) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { if (error) *error = local_error(errno); return nil; }
     int yes = 1;
@@ -44,10 +44,13 @@ static NSDictionary *local_headers(NSError **error) {
         if (error) *error = local_error(e);
         return nil;
     }
-    const char req[] = "GET /v1/headers HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
+    const char *req = force_reprov
+        ? "GET /v1/headers?reprovision=1 HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n"
+        : "GET /v1/headers HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
+    size_t req_len = strlen(req);
     size_t sent = 0;
-    while (sent < sizeof(req) - 1) {
-        ssize_t n = send(fd, req + sent, (sizeof(req) - 1) - sent, 0);
+    while (sent < req_len) {
+        ssize_t n = send(fd, req + sent, req_len - sent, 0);
         if (n <= 0) { int e = errno; close(fd); if (error) *error = local_error(e); return nil; }
         sent += (size_t)n;
     }
@@ -76,6 +79,10 @@ static NSDictionary *local_headers(NSError **error) {
         return nil;
     }
     return (NSDictionary *)obj;
+}
+
+static NSDictionary *local_headers(NSError **error) {
+    return local_headers_mode(NO, error);
 }
 
 static id build_anisette_data(NSDictionary *h) {
@@ -149,10 +156,69 @@ static void async_attestation(void(^completion)(id, NSError *)) {
     });
 }
 
+/* Bounded erase/sync reprovisioning guard ported from tiann/iauth dc9228b5.
+ * First reset in a 60s window triggers GET /v1/headers?reprovision=1; retries 2..6
+ * back off 1..16s keeping the current identity; after 6 consecutive resets return -8004. */
+#include <pthread.h>
+#include <time.h>
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static pthread_mutex_t g_reset_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_last_reset_ms = 0;
+static uint32_t g_reset_run = 0;
+
+static void answer_anisette_reset(const char *reason, void(^completion)(BOOL, NSError *)) {
+    if (!completion) return;
+    void (^cb)(BOOL, NSError *) = [completion copy];
+    int64_t now = monotonic_ms();
+    pthread_mutex_lock(&g_reset_mu);
+    if (g_last_reset_ms == 0 || now - g_last_reset_ms > 60000LL) g_reset_run = 0;
+    g_last_reset_ms = now;
+    uint32_t run = ++g_reset_run;
+    BOOL give_up = (run > 6u);
+    if (give_up) g_reset_run = 0;
+    pthread_mutex_unlock(&g_reset_mu);
+
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    if (give_up) {
+        os_log(OS_LOG_DEFAULT, "NABU AKD16 reset=%{public}s run=%{public}u giving-up", reason, run);
+        dispatch_async(q, ^{
+            cb(NO, [NSError errorWithDomain:@"AKAnisetteError" code:-8004 userInfo:nil]);
+        });
+        return;
+    }
+    if (run == 1u) {
+        dispatch_async(q, ^{
+            @autoreleasepool {
+                NSError *e = nil;
+                BOOL ok = local_headers_mode(YES, &e) != nil;
+                os_log(OS_LOG_DEFAULT, "NABU AKD16 reset=%{public}s run=1 reprov=%{public}d err=%{public}ld", reason, ok, (long)e.code);
+                cb(ok, ok ? nil : e);
+            }
+        });
+        return;
+    }
+    int64_t wait_s = 1LL << (run - 2u);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 reset=%{public}s run=%{public}u backoff=%{public}llds", reason, run, (long long)wait_s);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait_s * (int64_t)NSEC_PER_SEC), q, ^{
+        @autoreleasepool {
+            NSError *e = nil;
+            BOOL ok = local_headers_mode(NO, &e) != nil;
+            cb(ok, ok ? nil : e);
+        }
+    });
+}
+
 /* AKNativeAnisetteService */
 static void hook_nat_fetch(id self, SEL cmd, BOOL prov, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)prov; async_anisette(comp); }
 static void hook_nat_prov(id self, SEL cmd, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; async_bool_ok(comp); }
-static void hook_nat_sync(id self, SEL cmd, id sim, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; async_bool_ok(comp); }
+static void hook_nat_sync(id self, SEL cmd, id sim, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; answer_anisette_reset("nat_sync", comp); }
+static void hook_nat_erase(id self, SEL cmd, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; answer_anisette_reset("nat_erase", comp); }
 static void hook_nat_legacy(id self, SEL cmd, id dsid, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)dsid; async_anisette(comp); }
 static void hook_nat_att(id self, SEL cmd, id req, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)req; async_attestation(comp); }
 static id hook_nat_unsafe_dsid(id self, SEL cmd, uint64_t dsid, NSError **err) { (void)self; (void)cmd; (void)dsid; return sync_anisette(err); }
@@ -160,7 +226,8 @@ static id hook_nat_unsafe_dsid(id self, SEL cmd, uint64_t dsid, NSError **err) {
 /* AKAnisetteProvisioningService */
 static void hook_svc_fetch_dev(id self, SEL cmd, BOOL prov, id dev, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)prov; (void)dev; async_anisette(comp); }
 static void hook_svc_prov_dev(id self, SEL cmd, id dev, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)dev; async_bool_ok(comp); }
-static void hook_svc_sync_dev(id self, SEL cmd, id sim, id dev, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; (void)dev; async_bool_ok(comp); }
+static void hook_svc_sync_dev(id self, SEL cmd, id sim, id dev, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; (void)dev; answer_anisette_reset("svc_sync_dev", comp); }
+static void hook_svc_erase_dev(id self, SEL cmd, id dev, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)dev; answer_anisette_reset("svc_erase_dev", comp); }
 static void hook_svc_legacy_dev(id self, SEL cmd, id dsid, id dev, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)dsid; (void)dev; async_anisette(comp); }
 static void hook_svc_att_dev(id self, SEL cmd, id dev, id req, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)dev; (void)req; async_attestation(comp); }
 static id hook_svc_sync_data_dev(id self, SEL cmd, id dev, BOOL prov) { (void)self; (void)cmd; (void)dev; (void)prov; return sync_anisette(NULL); }
@@ -173,7 +240,8 @@ static void hook_apc_data_comp(id self, SEL cmd, void(^comp)(id, NSError *)) { (
 static void hook_apc_fetch_comp(id self, SEL cmd, BOOL prov, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)prov; async_anisette(comp); }
 static void hook_apc_req_comp(id self, SEL cmd, id req, void(^comp)(id, NSError *)) { (void)self; (void)cmd; (void)req; async_anisette(comp); }
 static void hook_apc_prov_comp(id self, SEL cmd, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; async_bool_ok(comp); }
-static void hook_apc_sync_comp(id self, SEL cmd, id sim, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; async_bool_ok(comp); }
+static void hook_apc_sync_comp(id self, SEL cmd, id sim, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; (void)sim; answer_anisette_reset("apc_sync", comp); }
+static void hook_apc_erase_comp(id self, SEL cmd, void(^comp)(BOOL, NSError *)) { (void)self; (void)cmd; answer_anisette_reset("apc_erase", comp); }
 
 /* NSMutableURLRequest ak_addAnisetteHeaders */
 static void hook_req_add_anisette(NSMutableURLRequest *self, SEL cmd) {
@@ -237,6 +305,7 @@ static void install_akd_hooks(void) {
     n += replace_method("AKNativeAnisetteService", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)hook_nat_fetch, NULL);
     n += replace_method("AKNativeAnisetteService", "provisionAnisetteWithCompletion:", (IMP)hook_nat_prov, NULL);
     n += replace_method("AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:", (IMP)hook_nat_sync, NULL);
+    n += replace_method("AKNativeAnisetteService", "eraseAnisetteWithCompletion:", (IMP)hook_nat_erase, NULL);
     n += replace_method("AKNativeAnisetteService", "legacyAnisetteDataForDSID:withCompletion:", (IMP)hook_nat_legacy, NULL);
     n += replace_method("AKNativeAnisetteService", "fetchPeerAttestationDataForRequest:completion:", (IMP)hook_nat_att, NULL);
     n += replace_method("AKNativeAnisetteService", "_unsafe_anisetteDataWithRoutingInfoForDSID:withError:", (IMP)hook_nat_unsafe_dsid, NULL);
@@ -246,6 +315,7 @@ static void install_akd_hooks(void) {
     n += replace_method("AKAnisetteProvisioningService", "_fetchAnisetteDataAndProvisionIfNecessary:device:completion:", (IMP)hook_svc_fetch_dev, NULL);
     n += replace_method("AKAnisetteProvisioningService", "provisionAnisetteForDevice:completion:", (IMP)hook_svc_prov_dev, NULL);
     n += replace_method("AKAnisetteProvisioningService", "syncAnisetteWithSIMData:device:completion:", (IMP)hook_svc_sync_dev, NULL);
+    n += replace_method("AKAnisetteProvisioningService", "eraseAnisetteForDevice:completion:", (IMP)hook_svc_erase_dev, NULL);
     n += replace_method("AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:", (IMP)hook_svc_legacy_dev, NULL);
     n += replace_method("AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:", (IMP)hook_svc_att_dev, NULL);
     n += replace_method("AKAnisetteProvisioningService", "anisetteDataForDevice:provisionIfNecessary:", (IMP)hook_svc_sync_data_dev, NULL);
@@ -259,11 +329,12 @@ static void install_akd_hooks(void) {
     n += replace_method("AKAnisetteProvisioningController", "legacyAnisetteDataForDSID:withCompletion:", (IMP)hook_apc_req_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "syncWithSIMData:completion:", (IMP)hook_apc_sync_comp, NULL);
     n += replace_method("AKAnisetteProvisioningController", "provisionWithCompletion:", (IMP)hook_apc_prov_comp, NULL);
+    n += replace_method("AKAnisetteProvisioningController", "eraseWithCompletion:", (IMP)hook_apc_erase_comp, NULL);
     /* NSMutableURLRequest (1) */
     n += replace_method("NSMutableURLRequest", "ak_addAnisetteHeaders", (IMP)hook_req_add_anisette, NULL);
     /* AKAppleIDPushHelperService (1) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=2", n);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=3", n);
 }
 
 static void on_image_added(const struct mach_header *hdr, intptr_t slide) {
