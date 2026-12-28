@@ -257,10 +257,10 @@ static BOOL ak_want_mac_client_info(void) {
 
 static BOOL ak_want_aias_hook(void) {
     FILE *f = fopen("/private/var/nabu_auth/gsa_aias_hook", "r");
-    if (!f) return NO;
+    if (!f) return YES;
     int ch = fgetc(f);
     fclose(f);
-    return ch == '1';
+    return ch != '0';
 }
 
 static BOOL ak_url_wants_aligned_identity(NSURL *url) {
