@@ -14,7 +14,7 @@ function New-AppsPush {
 }
 
 function Hide-KitBootSecrets([string]$Text) {
-    $Text -replace '(?i)(?<!\S)(apps_token|wifi_mac|munch_id)=\S*', '$1=<hidden>' -replace ' {2,}', ' '
+    $Text -replace '(?i)(?<!\S)(apps_token|wifi_mac|munch_id|dt_serial)=\S*', '$1=<hidden>' -replace ' {2,}', ' '
 }
 
 # settings.txt (made by assemble, changed later with settings.bat): boot-args put on the kernel's line at every start,
@@ -46,6 +46,19 @@ function Read-KitSettings([string]$Root) {
 
 # Local per-package synthetic Apple ID / NAC identity (never shared or committed): kept in ios-munch/identity.json
 # and passed as munch_id=<uuid>:<40-hex> so munch_anisetted and munch_nacd share the same identity across RAM boots.
+# Match derive_serial_number() in userland/src/munch_anisetted.mm so About (dt_serial) and login share one serial.
+function Get-KitDerivedSerial([string]$DeviceId, [string]$HardwareHex) {
+    $seed = "$($HardwareHex.ToLowerInvariant()):$($DeviceId.ToUpperInvariant()):nac-arm64-v1"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
+    } finally { $sha.Dispose() }
+    $alpha = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+    $chars = New-Object char[] 10
+    for ($i = 0; $i -lt 10; $i++) { $chars[$i] = $alpha[$digest[16 + $i] -band 31] }
+    return -join $chars
+}
+
 function Read-OrCreate-KitIdentity([string]$Root, [switch]$NoCreate) {
     $file = Join-Path $Root 'identity.json'
     $uuidRe = '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
@@ -71,6 +84,18 @@ function Read-OrCreate-KitIdentity([string]$Root, [switch]$NoCreate) {
     $json = "{`"device_id`":`"$devId`",`"hardware_hex`":`"$hwHex`"}`n"
     [IO.File]::WriteAllText($file, $json, [Text.UTF8Encoding]::new($false))
     return "munch_id=${devId}:$hwHex"
+}
+
+function Reset-KitIdentity([string]$Root) {
+    $file = Join-Path $Root 'identity.json'
+    $bak = Join-Path $Root 'identity.json.bak'
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        Copy-Item -LiteralPath $file -Destination $bak -Force
+        Remove-Item -LiteralPath $file -Force
+        Write-Host 'Backed up previous identity.json to identity.json.bak.'
+    }
+    $null = Read-OrCreate-KitIdentity -Root $Root
+    Write-Host 'Generated a fresh private identity.json (never share this file).' -ForegroundColor Green
 }
 
 function Update-KitPayload {

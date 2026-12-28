@@ -1,4 +1,7 @@
 @echo off
 setlocal
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0dsu.ps1" remove %*
-exit /b %ERRORLEVEL%
+set "RESULT=%ERRORLEVEL%"
+echo.
+pause
+exit /b %RESULT%

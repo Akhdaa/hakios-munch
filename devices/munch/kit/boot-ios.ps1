@@ -15,9 +15,16 @@ $kitSettings = @()
 if (!$Check -and !$Persist -and !$UpdateDsu -and !$Archive -and !$Storage) {
     $kitApps = New-AppsPush -Root $PSScriptRoot
     $kitSettings = Read-KitSettings $PSScriptRoot
-    if ($kitSettings.Count) { Write-Host "Settings (settings.txt): $($kitSettings -join ' ')" }
+    if ($kitSettings.Count) { Write-Host ("Settings (settings.txt): " + (Hide-KitBootSecrets ($kitSettings -join ' '))) }
     $kitIdentity = Read-OrCreate-KitIdentity -Root $PSScriptRoot -NoCreate:$DryRun
-    if ($kitIdentity) { $kitSettings = @($kitSettings) + @($kitIdentity) }
+    if ($kitIdentity) {
+        $kitSettings = @($kitSettings) + @($kitIdentity)
+        $hasDtSerial = @($kitSettings | Where-Object { ($_ -split '=', 2)[0] -ceq 'dt_serial' }).Count -gt 0
+        if (!$hasDtSerial -and $kitIdentity -match '^munch_id=([^:]+):([0-9a-fA-F]{40})$') {
+            $derivedSerial = Get-KitDerivedSerial -DeviceId $Matches[1] -HardwareHex $Matches[2]
+            $kitSettings = @($kitSettings) + @(('dt_serial' + '=' + $derivedSerial))
+        }
+    }
     if (!$DryRun) {
         # This boot's session token, for fetch-phone-log.ps1 (alioth 6753306); the next start replaces it.
         Set-Content -LiteralPath (Join-Path $PSScriptRoot 'session-token.txt') -Value $kitApps.Token -Encoding ascii
