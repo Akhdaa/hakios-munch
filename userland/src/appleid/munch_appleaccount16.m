@@ -441,9 +441,106 @@ static void nabu_install_late_absinthe_hooks(void) {
     if (!g_late_absReq && nabu_hook_abs_request_classes() > 0) g_late_absReq = 1;
 }
 
+/* Clean Sign-Out hooks (ported from tiann/iauth src/auth_compat.mm).
+ * Installed with per-hook once-guards so late dyld loads pick up UI/accountsd classes
+ * without changing nabu_appleaccount16_install()'s return count used by NABU_AA_TEST. */
+static void nabu_signout_completed_restore(id self, SEL cmd, void (^cb)(BOOL)) {
+    (void)self; (void)cmd;
+    if (cb) cb(YES);
+}
+static BOOL nabu_signout_yes(id self, SEL cmd) { (void)self; (void)cmd; return YES; }
+static BOOL nabu_signout_no(id self, SEL cmd) { (void)self; (void)cmd; return NO; }
+static NSDictionary *nabu_signout_empty_dict(id self, SEL cmd) { (void)self; (void)cmd; return @{}; }
+
+static BOOL (*orig_acd_can_remove)(id, SEL, id, id, NSError **);
+static BOOL nabu_acd_can_remove(id self, SEL cmd, id account, id store, NSError **error) {
+    NSError *localErr = nil;
+    BOOL ok = orig_acd_can_remove ? orig_acd_can_remove(self, cmd, account, store, &localErr) : YES;
+    if (!ok) {
+        NSString *typeID = nil;
+        if (account && [account respondsToSelector:sel_registerName("accountType")]) {
+            id at = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+            if (at && [at respondsToSelector:sel_registerName("identifier")]) {
+                typeID = ((id(*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+            }
+        }
+        if ([typeID isEqual:@"com.apple.account.AppleAccount"] &&
+            localErr && [localErr.domain isEqual:@"com.apple.accounts"] && localErr.code == 17) {
+            os_log(OS_LOG_DEFAULT, "NABU AA16 signout-override acd-plugin-deny=1");
+            if (error) *error = nil;
+            return YES;
+        }
+    }
+    if (error) *error = localErr;
+    return ok;
+}
+
+static BOOL nabu_br_will_change(id self, SEL cmd, id account, int type, id store, id oldAccount) {
+    (void)self; (void)cmd; (void)account; (void)type; (void)store; (void)oldAccount;
+    return NO;
+}
+static void nabu_br_did_change(id self, SEL cmd, id account, int type, id store, id oldAccount) {
+    (void)self; (void)cmd; (void)account; (void)type; (void)store; (void)oldAccount;
+}
+
+static void nabu_install_signout_hooks(void) {
+    const char *p = getprogname();
+    if (!p) return;
+    unsigned added = 0;
+    BOOL is_ui = (!strcmp(p, "Preferences") || !strcmp(p, "AppleIDSettings") ||
+                  !strcmp(p, "AppleAccountUIService") || !strcmp(p, "AppleIDSetupUIService"));
+    BOOL is_accountsd = (!strcmp(p, "accountsd"));
+    if (is_ui) {
+        static int h_restore, h_loc_known, h_loc_en, h_ff_better, h_ff_redesign, h_dc_opts;
+        if (!h_restore) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUISignOutFlowControllerDelegate"), sel_registerName("_completedRestoreFromiCloud:"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_completed_restore); h_restore = 1; added++; }
+        }
+        if (!h_loc_known) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUIDeviceLocatorService"), sel_registerName("isStateKnown"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_yes); h_loc_known = 1; added++; }
+        }
+        if (!h_loc_en) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUIDeviceLocatorService"), sel_registerName("isEnabled"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_no); h_loc_en = 1; added++; }
+        }
+        if (!h_ff_better) {
+            Method m = class_getClassMethod(objc_getClass("AAFeatureFlags"), sel_registerName("isBetterSignOutEnabled"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_no); h_ff_better = 1; added++; }
+        }
+        if (!h_ff_redesign) {
+            Method m = class_getClassMethod(objc_getClass("AAUIFeatureFlags"), sel_registerName("isSignOutRedesignEnabled"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_no); h_ff_redesign = 1; added++; }
+        }
+        if (!h_dc_opts) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUISignOutController"), sel_registerName("_dataclassOptions"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_empty_dict); h_dc_opts = 1; added++; }
+        }
+    }
+    if (is_accountsd) {
+        static int h_acd_rm, h_br_will, h_br_did;
+        if (!h_acd_rm) {
+            Method m = class_getInstanceMethod(objc_getClass("ACDAccountNotifier"), sel_registerName("canRemoveAccount:inStore:error:"));
+            if (m) { orig_acd_can_remove = (void *)method_setImplementation(m, (IMP)nabu_acd_can_remove); h_acd_rm = 1; added++; }
+        }
+        if (!h_br_will) {
+            Method m = class_getInstanceMethod(objc_getClass("BRAccountNotificationPlugin"), sel_registerName("account:willChangeWithType:inStore:oldAccount:"));
+            if (m) { method_setImplementation(m, (IMP)nabu_br_will_change); h_br_will = 1; added++; }
+        }
+        if (!h_br_did) {
+            Method m = class_getInstanceMethod(objc_getClass("BRAccountNotificationPlugin"), sel_registerName("account:didChangeWithType:inStore:oldAccount:"));
+            if (m) { method_setImplementation(m, (IMP)nabu_br_did_change); h_br_did = 1; added++; }
+        }
+    }
+    if (added > 0) {
+        os_log(OS_LOG_DEFAULT, "NABU AA16 signout-hooks added=%{public}u proc=%{public}s", added, p);
+    }
+}
+
 static void nabu_on_image_added(const struct mach_header *hdr, intptr_t slide) {
     (void)hdr; (void)slide;
     nabu_install_late_absinthe_hooks();
+    nabu_install_signout_hooks();
 }
 static void (*original_done)(id,SEL,id,id,id);
 static void final_request_diagnostic(NSURLRequest *request){
@@ -648,10 +745,10 @@ static void nabu_dict_set_ci(NSMutableDictionary *d, NSString *name, NSString *v
 
 static BOOL nabu_want_mac_client_info(void) {
     FILE *f = fopen("/private/var/nabu_auth/gsa_mac_ci", "r");
-    if (!f) return NO;
+    if (!f) return YES;
     int ch = fgetc(f);
     fclose(f);
-    return ch == '1';
+    return ch != '0';
 }
 
 static void nabu_align_icloud_mreq(NSMutableURLRequest *mreq, const char *tag) {
@@ -918,7 +1015,10 @@ int nabu_appleaccount16_install(void){
     if(enqueue){original_aa_enqueue=(void *)method_setImplementation(enqueue,(IMP)aa_enqueue_request);++count;}
     Method wire=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
     if(wire){original_get_appleid_hdrs=(void *)method_setImplementation(wire,(IMP)hook_get_appleid_hdrs);}
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=19 proc=%{public}s",installed,getprogname());return installed;
+#ifndef NABU_AA_TEST
+    nabu_install_signout_hooks();
+#endif
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=20 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){

@@ -487,26 +487,114 @@ static BOOL hook_no_bool(id self, SEL cmd) { (void)self; (void)cmd; return NO; }
 static BOOL hook_no_bool_arg(id self, SEL cmd, id arg) { (void)self; (void)cmd; (void)arg; return NO; }
 static long hook_no_long(id self, SEL cmd) { (void)self; (void)cmd; return 0L; }
 
-static NSURLRequest *rewrite_auth_native_if_needed(NSURLRequest *req, BOOL *is_auth_out) {
+static NSString *const kMacAppStoreUA = @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
+
+static BOOL store_want_auth_rewrite(void) {
+    FILE *f = fopen("/private/var/nabu_auth/store_auth_native", "r");
+    if (!f) return YES;
+    int ch = fgetc(f);
+    fclose(f);
+    return ch != '0';
+}
+
+static pthread_mutex_t g_meta_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_cached_store_guid = nil;
+static NSString *g_cached_md_lu = nil;
+
+static void store_fetch_local_meta(NSString **guid_out, NSString **lu_out) {
+    pthread_mutex_lock(&g_meta_mu);
+    NSString *sg = g_cached_store_guid;
+    NSString *lu = g_cached_md_lu;
+    pthread_mutex_unlock(&g_meta_mu);
+    if (!sg.length || !lu.length) {
+        long st = 0;
+        NSDictionary *h = fetch_json_dict("GET", "/v1/headers", NULL, nil, &st);
+        if (h) {
+            NSString *ng = [h[@"X-Munch-Store-GUID"] isKindOfClass:NSString.class] ? h[@"X-Munch-Store-GUID"] : nil;
+            NSString *nl = [h[@"X-Apple-I-MD-LU"] isKindOfClass:NSString.class] ? h[@"X-Apple-I-MD-LU"] : nil;
+            pthread_mutex_lock(&g_meta_mu);
+            if (!g_cached_store_guid.length && ng.length) g_cached_store_guid = [ng copy];
+            if (!g_cached_md_lu.length && nl.length) g_cached_md_lu = [nl copy];
+            sg = g_cached_store_guid;
+            lu = g_cached_md_lu;
+            pthread_mutex_unlock(&g_meta_mu);
+        }
+    }
+    if (guid_out) *guid_out = sg;
+    if (lu_out) *lu_out = lu;
+}
+
+static NSString *store_cached_guid(void) {
+    NSString *sg = nil;
+    store_fetch_local_meta(&sg, NULL);
+    return sg.length ? sg : nil;
+}
+
+static NSURLRequest *rewrite_store_request_if_needed(NSURLRequest *req, BOOL *is_auth_out) {
     if (is_auth_out) *is_auth_out = NO;
     if (!req || ![req isKindOfClass:NSURLRequest.class]) return req;
     NSURL *u = req.URL;
-    if (!u || ![u.host isEqualToString:@"auth.itunes.apple.com"]) return req;
-    if (is_auth_out) *is_auth_out = YES;
-    if ([req.HTTPMethod isEqualToString:@"POST"] && [u.path isEqualToString:@"/auth/v1/native"]) {
-        NSURLComponents *c = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
-        if (c) {
-            c.path = @"/auth/v1/native/fast";
-            NSURL *nu = c.URL;
+    NSString *host = u.host.lowercaseString;
+    if (!u || !host.length) return req;
+    if ([host isEqualToString:@"auth.itunes.apple.com"]) {
+        if (is_auth_out) *is_auth_out = YES;
+        if (store_want_auth_rewrite() && [req.HTTPMethod isEqualToString:@"POST"] &&
+            [u.path isEqualToString:@"/auth/v1/native"]) {
+            NSURLComponents *c = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+            NSURL *nu = nil;
+            if (c) {
+                c.path = @"/auth/v1/native/fast";
+                nu = c.URL;
+            }
             if (nu) {
                 NSMutableURLRequest *m = [req mutableCopy];
                 m.URL = nu;
-                os_log(OS_LOG_DEFAULT, "NABU STORE16 auth-rewrite fast=1");
+                [m setValue:kMacAppStoreUA forHTTPHeaderField:@"User-Agent"];
+                NSString *lu = nil;
+                store_fetch_local_meta(NULL, &lu);
+                if (lu.length) [m setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+                os_log(OS_LOG_DEFAULT, "NABU STORE16 auth-rewrite fast=1 ua=dt1 lu=%{public}d proc=%{public}s",
+                       lu.length > 0 ? 1 : 0, getprogname());
                 return m;
             }
         }
+        return req;
+    }
+    if (store_want_auth_rewrite() && [req.HTTPMethod isEqualToString:@"POST"] &&
+        ([host isEqualToString:@"buy.itunes.apple.com"] || [host hasSuffix:@"-buy.itunes.apple.com"]) &&
+        ([u.path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
+         [u.path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"])) {
+        NSMutableURLRequest *m = [req mutableCopy];
+        [m setValue:kMacAppStoreUA forHTTPHeaderField:@"User-Agent"];
+        [m setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];
+        [m setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
+        os_log(OS_LOG_DEFAULT, "NABU STORE16 buy-rewrite ua=dt1 proc=%{public}s", getprogname());
+        return m;
     }
     return req;
+}
+
+static NSString *hook_dt1_string(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    return @"dt:1";
+}
+static id (*orig_ams_device_guid)(id, SEL);
+static id hook_ams_device_guid(id self, SEL cmd) {
+    NSString *sg = store_cached_guid();
+    if (sg) return sg;
+    return orig_ams_device_guid ? orig_ams_device_guid(self, cmd) : nil;
+}
+static id (*orig_ams_unique_id)(id, SEL);
+static id hook_ams_unique_id(id self, SEL cmd) {
+    NSString *sg = store_cached_guid();
+    if (sg) return sg;
+    return orig_ams_unique_id ? orig_ams_unique_id(self, cmd) : nil;
+}
+static id (*orig_ss_unique_id)(id, SEL);
+static id hook_ss_unique_id(id self, SEL cmd) {
+    NSString *sg = store_cached_guid();
+    if (sg) return sg;
+    return orig_ss_unique_id ? orig_ss_unique_id(self, cmd) : nil;
 }
 
 static void log_auth_result(id result, NSError *err) {
@@ -544,9 +632,15 @@ static void inspect_ams_promise(id promise, NSURL *url) {
 
 static id (*orig_ams_dt_prom)(id, SEL, id);
 static id hook_ams_dt_prom(id self, SEL cmd, id req) {
-    id p = orig_ams_dt_prom ? orig_ams_dt_prom(self, cmd, req) : nil;
-    if (strcmp(getprogname(), "accountsd") != 0 && [req respondsToSelector:@selector(URL)]) {
-        NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL));
+    BOOL is_auth = NO;
+    NSURLRequest *eff = rewrite_store_request_if_needed(req, &is_auth);
+    id p = orig_ams_dt_prom ? orig_ams_dt_prom(self, cmd, eff) : nil;
+    if (is_auth && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+        void (^fb)(id, id) = ^(id r, id e) { log_auth_result(r, [e isKindOfClass:NSError.class] ? (NSError *)e : nil); };
+        ((void(*)(id, SEL, id))objc_msgSend)(p, sel_registerName("addFinishBlock:"), fb);
+    }
+    if (strcmp(getprogname(), "accountsd") != 0 && [eff respondsToSelector:@selector(URL)]) {
+        NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL));
         inspect_ams_promise(p, u);
     }
     return p;
@@ -576,7 +670,7 @@ static id (*orig_ams_dt_sp)(id, SEL, id, unsigned long long, void(^)(id, NSError
 static id hook_ams_dt_sp(id self, SEL cmd, id req, unsigned long long sp, void(^comp)(id, NSError *)) {
     BOOL is_accountsd = (strcmp(getprogname(), "accountsd") == 0);
     BOOL is_auth = NO;
-    NSURLRequest *eff = is_accountsd ? rewrite_auth_native_if_needed(req, &is_auth) : req;
+    NSURLRequest *eff = rewrite_store_request_if_needed(req, &is_auth);
     NSURL *u = [eff respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL)) : nil;
     BOOL want_tok = (!is_accountsd && u.absoluteString && [u.absoluteString containsString:@"apiToken"]);
     if ((is_auth || want_tok) && comp) {
@@ -597,7 +691,7 @@ static id (*orig_ams_dt)(id, SEL, id, void(^)(id, NSError *));
 static id hook_ams_dt(id self, SEL cmd, id req, void(^comp)(id, NSError *)) {
     BOOL is_accountsd = (strcmp(getprogname(), "accountsd") == 0);
     BOOL is_auth = NO;
-    NSURLRequest *eff = is_accountsd ? rewrite_auth_native_if_needed(req, &is_auth) : req;
+    NSURLRequest *eff = rewrite_store_request_if_needed(req, &is_auth);
     NSURL *u = [eff respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL)) : nil;
     BOOL want_tok = (!is_accountsd && u.absoluteString && [u.absoluteString containsString:@"apiToken"]);
     if ((is_auth || want_tok) && comp) {
@@ -655,12 +749,32 @@ static void try_install_ams(void) {
         n += hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", NO, (IMP)hook_mreq_init, (IMP *)&orig_mreq_init);
         n += hook_method("NSMutableURLRequest", "setURL:", NO, (IMP)hook_mreq_seturl, (IMP *)&orig_mreq_seturl);
     }
-    os_log(OS_LOG_DEFAULT, "NABU STORE16 installed=%{public}u revision=8 proc=%{public}s", n, getprogname());
+    n += hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", NO, (IMP)hook_dt1_string, NULL);
+    n += hook_method("AMSDevice", "deviceGUID", YES, (IMP)hook_ams_device_guid, (IMP *)&orig_ams_device_guid);
+    n += hook_method("AMSDevice", "uniqueDeviceId", YES, (IMP)hook_ams_unique_id, (IMP *)&orig_ams_unique_id);
+    os_log(OS_LOG_DEFAULT, "NABU STORE16 installed=%{public}u revision=9 proc=%{public}s", n, getprogname());
+}
+
+static void try_install_ss_device(void) {
+    static int h_ss_dt, h_ss_uid;
+    unsigned added = 0;
+    if (!h_ss_dt && hook_method("SSDevice", "_fairPlayDeviceTypeString", NO, (IMP)hook_dt1_string, NULL)) {
+        h_ss_dt = 1;
+        added++;
+    }
+    if (!h_ss_uid && hook_method("SSDevice", "uniqueDeviceIdentifier", NO, (IMP)hook_ss_unique_id, (IMP *)&orig_ss_unique_id)) {
+        h_ss_uid = 1;
+        added++;
+    }
+    if (added > 0) {
+        os_log(OS_LOG_DEFAULT, "NABU STORE16 ss-device hooks=%{public}u proc=%{public}s", added, getprogname());
+    }
 }
 
 static void on_image_added(const struct mach_header *hdr, intptr_t slide) {
     (void)hdr; (void)slide;
     try_install_ams();
+    try_install_ss_device();
 }
 
 static int wants_store_hooks(const char *p) {
@@ -673,4 +787,5 @@ __attribute__((constructor)) static void initialize(void) {
     if (!wants_store_hooks(getprogname())) return;
     _dyld_register_func_for_add_image(on_image_added);
     try_install_ams();
+    try_install_ss_device();
 }

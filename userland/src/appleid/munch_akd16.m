@@ -249,14 +249,33 @@ static void hook_apc_erase_comp(id self, SEL cmd, void(^comp)(BOOL, NSError *)) 
  * preventing GSA HTTP 433 / -29004 environment mismatch and -22410 failures. */
 static BOOL ak_want_mac_client_info(void) {
     FILE *f = fopen("/private/var/nabu_auth/gsa_mac_ci", "r");
+    if (!f) return YES;
+    int ch = fgetc(f);
+    fclose(f);
+    return ch != '0';
+}
+
+static BOOL ak_want_aias_hook(void) {
+    FILE *f = fopen("/private/var/nabu_auth/gsa_aias_hook", "r");
     if (!f) return NO;
     int ch = fgetc(f);
     fclose(f);
     return ch == '1';
 }
 
+static BOOL ak_url_wants_aligned_identity(NSURL *url) {
+    NSString *host = url.host.lowercaseString;
+    if (!host.length) return YES; /* allow pre-URL NSMutableURLRequest header setup */
+    return [host isEqual:@"gsa.apple.com"] || [host isEqual:@"gsas.apple.com"] ||
+           [host isEqual:@"gsa.apple.com.cn"] || [host isEqual:@"gsas.apple.com.cn"] ||
+           [host isEqual:@"idmsa.apple.com"] || [host isEqual:@"appleid.apple.com"] ||
+           [host hasSuffix:@".appleid.apple.com"] ||
+           [host hasSuffix:@".icloud.com"] || [host hasSuffix:@".icloud.com.cn"];
+}
+
 static void apply_gsa_identity_headers(NSMutableURLRequest *req, NSDictionary *h) {
     if (!req || !h) return;
+    if (!ak_url_wants_aligned_identity(req.URL)) return;
     for (NSString *k in @[@"X-Mme-Device-Id", @"X-Apple-I-SRL-NO", @"X-Apple-I-MD-LU"]) {
         NSString *v = h[k];
         if ([v isKindOfClass:NSString.class] && v.length > 0) {
@@ -398,7 +417,8 @@ static BOOL ak_is_gsa_url(NSURL *url) {
     if (!host.length) return NO;
     return [host isEqual:@"gsa.apple.com"] || [host isEqual:@"gsas.apple.com"] ||
            [host isEqual:@"gsa.apple.com.cn"] || [host isEqual:@"gsas.apple.com.cn"] ||
-           [host hasPrefix:@"gsa"] || [host hasSuffix:@".apple.com"];
+           [host isEqual:@"idmsa.apple.com"] || [host isEqual:@"appleid.apple.com"] ||
+           [host hasSuffix:@".appleid.apple.com"];
 }
 
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
@@ -411,7 +431,7 @@ static id hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clien
     id effClientInfo = clientInfo;
     id effAddHdrs = additionalHeaders;
 
-    if (t_in_aias_hook == 0 && [url isKindOfClass:NSURL.class] && ak_is_gsa_url((NSURL *)url)) {
+    if (ak_want_aias_hook() && t_in_aias_hook == 0 && [url isKindOfClass:NSURL.class] && ak_is_gsa_url((NSURL *)url)) {
         t_in_aias_hook++;
         NSError *e = nil;
         NSDictionary *h = local_headers(&e);
@@ -575,7 +595,7 @@ static void install_akd_hooks(void) {
         (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url);
     /* AKAppleIDPushHelperService (1) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=7 aias=%{public}d mac_ci=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_mac_client_info() ? 1 : 0);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=8 aias=%{public}d aias_on=%{public}d mac_ci=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_aias_hook() ? 1 : 0, ak_want_mac_client_info() ? 1 : 0);
 }
 
 static void install_aias_late(void) {
