@@ -15,6 +15,9 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <os/log.h>
 
 static NSError *failure(NSInteger code){return [NSError errorWithDomain:@"org.nabu.AppleAccount16" code:code userInfo:nil];}
@@ -483,13 +486,190 @@ static void nabu_br_did_change(id self, SEL cmd, id account, int type, id store,
     (void)self; (void)cmd; (void)account; (void)type; (void)store; (void)oldAccount;
 }
 
+/* Per-account renewal throttle in accountsd (ported from tiann/iauth dc9228b5):
+ * blocks Find My background storms, caches recent renewals for 60s (max 5 answers before
+ * ACAccountCredentialRenewResultRejected backoff), and strips ShouldForce from background daemons. */
+static int64_t nabu_aa_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static NSString *nabu_acct_type_ident(id account) {
+    if (!account || ![account respondsToSelector:sel_registerName("accountType")]) return nil;
+    id at = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+    if (!at || ![at respondsToSelector:sel_registerName("identifier")]) return nil;
+    id ident = ((id(*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+    return [ident isKindOfClass:NSString.class] ? (NSString *)ident : nil;
+}
+
+static NSString *nabu_acct_parent_type_ident(id account) {
+    if (!account || ![account respondsToSelector:sel_registerName("parentAccount")]) return nil;
+    id parent = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"));
+    return nabu_acct_type_ident(parent);
+}
+
+static NSString *nabu_acct_ident(id account) {
+    if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
+    id v = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("identifier"));
+    return ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) ? [(NSString *)v copy] : nil;
+}
+
+static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *g_aa_renewed = nil;
+static void (*orig_acd_renew)(id, SEL, id, id, id);
+
+static void nabu_acd_renew(id self, SEL cmd, id account, id options, id comp) {
+    NSString *acctType = nabu_acct_type_ident(account);
+    NSString *parentType = nabu_acct_parent_type_ident(account);
+    BOOL isAA = [acctType isEqual:@"com.apple.account.AppleAccount"] ||
+                [parentType isEqual:@"com.apple.account.AppleAccount"] ||
+                [acctType isEqual:@"com.apple.account.CloudKit"] ||
+                [acctType isEqual:@"com.apple.account.DeviceLocator"] ||
+                [acctType isEqual:@"com.apple.account.FindMyFriends"];
+    if (isAA) {
+        NSString *acctIdent = nabu_acct_ident(account);
+        id client = [self respondsToSelector:sel_registerName("client")]
+            ? ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("client")) : nil;
+        NSString *bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
+            ? ((id(*)(id, SEL))objc_msgSend)(client, sel_registerName("bundleID")) : nil;
+        NSString *cname = (client && [client respondsToSelector:sel_registerName("name")])
+            ? ((id(*)(id, SEL))objc_msgSend)(client, sel_registerName("name")) : nil;
+        NSString *clientTag = ([bid isKindOfClass:NSString.class] && bid.length > 0) ? [bid copy]
+                            : (([cname isKindOfClass:NSString.class] && cname.length > 0) ? [cname copy] : @"unknown");
+        const char *cstr = clientTag.UTF8String ?: "unknown";
+        BOOL isFindMy = (strstr(cstr, "findmy") != NULL || strstr(cstr, "searchpartyd") != NULL);
+        BOOL isInteractive = (strstr(cstr, "Preferences") != NULL || strstr(cstr, "Setup") != NULL ||
+                              strstr(cstr, "PurpleBuddy") != NULL || strstr(cstr, "AppleID") != NULL);
+        if (isFindMy) {
+            if (comp) {
+                void (^cb)(NSNumber *, NSError *) = comp;
+                cb(@1, nil);
+            }
+            return;
+        }
+        if (!isInteractive) {
+            pthread_mutex_lock(&g_aa_renew_mu);
+            NSArray<NSNumber *> *last = acctIdent ? g_aa_renewed[acctIdent] : nil;
+            BOOL recent = (last != nil && nabu_aa_monotonic_ms() - last[0].longLongValue < 60000LL);
+            long long answers = recent ? last[1].longLongValue + 1 : 0;
+            if (recent && acctIdent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
+            pthread_mutex_unlock(&g_aa_renew_mu);
+            if (recent) {
+                if (comp) {
+                    void (^cb)(NSNumber *, NSError *) = comp;
+                    cb(@(answers <= 5 ? 0 : 1), nil);
+                }
+                return;
+            }
+            if ([options isKindOfClass:NSDictionary.class] && ((NSDictionary *)options)[@"ShouldForce"]) {
+                NSMutableDictionary *m = [(NSDictionary *)options mutableCopy];
+                [m removeObjectForKey:@"ShouldForce"];
+                options = m;
+            }
+        }
+        void (^origCb)(NSNumber *, NSError *) = comp;
+        void (^wrap)(NSNumber *, NSError *) = ^(NSNumber *resObj, NSError *err) {
+            long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
+            if (rv == 0L && acctIdent) {
+                pthread_mutex_lock(&g_aa_renew_mu);
+                if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
+                g_aa_renewed[acctIdent] = @[ @(nabu_aa_monotonic_ms()), @0 ];
+                pthread_mutex_unlock(&g_aa_renew_mu);
+            }
+            if (origCb) origCb(resObj, err);
+        };
+        if (orig_acd_renew) orig_acd_renew(self, cmd, account, options, wrap);
+        return;
+    }
+    if (orig_acd_renew) orig_acd_renew(self, cmd, account, options, comp);
+}
+
+/* IDSSignInController & AIDAServiceOwnersManager (Preferences): avoid 180s APNs stall
+ * when signing into iCloud on non-SEP hardware without iMessage/FaceTime push registration. */
+static double (*orig_ids_signin_timeout)(id, SEL);
+static double nabu_ids_signin_timeout(id self, SEL cmd) {
+    double orig = orig_ids_signin_timeout ? orig_ids_signin_timeout(self, cmd) : 5.0;
+    return (orig > 5.0 || orig <= 0.0) ? 5.0 : orig;
+}
+
+static void (*orig_ids_signin_cred)(id, SEL, id, id, unsigned long long, BOOL, id);
+static void nabu_ids_signin_cred(id self, SEL cmd, id user, id cred, unsigned long long svc, BOOL waitReg, id comp) {
+    if (waitReg) os_log(OS_LOG_DEFAULT, "NABU AA16 ids-signin svc=%{public}llu wait=0", svc);
+    if (orig_ids_signin_cred) orig_ids_signin_cred(self, cmd, user, cred, svc, NO, comp);
+}
+
+static void (*orig_ids_signin_user)(id, SEL, id, unsigned long long, BOOL, id);
+static void nabu_ids_signin_user(id self, SEL cmd, id user, unsigned long long svc, BOOL waitReg, id comp) {
+    if (waitReg) os_log(OS_LOG_DEFAULT, "NABU AA16 ids-signin-nocred svc=%{public}llu wait=0", svc);
+    if (orig_ids_signin_user) orig_ids_signin_user(self, cmd, user, svc, NO, comp);
+}
+
+static void (*orig_aida_signin_svc)(id, SEL, id, id, id);
+static void nabu_aida_signin_svc(id self, SEL cmd, id service, id ctx, id comp) {
+    NSString *svcName = [service isKindOfClass:NSString.class] ? [(NSString *)service copy] : @"?";
+    int64_t t0 = nabu_aa_monotonic_ms();
+    void (^origCb)(BOOL, NSError *) = comp;
+    void (^wrap)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+        long long ms = (long long)(nabu_aa_monotonic_ms() - t0);
+        os_log(OS_LOG_DEFAULT, "NABU AA16 aida-signin svc=%{public}s ok=%{public}d err=%{public}ld ms=%{public}lld",
+            svcName.UTF8String ?: "?", ok ? 1 : 0, err ? (long)err.code : 0L, ms);
+        if (origCb) origCb(ok, err);
+    };
+    if (orig_aida_signin_svc) orig_aida_signin_svc(self, cmd, service, ctx, wrap);
+}
+
+/* RUIHTTPRequest (RemoteUI): align webview/Terms/2FA requests to provisioned GSA identity. */
+static void nabu_align_webview_mreq(NSMutableURLRequest *req, const char *tag);
+static void (*orig_aa_rui_load)(id, SEL, NSMutableURLRequest *);
+static void nabu_aa_rui_load(id self, SEL cmd, NSMutableURLRequest *req) {
+    nabu_align_webview_mreq(req, "rui_load");
+    if (orig_aa_rui_load) orig_aa_rui_load(self, cmd, req);
+}
+static void (*orig_aa_rui_load_main)(id, SEL, NSMutableURLRequest *);
+static void nabu_aa_rui_load_main(id self, SEL cmd, NSMutableURLRequest *req) {
+    nabu_align_webview_mreq(req, "rui_main");
+    if (orig_aa_rui_load_main) orig_aa_rui_load_main(self, cmd, req);
+}
+
 static void nabu_install_signout_hooks(void) {
     const char *p = getprogname();
     if (!p) return;
     unsigned added = 0;
     BOOL is_ui = (!strcmp(p, "Preferences") || !strcmp(p, "AppleIDSettings") ||
                   !strcmp(p, "AppleAccountUIService") || !strcmp(p, "AppleIDSetupUIService"));
+    BOOL is_prefs = (!strcmp(p, "Preferences"));
     BOOL is_accountsd = (!strcmp(p, "accountsd"));
+    {
+        static int h_rui1, h_rui2;
+        if (!h_rui1) {
+            Method m = class_getInstanceMethod(objc_getClass("RUIHTTPRequest"), sel_registerName("loadRequest:"));
+            if (m) { orig_aa_rui_load = (void *)method_setImplementation(m, (IMP)nabu_aa_rui_load); h_rui1 = 1; added++; }
+        }
+        if (!h_rui2) {
+            Method m = class_getInstanceMethod(objc_getClass("RUIHTTPRequest"), sel_registerName("_loadRequestMain:"));
+            if (m) { orig_aa_rui_load_main = (void *)method_setImplementation(m, (IMP)nabu_aa_rui_load_main); h_rui2 = 1; added++; }
+        }
+    }
+    if (is_prefs) {
+        static int h_ids_to, h_ids_cred, h_ids_user, h_aida_svc;
+        if (!h_ids_to) {
+            Method m = class_getInstanceMethod(objc_getClass("IDSSignInController"), sel_registerName("signInTimeout"));
+            if (m) { orig_ids_signin_timeout = (void *)method_setImplementation(m, (IMP)nabu_ids_signin_timeout); h_ids_to = 1; added++; }
+        }
+        if (!h_ids_cred) {
+            Method m = class_getInstanceMethod(objc_getClass("IDSSignInController"), sel_registerName("signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:"));
+            if (m) { orig_ids_signin_cred = (void *)method_setImplementation(m, (IMP)nabu_ids_signin_cred); h_ids_cred = 1; added++; }
+        }
+        if (!h_ids_user) {
+            Method m = class_getInstanceMethod(objc_getClass("IDSSignInController"), sel_registerName("signInUsername:onService:waitUntilRegistered:withCompletion:"));
+            if (m) { orig_ids_signin_user = (void *)method_setImplementation(m, (IMP)nabu_ids_signin_user); h_ids_user = 1; added++; }
+        }
+        if (!h_aida_svc) {
+            Method m = class_getInstanceMethod(objc_getClass("AIDAServiceOwnersManager"), sel_registerName("signInService:withContext:completion:"));
+            if (m) { orig_aida_signin_svc = (void *)method_setImplementation(m, (IMP)nabu_aida_signin_svc); h_aida_svc = 1; added++; }
+        }
+    }
     if (is_ui) {
         static int h_restore, h_loc_known, h_loc_en, h_ff_better, h_ff_redesign, h_dc_opts;
         if (!h_restore) {
@@ -518,10 +698,14 @@ static void nabu_install_signout_hooks(void) {
         }
     }
     if (is_accountsd) {
-        static int h_acd_rm, h_br_will, h_br_did;
+        static int h_acd_rm, h_acd_renew, h_br_will, h_br_did;
         if (!h_acd_rm) {
             Method m = class_getInstanceMethod(objc_getClass("ACDAccountNotifier"), sel_registerName("canRemoveAccount:inStore:error:"));
             if (m) { orig_acd_can_remove = (void *)method_setImplementation(m, (IMP)nabu_acd_can_remove); h_acd_rm = 1; added++; }
+        }
+        if (!h_acd_renew) {
+            Method m = class_getInstanceMethod(objc_getClass("ACDAccountStore"), sel_registerName("renewCredentialsForAccount:options:completion:"));
+            if (m) { orig_acd_renew = (void *)method_setImplementation(m, (IMP)nabu_acd_renew); h_acd_renew = 1; added++; }
         }
         if (!h_br_will) {
             Method m = class_getInstanceMethod(objc_getClass("BRAccountNotificationPlugin"), sel_registerName("account:willChangeWithType:inStore:oldAccount:"));
@@ -1018,7 +1202,7 @@ int nabu_appleaccount16_install(void){
 #ifndef NABU_AA_TEST
     nabu_install_signout_hooks();
 #endif
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=20 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=21 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){

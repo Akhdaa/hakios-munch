@@ -74,12 +74,13 @@ extern char **environ;
 #define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
 #define RW_ANI_PROV_APP_NAME     "Setup"
 #define RW_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
+#define RW_ANI_MESCAL_USER_AGENT "MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)"
 #define RW_ANI_STORE_FINISH_URL  "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
 #define RW_ANI_DEFAULT_RINFO     "17106176"
 
 /* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */
 #define RW_ANI_MAX_HDR_BYTES        4096u
-#define RW_ANI_MAX_BODY_BYTES       16384u
+#define RW_ANI_MAX_BODY_BYTES       65536u
 #define RW_ANI_MAX_PROV_SESSIONS    16u
 #define RW_ANI_PROV_SESSION_TTL_SEC 120LL
 #define RW_ANI_MAX_MD_CACHE         16u
@@ -1453,12 +1454,15 @@ struct AnisetteState {
 	std::string routing_info = RW_ANI_DEFAULT_RINFO;
 	std::unique_ptr<apple_auth::Profile> profile;
 	std::unique_ptr<apple_auth::Profile> store_profile;
+	std::unique_ptr<apple_auth::SapSession> sap_session;
 	std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles;
 	rw_prov_slot_meta_t prov_meta[RW_ANI_MAX_PROV_SESSIONS] = {};
 	std::unique_ptr<apple_auth::ProvisioningSession> prov_sessions[RW_ANI_MAX_PROV_SESSIONS];
 	uint32_t next_prov_sid = 1u;
 	rw_ani_backoff_t gsa_backoff = { 0u, 0LL };
 	rw_ani_backoff_t store_backoff = { 0u, 0LL };
+	rw_ani_backoff_t sap_backoff = { 0u, 0LL };
+	uint64_t sap_hits = 0ULL;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string identity_path(void) const { return state_dir + "/identity.json"; }
@@ -1933,6 +1937,123 @@ struct AnisetteState {
 		return out;
 	}
 
+	static NSData *extract_plist_binary(NSDictionary *dict, NSString *key) {
+		if (![dict isKindOfClass:[NSDictionary class]] || !key.length) return nil;
+		id v = dict[key];
+		if ([v isKindOfClass:[NSData class]]) return (NSData *)v;
+		if ([v isKindOfClass:[NSString class]]) {
+			return [[NSData alloc] initWithBase64EncodedString:(NSString *)v
+			    options:NSDataBase64DecodingIgnoreUnknownCharacters];
+		}
+		return nil;
+	}
+
+	bool prepare_sap_locked(void) {
+		if (sap_session && sap_session->ready()) return true;
+		int64_t now_ms = rw_ani_monotonic_ms();
+		if (rw_ani_backoff_is_open(&sap_backoff, now_ms)) {
+			return false;
+		}
+		NSDictionary *hdrs = @{ @"User-Agent": @RW_ANI_MESCAL_USER_AGENT };
+		long st = 0;
+		NSData *bagData = https_apple_ipv4(@"GET", @"https://init.itunes.apple.com/bag.xml?ix=6", hdrs, nil, &st);
+		if (st != 200 || !bagData.length) {
+			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] SAP bag fetch failed http=%ld\n", st);
+			return false;
+		}
+		NSDictionary *bag = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
+		NSString *certUrl = ([bag isKindOfClass:[NSDictionary class]] && [bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]])
+		    ? bag[@"sign-sap-setup-cert"] : nil;
+		NSString *setupUrl = ([bag isKindOfClass:[NSDictionary class]] && [bag[@"sign-sap-setup"] isKindOfClass:[NSString class]])
+		    ? bag[@"sign-sap-setup"] : nil;
+		if (!certUrl.length || !setupUrl.length) {
+			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] SAP bag missing URLs\n");
+			return false;
+		}
+		NSData *certResp = https_apple_ipv4(@"GET", certUrl, hdrs, nil, &st);
+		if (st != 200 || !certResp.length) {
+			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] SAP cert fetch failed http=%ld\n", st);
+			return false;
+		}
+		NSDictionary *certDoc = [NSPropertyListSerialization propertyListWithData:certResp options:0 format:NULL error:nil];
+		NSData *certBytes = extract_plist_binary(certDoc, @"sign-sap-setup-cert");
+		if (!certBytes.length) {
+			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] SAP cert missing binary\n");
+			return false;
+		}
+		try {
+			auto pending = std::make_unique<apple_auth::SapSession>(
+			    apple_auth::ByteView((const uint8_t *)certBytes.bytes, certBytes.length),
+			    apple_auth::SapPlatform::macos);
+			auto req_view = pending->request();
+			NSData *reqBuf = [NSData dataWithBytes:req_view.data() length:req_view.size()];
+			NSData *setupBody = [NSPropertyListSerialization dataWithPropertyList:@{ @"sign-sap-setup-buffer": reqBuf }
+			    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+			if (!setupBody.length) {
+				(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				return false;
+			}
+			NSDictionary *setupHdrs = @{
+				@"User-Agent": @RW_ANI_MESCAL_USER_AGENT,
+				@"Content-Type": @"application/x-plist",
+			};
+			NSData *setupResp = https_apple_ipv4(@"POST", setupUrl, setupHdrs, setupBody, &st);
+			if (st != 200 || !setupResp.length) {
+				(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				fprintf(stderr, "[redwood_anisetted] SAP setup failed http=%ld\n", st);
+				return false;
+			}
+			NSDictionary *setupDoc = [NSPropertyListSerialization propertyListWithData:setupResp options:0 format:NULL error:nil];
+			NSData *replyBuf = extract_plist_binary(setupDoc, @"sign-sap-setup-buffer");
+			if (!replyBuf.length) {
+				(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+				fprintf(stderr, "[redwood_anisetted] SAP setup missing reply buffer\n");
+				return false;
+			}
+			pending->finish(apple_auth::ByteView((const uint8_t *)replyBuf.bytes, replyBuf.length));
+			sap_session = std::move(pending);
+			rw_ani_backoff_on_success(&sap_backoff);
+			fprintf(stderr, "[redwood_anisetted] SAP-200 session ready\n");
+			return true;
+		} catch (const std::exception &e) {
+			sap_session.reset();
+			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] SAP setup exception: %s\n", e.what());
+			return false;
+		}
+	}
+
+	bool mescal_sign(const std::vector<uint8_t> &body, std::vector<uint8_t> &sig_out) {
+		sig_out.clear();
+		pthread_mutex_lock(&mu);
+		if (!sap_session || !sap_session->ready()) {
+			if (!prepare_sap_locked()) {
+				pthread_mutex_unlock(&mu);
+				return false;
+			}
+		}
+		try {
+			auto sig = sap_session->sign(apple_auth::ByteView(body.data(), body.size()));
+			sig_out.assign(sig.begin(), sig.end());
+			++sap_hits;
+			if (sap_hits <= 10u || (sap_hits % 50u) == 0u) {
+				fprintf(stderr, "[redwood_anisetted] SAP-200 sign #%llu in=%zu -> sig=%zu\n",
+				    (unsigned long long)sap_hits, body.size(), sig_out.size());
+			}
+			pthread_mutex_unlock(&mu);
+			return !sig_out.empty();
+		} catch (const std::exception &e) {
+			sap_session.reset();
+			fprintf(stderr, "[redwood_anisetted] SAP-200 sign error: %s\n", e.what());
+			pthread_mutex_unlock(&mu);
+			return false;
+		}
+	}
+
 	std::string build_kbsync_json(uint64_t dsid, const std::string &hw_hex_opt) {
 		if (dsid == 0ULL) return "";
 		std::string guid_hex;
@@ -2249,7 +2370,7 @@ struct AnisetteState {
 		out.reserve(256u + ri.size() + ver.size());
 		char head[160];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"rinfo\":\"",
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"mescal\":true,\"rinfo\":\"",
 		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
@@ -2925,6 +3046,25 @@ send_http_json(int cfd, int status, const char *reason, const std::string &body)
 	}
 }
 
+static void
+send_http_binary(int cfd, int status, const char *reason, const uint8_t *data, size_t len)
+{
+	char hdr[256];
+	int n = snprintf(hdr, sizeof(hdr),
+	    "HTTP/1.1 %d %s\r\n"
+	    "Content-Type: application/octet-stream\r\n"
+	    "Content-Length: %zu\r\n"
+	    "Cache-Control: no-store\r\n"
+	    "Connection: close\r\n\r\n",
+	    status, reason, len);
+	if (n > 0) {
+		send_all(cfd, hdr, (size_t)n);
+	}
+	if (data && len > 0u) {
+		send_all(cfd, data, len);
+	}
+}
+
 static const char *
 http_reason(int status)
 {
@@ -3168,7 +3308,7 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		if (path_is_endpoint(path, "/kbsync")) {
+		if (path_is_endpoint(path, "/kbsync") || path_is_endpoint(path, "/v1/kbsync")) {
 			uint64_t dsid = 0ULL;
 			std::string hw_opt;
 			(void)parse_query_params(path, &dsid, NULL, &hw_opt);
@@ -3182,6 +3322,23 @@ handle_client(int cfd)
 				send_http_json(cfd, 200, "OK", body);
 			} else {
 				send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"kbsync_failed\"}");
+			}
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/mescal-sign") || path_is_endpoint(path, "/sign")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			struct timeval stv = { 15, 0 };
+			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+			std::vector<uint8_t> sig;
+			if (g_state.mescal_sign(req_body, sig)) {
+				send_http_binary(cfd, 200, "OK", sig.data(), sig.size());
+			} else {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"mescal_sign_failed\"}");
 			}
 			close(cfd);
 			return;

@@ -376,6 +376,96 @@ static void hook_ak_srl_sign_comp(id self, SEL cmd, NSMutableURLRequest *req, vo
     });
 }
 
+/* RUIHTTPRequest (RemoteUI): align GSA/iCloud/AppleID headers on RemoteUI web requests. */
+static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest *);
+static void hook_rui_load_req(id self, SEL cmd, NSMutableURLRequest *req) {
+    ak_align_srl_request(req);
+    if (orig_rui_load_req) orig_rui_load_req(self, cmd, req);
+}
+
+static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest *);
+static void hook_rui_load_req_main(id self, SEL cmd, NSMutableURLRequest *req) {
+    ak_align_srl_request(req);
+    if (orig_rui_load_req_main) orig_rui_load_req_main(self, cmd, req);
+}
+
+/* AKAbsintheSigner: route Absinthe signatures through local munch_nacd (127.0.0.1:19836)
+ * with fast 5s dead-backoff, avoiding -42184 poison headers when NAC is unavailable. */
+static _Atomic int64_t g_ak_nac_dead_until_ms = 0;
+
+static NSData *ak_fetch_nac_sig(NSData *body) {
+    int64_t now = monotonic_ms();
+    if (now < atomic_load(&g_ak_nac_dead_until_ms)) return nil;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+    struct timeval tv = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in addr = {
+        .sin_len = sizeof addr,
+        .sin_family = AF_INET,
+        .sin_port = htons(19836),
+        .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}
+    };
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        atomic_store(&g_ak_nac_dead_until_ms, now + 5000LL);
+        return nil;
+    }
+    NSData *payload = ([body isKindOfClass:NSData.class] && body.length > 0) ? body : [NSData data];
+    NSMutableData *req = [NSMutableData data];
+    NSString *hdr = [NSString stringWithFormat:
+        @"POST /absinthe-sign HTTP/1.1\r\nHost: 127.0.0.1:19836\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+        (unsigned long)payload.length];
+    [req appendData:[hdr dataUsingEncoding:NSUTF8StringEncoding]];
+    if (payload.length > 0) [req appendData:payload];
+    const uint8_t *p = req.bytes;
+    size_t rem = req.length;
+    while (rem > 0) {
+        ssize_t n = send(fd, p, rem, 0);
+        if (n <= 0) { close(fd); atomic_store(&g_ak_nac_dead_until_ms, now + 5000LL); return nil; }
+        p += n;
+        rem -= (size_t)n;
+    }
+    NSMutableData *resp = [NSMutableData data];
+    uint8_t buf[4096];
+    ssize_t n;
+    while (resp.length < 32768 && (n = recv(fd, buf, sizeof buf, 0)) > 0) {
+        [resp appendBytes:buf length:(size_t)n];
+    }
+    close(fd);
+    if (resp.length < 12) return nil;
+    const char *rb = (const char *)resp.bytes;
+    const char *end = memmem(rb, resp.length, "\r\n\r\n", 4);
+    int st = 0;
+    sscanf(rb, "HTTP/%*s %d", &st);
+    if (st != 200 || !end) return nil;
+    size_t off = (size_t)((end + 4) - rb);
+    if (off >= resp.length) return nil;
+    return [NSData dataWithBytes:rb + off length:resp.length - off];
+}
+
+static NSString *hook_ak_absinthe_sig_req(id self, SEL cmd, NSURLRequest *req) {
+    (void)self; (void)cmd;
+    NSData *sig = ak_fetch_nac_sig([req isKindOfClass:NSURLRequest.class] ? req.HTTPBody : nil);
+    return sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+}
+
+static void hook_ak_absinthe_sig_req_comp(id self, SEL cmd, NSURLRequest *req, void (^completion)(NSString *, NSError *)) {
+    (void)self; (void)cmd;
+    if (!completion) return;
+    void (^cb)(NSString *, NSError *) = [completion copy];
+    NSData *bodyCopy = ([req isKindOfClass:NSURLRequest.class] && req.HTTPBody) ? [req.HTTPBody copy] : [NSData data];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = ak_fetch_nac_sig(bodyCopy);
+            cb(sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+        }
+    });
+}
+
 static void (*orig_req_add_attest)(id, SEL);
 static void hook_req_add_attest(NSMutableURLRequest *self, SEL cmd) {
     if (orig_req_add_attest) orig_req_add_attest(self, cmd);
@@ -532,6 +622,18 @@ static NSData *hook_public_aps_token(id self, SEL cmd) {
     return nil;
 }
 
+static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
+static BOOL hook_ak_should_process_push(id self, SEL cmd, id message, id account) {
+    if (message && [message respondsToSelector:sel_registerName("command")]) {
+        NSUInteger pcmd = ((NSUInteger(*)(id, SEL))objc_msgSend)(message, sel_registerName("command"));
+        if (pcmd == 100) {
+            os_log(OS_LOG_DEFAULT, "NABU AKD16 suppress-2fa-push cmd=100");
+            return NO;
+        }
+    }
+    return orig_ak_should_process_push ? orig_ak_should_process_push(self, cmd, message, account) : NO;
+}
+
 static unsigned replace_method(const char *cls_name, const char *sel_name, IMP imp, IMP *orig_out) {
     Class cls = objc_getClass(cls_name);
     if (!cls) return 0;
@@ -588,23 +690,32 @@ static void install_akd_hooks(void) {
     n += replace_method("AKAppleIDServerResourceLoadDelegate", "signRequest:", (IMP)hook_ak_srl_sign, (IMP *)&orig_ak_srl_sign);
     n += replace_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", (IMP)hook_ak_srl_common, (IMP *)&orig_ak_srl_common);
     n += replace_method("AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:", (IMP)hook_ak_srl_sign_comp, (IMP *)&orig_ak_srl_sign_comp);
+    /* AKAbsintheSigner (2) & RUIHTTPRequest (2) */
+    n += replace_method("AKAbsintheSigner", "signatureForURLRequest:", (IMP)hook_ak_absinthe_sig_req, NULL);
+    n += replace_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:", (IMP)hook_ak_absinthe_sig_req_comp, NULL);
+    n += replace_method("RUIHTTPRequest", "loadRequest:", (IMP)hook_rui_load_req, (IMP *)&orig_rui_load_req);
+    n += replace_method("RUIHTTPRequest", "_loadRequestMain:", (IMP)hook_rui_load_req_main, (IMP *)&orig_rui_load_req_main);
     /* AIASSession (AppleIDAuthSupport.framework) */
     dlopen("/System/Library/PrivateFrameworks/AppleIDAuthSupport.framework/AppleIDAuthSupport", RTLD_NOW | RTLD_LOCAL);
     n += replace_method("AIASSession",
         "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
         (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url);
-    /* AKAppleIDPushHelperService (1) */
+    /* AKAppleIDPushHelperService (2) */
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=8 aias=%{public}d aias_on=%{public}d mac_ci=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_aias_hook() ? 1 : 0, ak_want_mac_client_info() ? 1 : 0);
+    n += replace_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:", (IMP)hook_ak_should_process_push, (IMP *)&orig_ak_should_process_push);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=9 aias=%{public}d aias_on=%{public}d mac_ci=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_aias_hook() ? 1 : 0, ak_want_mac_client_info() ? 1 : 0);
 }
 
 static void install_aias_late(void) {
-    if (orig_aias_req_with_url != NULL) return;
-    if (replace_method("AIASSession",
-        "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
-        (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url)) {
+    if (orig_aias_req_with_url == NULL &&
+        replace_method("AIASSession",
+            "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
+            (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url)) {
         os_log(OS_LOG_DEFAULT, "NABU AKD16 late-hook aias=1");
     }
+    static int h_rui1, h_rui2;
+    if (!h_rui1 && replace_method("RUIHTTPRequest", "loadRequest:", (IMP)hook_rui_load_req, (IMP *)&orig_rui_load_req)) h_rui1 = 1;
+    if (!h_rui2 && replace_method("RUIHTTPRequest", "_loadRequestMain:", (IMP)hook_rui_load_req_main, (IMP *)&orig_rui_load_req_main)) h_rui2 = 1;
 }
 
 static void on_image_added(const struct mach_header *hdr, intptr_t slide) {
