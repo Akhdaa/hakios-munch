@@ -4353,9 +4353,10 @@ static struct see_stream {
 	uint64_t lease_until;           /* now_us(), accessed atomically */
 	struct hakios_rotv data;
 } streams[] = {
-	[SEE_ROTV] = { .name = "rotation", .types = { "rotv", "geomag_rv" }, .hz = 20, .data = { .status = -1 } },
-	[SEE_ACCEL] = { .name = "accelerometer", .types = { "accel", NULL }, .hz = 50, .data = { .status = -1 } },
-	[SEE_GYRO] = { .name = "gyroscope", .types = { "gyro", NULL }, .hz = 50, .data = { .status = -1 } },
+	/* Ported rates from printlndarling/hakios-thyme a667e598 (200 Hz accel/gyro, 50 Hz rotv). */
+	[SEE_ROTV] = { .name = "rotation", .types = { "rotv", "geomag_rv" }, .hz = 50, .data = { .status = -1 } },
+	[SEE_ACCEL] = { .name = "accelerometer", .types = { "accel", NULL }, .hz = 200, .data = { .status = -1 } },
+	[SEE_GYRO] = { .name = "gyroscope", .types = { "gyro", NULL }, .hz = 200, .data = { .status = -1 } },
 };
 #define STREAMS                 (sizeof(streams) / sizeof(streams[0]))
 
