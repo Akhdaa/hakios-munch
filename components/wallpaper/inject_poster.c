@@ -27,9 +27,13 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <mach/mach_time.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/lock.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -644,9 +648,432 @@ watchdogs_off_later(void *context)
 	render_timeouts_longer();
 }
 
+
+/*
+ * PosterKit idle-pause & background suspend (adapted from
+ * kieled/hakios-xnu-kernel-infiniti 410922cc and e9e363d8 for Darwin 27.2).
+ *
+ * Dynamic poster extensions keep rendering via CADisplayLink / MTKView after
+ * initial wallpaper frames complete, burning GPU/CPU when idle or occluded.
+ * After POSTER_GRACE_MS (and at least POSTER_MIN_TICKS callbacks) or when
+ * backgrounded, pause tracked links; resume immediately on foreground/active.
+ *
+ * Opt-out: boot-arg poster_idle_pause=0 or env POSTER_IDLE_PAUSE=0.
+ */
+#define POSTER_MAX_LINKS        16u
+#define POSTER_GRACE_MS         5000u
+#define POSTER_IDLE_PAUSE_MS    4000u
+#define POSTER_POLL_MS          500u
+#define POSTER_MIN_TICKS        6u
+
+struct poster_link_slot {
+	id link;
+	BOOL caller_paused;
+	BOOL idle_paused;
+};
+
+static os_unfair_lock poster_pause_lock = OS_UNFAIR_LOCK_INIT;
+static struct poster_link_slot poster_links[POSTER_MAX_LINKS];
+static id poster_mtk_views[POSTER_MAX_LINKS];
+static BOOL poster_mtk_caller_paused[POSTER_MAX_LINKS];
+static BOOL poster_mtk_idle_paused[POSTER_MAX_LINKS];
+static bool poster_bg;
+static bool poster_paused_now;
+static bool poster_pause_started;
+static bool poster_dl_hooked;
+static bool poster_mtk_hooked;
+static bool poster_obs_registered;
+static uint64_t poster_start_ms;
+static uint64_t poster_last_active_ms;
+static uint64_t poster_tick_count;
+static mach_timebase_info_data_t poster_tb;
+
+typedef id (*dl_create_fn)(id, SEL, id, SEL);
+typedef void (*dl_set_paused_fn)(id, SEL, BOOL);
+typedef void (*dl_invalidate_fn)(id, SEL);
+typedef void (*mtk_set_paused_fn)(id, SEL, BOOL);
+
+static dl_create_fn orig_dl_create;
+static dl_set_paused_fn orig_dl_set_paused;
+static dl_invalidate_fn orig_dl_invalidate;
+static mtk_set_paused_fn orig_mtk_set_paused;
+
+static uint64_t
+poster_now_ms(void)
+{
+	if (poster_tb.denom == 0) {
+		mach_timebase_info(&poster_tb);
+	}
+	uint64_t ns = (uint64_t)((__uint128_t)mach_absolute_time() * poster_tb.numer / poster_tb.denom);
+	return ns / 1000000ull;
+}
+
+static bool
+poster_is_extension(void)
+{
+	const char *name = getprogname();
+
+	return name != NULL && strcmp(name, "PosterBoard") != 0;
+}
+
+static bool
+poster_idle_enabled(void)
+{
+	const char *env = getenv("POSTER_IDLE_PAUSE");
+
+	if (env != NULL && strcmp(env, "0") == 0) {
+		return false;
+	}
+	if (boot_arg_given("poster_idle_pause=0")) {
+		return false;
+	}
+	return poster_is_extension();
+}
+
+static void
+poster_apply_pause(BOOL want_pause)
+{
+	id dl_to_call[POSTER_MAX_LINKS];
+	BOOL dl_arg[POSTER_MAX_LINKS];
+	unsigned dl_n = 0;
+	id mtk_to_call[POSTER_MAX_LINKS];
+	BOOL mtk_arg[POSTER_MAX_LINKS];
+	unsigned mtk_n = 0;
+
+	os_unfair_lock_lock(&poster_pause_lock);
+	poster_paused_now = want_pause;
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_links[i].link == nil) {
+			continue;
+		}
+		if (want_pause && !poster_links[i].caller_paused && !poster_links[i].idle_paused) {
+			poster_links[i].idle_paused = YES;
+			dl_to_call[dl_n] = (id)CFRetain((CFTypeRef)poster_links[i].link);
+			dl_arg[dl_n] = YES;
+			dl_n++;
+		} else if (!want_pause && poster_links[i].idle_paused) {
+			poster_links[i].idle_paused = NO;
+			if (!poster_links[i].caller_paused) {
+				dl_to_call[dl_n] = (id)CFRetain((CFTypeRef)poster_links[i].link);
+				dl_arg[dl_n] = NO;
+				dl_n++;
+			}
+		}
+	}
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_mtk_views[i] == nil) {
+			continue;
+		}
+		if (want_pause && !poster_mtk_caller_paused[i] && !poster_mtk_idle_paused[i]) {
+			poster_mtk_idle_paused[i] = YES;
+			mtk_to_call[mtk_n] = (id)CFRetain((CFTypeRef)poster_mtk_views[i]);
+			mtk_arg[mtk_n] = YES;
+			mtk_n++;
+		} else if (!want_pause && poster_mtk_idle_paused[i]) {
+			poster_mtk_idle_paused[i] = NO;
+			if (!poster_mtk_caller_paused[i]) {
+				mtk_to_call[mtk_n] = (id)CFRetain((CFTypeRef)poster_mtk_views[i]);
+				mtk_arg[mtk_n] = NO;
+				mtk_n++;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&poster_pause_lock);
+
+	for (unsigned i = 0; i < dl_n; i++) {
+		if (orig_dl_set_paused != NULL) {
+			orig_dl_set_paused(dl_to_call[i], sel_registerName("setPaused:"), dl_arg[i]);
+		}
+		CFRelease((CFTypeRef)dl_to_call[i]);
+	}
+	for (unsigned i = 0; i < mtk_n; i++) {
+		if (orig_mtk_set_paused != NULL) {
+			orig_mtk_set_paused(mtk_to_call[i], sel_registerName("setPaused:"), mtk_arg[i]);
+		}
+		CFRelease((CFTypeRef)mtk_to_call[i]);
+	}
+}
+
+static void
+poster_track_link(id link)
+{
+	if (link == nil) {
+		return;
+	}
+	os_unfair_lock_lock(&poster_pause_lock);
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_links[i].link == link) {
+			os_unfair_lock_unlock(&poster_pause_lock);
+			return;
+		}
+	}
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_links[i].link == nil) {
+			poster_links[i].link = (id)CFRetain((CFTypeRef)link);
+			poster_links[i].caller_paused = NO;
+			poster_links[i].idle_paused = NO;
+			poster_tick_count++;
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&poster_pause_lock);
+}
+
+static id
+hook_dl_create(id self, SEL selector, id target, SEL target_sel)
+{
+	id link = orig_dl_create(self, selector, target, target_sel);
+
+	poster_track_link(link);
+	return link;
+}
+
+static void
+hook_dl_set_paused(id self, SEL selector, BOOL paused)
+{
+	BOOL effective = paused;
+
+	os_unfair_lock_lock(&poster_pause_lock);
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_links[i].link == self) {
+			poster_links[i].caller_paused = paused;
+			if (paused) {
+				poster_links[i].idle_paused = NO;
+			} else {
+				poster_tick_count++;
+				poster_last_active_ms = poster_now_ms();
+				if (poster_paused_now) {
+					poster_links[i].idle_paused = YES;
+					effective = YES;
+				}
+			}
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&poster_pause_lock);
+	orig_dl_set_paused(self, selector, effective);
+}
+
+static void
+hook_dl_invalidate(id self, SEL selector)
+{
+	id release_me = nil;
+
+	os_unfair_lock_lock(&poster_pause_lock);
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_links[i].link == self) {
+			release_me = poster_links[i].link;
+			poster_links[i].link = nil;
+			poster_links[i].caller_paused = NO;
+			poster_links[i].idle_paused = NO;
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&poster_pause_lock);
+	orig_dl_invalidate(self, selector);
+	if (release_me != nil) {
+		CFRelease((CFTypeRef)release_me);
+	}
+}
+
+static void
+hook_mtk_set_paused(id self, SEL selector, BOOL paused)
+{
+	BOOL effective = paused;
+
+	os_unfair_lock_lock(&poster_pause_lock);
+	int slot = -1;
+	for (unsigned i = 0; i < POSTER_MAX_LINKS; i++) {
+		if (poster_mtk_views[i] == self) {
+			slot = (int)i;
+			break;
+		}
+		if (poster_mtk_views[i] == nil && slot < 0) {
+			slot = (int)i;
+		}
+	}
+	if (slot >= 0) {
+		if (poster_mtk_views[slot] == nil) {
+			poster_mtk_views[slot] = (id)CFRetain((CFTypeRef)self);
+		}
+		poster_mtk_caller_paused[slot] = paused;
+		if (paused) {
+			poster_mtk_idle_paused[slot] = NO;
+		} else {
+			poster_tick_count++;
+			poster_last_active_ms = poster_now_ms();
+			if (poster_paused_now) {
+				poster_mtk_idle_paused[slot] = YES;
+				effective = YES;
+			}
+		}
+	}
+	os_unfair_lock_unlock(&poster_pause_lock);
+	orig_mtk_set_paused(self, selector, effective);
+}
+
+static void
+poster_on_background(__unused id self, __unused SEL sel, __unused id note)
+{
+	os_unfair_lock_lock(&poster_pause_lock);
+	poster_bg = true;
+	os_unfair_lock_unlock(&poster_pause_lock);
+	poster_apply_pause(YES);
+}
+
+static void
+poster_on_foreground(__unused id self, __unused SEL sel, __unused id note)
+{
+	uint64_t now = poster_now_ms();
+
+	os_unfair_lock_lock(&poster_pause_lock);
+	poster_bg = false;
+	poster_last_active_ms = now;
+	os_unfair_lock_unlock(&poster_pause_lock);
+	poster_apply_pause(NO);
+}
+
+static void
+poster_poll_timer(void *context)
+{
+	(void)context;
+	uint64_t now = poster_now_ms();
+	BOOL want_pause = NO;
+	BOOL changed = NO;
+
+	os_unfair_lock_lock(&poster_pause_lock);
+	if (poster_bg) {
+		want_pause = YES;
+	} else if (now >= poster_start_ms + POSTER_GRACE_MS &&
+	    poster_tick_count >= POSTER_MIN_TICKS &&
+	    now >= poster_last_active_ms + POSTER_IDLE_PAUSE_MS) {
+		want_pause = YES;
+	}
+	changed = (want_pause != poster_paused_now);
+	os_unfair_lock_unlock(&poster_pause_lock);
+
+	if (changed) {
+		poster_apply_pause(want_pause);
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)POSTER_POLL_MS * NSEC_PER_MSEC),
+	    dispatch_get_main_queue(), NULL, poster_poll_timer);
+}
+
+static void
+poster_install_pause_hooks(void)
+{
+	os_unfair_lock_lock(&poster_pause_lock);
+	bool need_dl = !poster_dl_hooked;
+	bool need_mtk = !poster_mtk_hooked;
+	bool need_obs = !poster_obs_registered;
+	os_unfair_lock_unlock(&poster_pause_lock);
+
+	if (need_dl) {
+		Class dl = objc_getClass("CADisplayLink");
+		Method m_new = dl ? class_getClassMethod(dl, sel_registerName("displayLinkWithTarget:selector:")) : NULL;
+		Method m_pause = dl ? class_getInstanceMethod(dl, sel_registerName("setPaused:")) : NULL;
+		Method m_inv = dl ? class_getInstanceMethod(dl, sel_registerName("invalidate")) : NULL;
+
+		if (m_new && m_pause && m_inv) {
+			os_unfair_lock_lock(&poster_pause_lock);
+			if (!poster_dl_hooked) {
+				orig_dl_create = (dl_create_fn)method_setImplementation(m_new, (IMP)hook_dl_create);
+				orig_dl_set_paused = (dl_set_paused_fn)method_setImplementation(m_pause, (IMP)hook_dl_set_paused);
+				orig_dl_invalidate = (dl_invalidate_fn)method_setImplementation(m_inv, (IMP)hook_dl_invalidate);
+				poster_dl_hooked = true;
+			}
+			os_unfair_lock_unlock(&poster_pause_lock);
+		}
+	}
+	if (need_mtk) {
+		Class mtk = objc_getClass("MTKView");
+		Method m_pause = mtk ? class_getInstanceMethod(mtk, sel_registerName("setPaused:")) : NULL;
+
+		if (m_pause) {
+			os_unfair_lock_lock(&poster_pause_lock);
+			if (!poster_mtk_hooked) {
+				orig_mtk_set_paused = (mtk_set_paused_fn)method_setImplementation(m_pause, (IMP)hook_mtk_set_paused);
+				poster_mtk_hooked = true;
+			}
+			os_unfair_lock_unlock(&poster_pause_lock);
+		}
+	}
+	if (need_obs) {
+		Class nc_cls = objc_getClass("NSNotificationCenter");
+		if (nc_cls != Nil) {
+			static const char *const bg_names[] = {
+				"UIApplicationDidEnterBackgroundNotification",
+				"UISceneDidEnterBackgroundNotification",
+			};
+			static const char *const fg_names[] = {
+				"UIApplicationWillEnterForegroundNotification",
+				"UIApplicationDidBecomeActiveNotification",
+				"UISceneWillEnterForegroundNotification",
+				"UISceneDidActivateNotification",
+			};
+			Class obs_cls = objc_getClass("DarwinPosterPauseObserver");
+			if (obs_cls == Nil) {
+				obs_cls = objc_allocateClassPair(objc_getClass("NSObject"), "DarwinPosterPauseObserver", 0);
+				if (obs_cls != Nil) {
+					class_addMethod(obs_cls, sel_registerName("onBackground:"), (IMP)poster_on_background, "v@:@");
+					class_addMethod(obs_cls, sel_registerName("onForeground:"), (IMP)poster_on_foreground, "v@:@");
+					objc_registerClassPair(obs_cls);
+				}
+			}
+			id nc = ((id (*)(id, SEL))objc_msgSend)((id)nc_cls, sel_registerName("defaultCenter"));
+			if (obs_cls != Nil && nc != nil) {
+				id obs = ((id (*)(id, SEL))objc_msgSend)((id)obs_cls, sel_registerName("new"));
+				SEL add = sel_registerName("addObserver:selector:name:object:");
+				for (unsigned i = 0; i < sizeof(bg_names) / sizeof(bg_names[0]); i++) {
+					CFStringRef nm = CFStringCreateWithCString(NULL, bg_names[i], kCFStringEncodingUTF8);
+					((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(nc, add, obs,
+					    sel_registerName("onBackground:"), (id)nm, nil);
+					CFRelease(nm);
+				}
+				for (unsigned i = 0; i < sizeof(fg_names) / sizeof(fg_names[0]); i++) {
+					CFStringRef nm = CFStringCreateWithCString(NULL, fg_names[i], kCFStringEncodingUTF8);
+					((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(nc, add, obs,
+					    sel_registerName("onForeground:"), (id)nm, nil);
+					CFRelease(nm);
+				}
+				os_unfair_lock_lock(&poster_pause_lock);
+				poster_obs_registered = true;
+				os_unfair_lock_unlock(&poster_pause_lock);
+			}
+		}
+	}
+}
+
+static void
+poster_pause_image_added(__unused const struct mach_header *hdr, __unused intptr_t slide)
+{
+	if (!poster_dl_hooked || !poster_mtk_hooked || !poster_obs_registered) {
+		poster_install_pause_hooks();
+	}
+}
+
+static void
+poster_idle_pause_init(void)
+{
+	if (poster_pause_started || !poster_idle_enabled()) {
+		return;
+	}
+	poster_pause_started = true;
+	poster_start_ms = poster_last_active_ms = poster_now_ms();
+	poster_install_pause_hooks();
+	_dyld_register_func_for_add_image(poster_pause_image_added);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)POSTER_POLL_MS * NSEC_PER_MSEC),
+	    dispatch_get_main_queue(), NULL, poster_poll_timer);
+	say("darwin: PosterKit: idle-pause enabled (poster_idle_pause=0 to disable)\n");
+}
+
 __attribute__((constructor)) static void
 poster_init(void)
 {
+	poster_idle_pause_init();
+	if (poster_is_extension()) {
+		return;
+	}
 	if (software_metal()) {
 		watchdogs_off();
 		snapshot_timeouts_longer();

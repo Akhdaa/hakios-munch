@@ -72,6 +72,18 @@ static uint64_t quality_at;                     /* when it is asked next (0: not
 
 static struct darwin_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
+static uint64_t heard_at_us;
+static uint8_t joined_bssid[6];
+static bool joined_valid;
+
+static uint64_t
+sta_now_us(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000ull;
+}
 static struct darwin_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
@@ -271,6 +283,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			error = ops->scan(&scan);
 			lck_mtx_lock(&sta_lock);
 			heard_count = 0;
+			heard_at_us = sta_now_us();
 			lck_mtx_unlock(&sta_lock);
 			ops->heard(heard_one, NULL);
 			darwin_apple80211_event(DARWIN_STA_SCAN_DONE, error);
@@ -507,6 +520,16 @@ darwin_sta_heard(unsigned index, struct darwin_sta_bss *bss)
 	lck_mtx_lock(&sta_lock);
 	if ((there = index < heard_count)) {
 		*bss = heard[index];
+		/* Only the joined network is heard now; cached APs keep aging (melvincarroz/ios-hyper e575c485). */
+		if (joined_valid && memcmp(bss->bssid, joined_bssid, sizeof(joined_bssid)) == 0) {
+			bss->age_ms = 0;
+		} else if (heard_at_us != 0) {
+			uint64_t now_us = sta_now_us();
+			uint64_t add_ms = now_us > heard_at_us ? (now_us - heard_at_us) / 1000ull : 0;
+			uint64_t age = (uint64_t)bss->age_ms + add_ms;
+
+			bss->age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+		}
 	}
 	lck_mtx_unlock(&sta_lock);
 	return there;
@@ -526,6 +549,13 @@ darwin_sta_state(struct darwin_sta_state *state)
 	if (ops != NULL) {
 		ops->state(state);
 		lck_mtx_lock(&sta_lock);
+		if (state->phase == DARWIN_STA_JOINED) {
+			state->bss.age_ms = 0;
+			memcpy(joined_bssid, state->bss.bssid, sizeof(joined_bssid));
+			joined_valid = true;
+		} else {
+			joined_valid = false;
+		}
 		sta_reads--;
 		lck_mtx_unlock(&sta_lock);
 		thread_wakeup((event_t)&sta_calls);

@@ -448,7 +448,7 @@ for f in $T/var/preferences/FeatureFlags/Domain/*.plist; do
 		"${f##*/}" "${f##*/}" >> $T/etc/var.skel
 done
 # PosterBoard: a first wallpaper that draws without Metal, the collections poster (src: components/wallpaper/inject_poster.c)
-echo "/darwin/lib/libdarwin-poster.dylib PosterBoard" >> $T/etc/inject.conf
+echo "/darwin/lib/libdarwin-poster.dylib PosterBoard MercuryPosterExtension AegirPoster CollectionsPoster EmojiPosterExtension GradientPosterExtension ClockPosterExtension PhotosPosterProvider" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/darwin/lib/libdarwin-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):

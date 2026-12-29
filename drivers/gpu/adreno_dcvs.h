@@ -15,12 +15,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define ADRENO_DCVS_BURST_UP    88
 #define ADRENO_DCVS_UP          65
 #define ADRENO_DCVS_DOWN        35
+#define ADRENO_DCVS_IDLE        10
 #define ADRENO_DCVS_DOWN_COUNT  12
 #define ADRENO_DCVS_HOT_KHZ     587000
 #define ADRENO_DCVS_WINDOW_MS   50
 
+/* Stepped ramp adapted from kieled/hakios-xnu-kernel-infiniti e9e363d8 for 5-OPP Adreno 650. */
 static inline uint32_t
 adreno_dcvs_next(const uint32_t *khz, uint32_t index, uint32_t percent,
     uint32_t *down_count, uint32_t high, uint32_t low, bool hot)
@@ -35,11 +38,17 @@ adreno_dcvs_next(const uint32_t *khz, uint32_t index, uint32_t percent,
 	if (index > high) {
 		next = high;
 		*down_count = 0;
+	} else if (percent >= ADRENO_DCVS_BURST_UP && index < high) {
+		next = index + 2 <= high ? index + 2 : high;
+		*down_count = 0;
 	} else if (percent > ADRENO_DCVS_UP && index < high) {
 		next = index + 1;
 		*down_count = 0;
 	} else if (percent < ADRENO_DCVS_DOWN && index > low) {
-		if (++*down_count >= ADRENO_DCVS_DOWN_COUNT) {
+		uint32_t step = percent <= ADRENO_DCVS_IDLE ? 2u : 1u;
+
+		*down_count += step;
+		if (*down_count >= ADRENO_DCVS_DOWN_COUNT) {
 			next = index - 1;
 			*down_count = 0;
 		}
