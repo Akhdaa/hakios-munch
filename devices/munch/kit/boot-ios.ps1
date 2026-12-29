@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 
 $kitApps = $null
 $kitSettings = @()
-if (!$Check -and !$Persist -and !$UpdateDsu -and !$Archive -and !$Storage) {
+if (!$Check -and !$UpdateDsu -and !$Storage) {
     $kitApps = New-AppsPush -Root $PSScriptRoot
     $kitSettings = Read-KitSettings $PSScriptRoot
     if ($kitSettings.Count) { Write-Host ("Settings (settings.txt): " + (Hide-KitBootSecrets ($kitSettings -join ' '))) }

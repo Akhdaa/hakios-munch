@@ -84,10 +84,27 @@ echo.
 echo  The DSU puts this package's system image into Android's own "Dynamic System" files in /data.
 echo  No partition is changed. Needs Magisk root, the phone in Android, and about 10 GiB free after it.
 echo  Do not use Android's DSU Loader or the Dynamic System notification afterwards: that deletes it.
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\dsu.ps1" install -SystemOnly
+echo.
+echo    1  System only (2 GiB dummy data; iOS data stays in RAM - Menu 2)
+echo    2  System + 16 GiB iOS data (enables Menu 3 keep-data, unencrypted)
+echo    3  System + 32 GiB iOS data (enables Menu 3 keep-data, unencrypted)
+echo    4  System + 48 GiB iOS data (enables Menu 3 keep-data, unencrypted)
+echo    0  Cancel
+echo.
+set "DSU_MODE="
+set /p "DSU_MODE=Choose [2]: "
+if not defined DSU_MODE set "DSU_MODE=2"
+set "DSU_ARGS="
+if "%DSU_MODE%"=="1" set "DSU_ARGS=-SystemOnly"
+if "%DSU_MODE%"=="2" set "DSU_ARGS=-DataGiB 16"
+if "%DSU_MODE%"=="3" set "DSU_ARGS=-DataGiB 32"
+if "%DSU_MODE%"=="4" set "DSU_ARGS=-DataGiB 48"
+if "%DSU_MODE%"=="0" goto menu
+if not defined DSU_ARGS ( echo Not on the menu: %DSU_MODE% & pause & goto menu )
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\dsu.ps1" install %DSU_ARGS%
 choice /C YN /N /M "Install it now? [Y/N]: "
 if errorlevel 2 goto menu
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\dsu.ps1" install -SystemOnly -Apply
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\dsu.ps1" install %DSU_ARGS% -Apply
 echo.
 pause
 goto menu
