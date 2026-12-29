@@ -45,6 +45,20 @@ hm_refuse_texture(NSString *why)
  * apart (26.11). The application is told the count it asked for -- the texture's -sampleCount and the pipeline as
  * described -- and the core draws, fetches and resolves with the one given, both sides alike.
  */
+static uint64_t hm_chip_id;
+
+void
+hm_set_gpu_chip_id(uint64_t chip)
+{
+	hm_chip_id = chip;
+}
+
+uint64_t
+hm_gpu_chip_id(void)
+{
+	return hm_chip_id;
+}
+
 NSUInteger
 hm_target_samples(NSUInteger asked)
 {
@@ -58,7 +72,7 @@ hm_target_samples(NSUInteger asked)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		boot = 2;
+		boot = (hm_chip_id == 0x06050002ull) ? 4 : 2;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_max_samples=")) != NULL) {
 			boot = atoi(at + strlen("metal_max_samples="));
 		}

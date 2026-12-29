@@ -116,6 +116,8 @@ struct Options {
     bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
+    // CACHE_INVALIDATE and WFI before any CP_LOAD_STATE6 indirect load (port of xiongnemo/hakios-alioth27 7da043e4).
+    bool invalidateFirst = true;
     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
     bool tail = true;           // the end: RB_DONE_TS, a wait for it, CACHE_FLUSH_TS, a wait for it
     bool tailRbDone = true;     // ... the RB_DONE_TS half of it

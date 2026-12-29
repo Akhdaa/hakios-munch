@@ -1368,3 +1368,41 @@ TEST(a_dispatch_samples_a_compressed_render_target_and_stores_into_none) {
     copy.textures[1].element = kElemFloat;
     CHECK(has(refused(r, copy, bind({}, {c.get(), rows.get()})), "tex_copy addresses texture 0 as an image, and it is compressed"));
 }
+
+TEST(a_dispatch_empties_the_uche_before_its_first_load) {
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    auto c = buffer(r, 64, 0);
+    const uint32_t local[3] = {64, 1, 1};
+    const Bindings b{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
+    auto scan = [](const Encoded& e, std::vector<size_t>* invs, size_t* firstLoad) {
+        invs->clear();
+        *firstLoad = size_t(-1);
+        const auto& w = e.stream.words();
+        for (size_t i = 0; i < w.size();) {
+            pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 &&
+                (w[i + 1] & 0x7f) == a6xx::CACHE_INVALIDATE) {
+                invs->push_back(i);
+            } else if (*firstLoad == size_t(-1) && h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_LOAD_STATE6_FRAG) {
+                *firstLoad = i;
+            }
+            i += 1 + h.count;
+        }
+    };
+    std::vector<size_t> invs;
+    size_t firstLoad = size_t(-1);
+    Encoded on(r, kernels::fill_id_air, kGroups16, local, b);
+    CHECK(on.ok);
+    scan(on, &invs, &firstLoad);
+    CHECK_EQ(invs.size(), size_t(2));
+    CHECK(firstLoad != size_t(-1) && invs.size() >= 1 && invs[0] < firstLoad);
+
+    compute::Options off;
+    off.invalidateFirst = false;
+    Encoded without(r, kernels::fill_id_air, kGroups16, local, b, off);
+    CHECK(without.ok);
+    scan(without, &invs, &firstLoad);
+    CHECK_EQ(invs.size(), size_t(1));
+    CHECK(firstLoad != size_t(-1) && invs.size() >= 1 && invs[0] > firstLoad);
+}

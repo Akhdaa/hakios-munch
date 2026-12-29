@@ -195,6 +195,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
+	hm_set_gpu_chip_id(arcturus_engine_on_processor(_gpu) ? 0 : arcturus_engine_gpu_id(_gpu));
 	_name = arcturus_engine_on_processor(_gpu)
 	    ? [[NSString alloc] initWithString:@"Processor (Arcturus Engine 2.0)"]
 	    : [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#llx)",

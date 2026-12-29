@@ -202,6 +202,7 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
     const std::string name = nir->info.name ? nir->info.name : "the kernel";
     *highestSampler = 0;
     bool anySampler = false;
+    bool elementSet[kMaxTextureSlots] = {};
     auto slot = [&](uint32_t index, const char* what, KernelTexture** out) -> bool {
         if (index >= kMaxTextureSlots) {
             return refuse(why, name + " addresses " + what + " " + std::to_string(index) + ": the tables hold " + std::to_string(kMaxTextureSlots) +
@@ -236,7 +237,10 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                     t->isArray = tex->is_array ? 1 : 0;
                     // a query's result is an integer whatever the texture holds (txs, query_levels...): the class comes
                     // from what reads its texels, as the fixture writer takes it
-                    if (!nir_tex_instr_is_query(tex)) t->element = elementOf(tex->dest_type);
+                    if (!nir_tex_instr_is_query(tex)) {
+                        t->element = elementOf(tex->dest_type);
+                        elementSet[tex->texture_index] = true;
+                    }
                     t->bits = 0;
                     t->read = 1;
                     if (nir_tex_instr_need_sampler(tex)) {
@@ -315,6 +319,15 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         t->read = 1;
                     }
                 }
+            }
+        }
+    }
+    if (info != nullptr) {
+        for (unsigned r = 0; r < info->num_resources; r++) {
+            const air_resource& res = info->resources[r];
+            if (res.kind == AIR_RESOURCE_TEXTURE && res.index < kMaxTextureSlots &&
+                k.textures[res.index].kind == kTexSampled && !elementSet[res.index] && res.type_name != nullptr) {
+                (void)declaredElement(res.type_name, &k.textures[res.index].element);
             }
         }
     }
@@ -1641,7 +1654,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     auto out = std::make_unique<CompiledStage>();
     // read off the NIR before any lowering touches it: the textures the instructions address and the outputs' classes
     uint32_t highestSampler = 0;
-    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why)) return nullptr;
+    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why, &t.info)) return nullptr;
     OutputClasses classes;
     if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
     out->writesMemory = writesMemoryOf(t.nir);

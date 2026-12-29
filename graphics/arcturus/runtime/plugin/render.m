@@ -799,6 +799,10 @@
 		arcturus_engine_cb_refuse(cb, _refused);
 		return;
 	}
+	if ((_hasViewport && (_viewport.width == 0.0 || _viewport.height == 0.0)) ||
+	    (_hasScissor && (_scissor.width == 0 || _scissor.height == 0))) {
+		return;
+	}
 	if (hm_canary_on()) {
 		for (unsigned i = 0; i < _vsHighest; i++) {
 			if (_vsBuffers[i] != nil) [_commandBuffer darwinCanaryNote:_vsBuffers[i] offset:_vsOffsets[i] stage:0 index:i];

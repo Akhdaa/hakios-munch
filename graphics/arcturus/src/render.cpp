@@ -2708,7 +2708,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmemFor(activeChip()));
+    uint32_t ccu = rbCcuCntlGmemFor(activeChip());
+    // On A650 a tile pass that clears and fetches can read stale texels under fast clear (xiongnemo/hakios-alioth27 3cea4609).
+    if (activeChip().chipId == kChipIdA650 && fetch && clear != 0) {
+        ccu |= A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE;
+    }
+    reg(stream, REG_A6XX_RB_CCU_CNTL, ccu);
     // RB_RENDER_CNTL through CP_REG_WRITE tracker on A650 (Mesa tu6_emit_render_cntl, fd6 update_render_cntl):
     // BINNING during the visibility pass, cleared for tiles; tile draws do not write it (encodeDraw).
     uint32_t flagMrts = 0;

@@ -102,7 +102,7 @@ hm_refuse_sampler(NSString *why)
  * asks for four anyway (Maps) is drawn with two (hm_target_samples). */
 - (BOOL)supportsSampleCount:(NSUInteger)count
 {
-	return count == 1 || count == 2;
+	return count == 1 || count == 2 || (count == 4 && hm_target_samples(4) >= 4);
 }
 
 /* MTLArgumentDescriptor members, in the layout the front end reads back (ArcturusArgumentEncoder) */

@@ -894,6 +894,8 @@ void hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned form
 
 /* device_textures.m */
 uint64_t hm_next_resource_id(void);
+void hm_set_gpu_chip_id(uint64_t chip);
+uint64_t hm_gpu_chip_id(void);
 NSUInteger hm_target_samples(NSUInteger asked); /* metal_max_samples: the samples a multisample target is given */
 BOOL hm_compress_rt_ok(void);
 
