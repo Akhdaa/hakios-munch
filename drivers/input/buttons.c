@@ -656,3 +656,5 @@ darwin_buttons_init(void)
  * processor time; it would be a system that sleeps and is to be woken by a key, and this one
  * does not sleep.
  */
+
+#include "fp_munch.inc"

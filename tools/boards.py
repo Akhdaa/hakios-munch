@@ -211,7 +211,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-tfa9874': ('pins', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'extras-sm8250': ('pins', 'clocks', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'modem-sm7325': ('ipc', 'rpmh', 'smmu', 'ipa'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the streams of the SMMU that a part's DMA comes in on: each [stream ID, mask], from the device tree's iommus
@@ -230,6 +230,7 @@ FEATURE_BOOTARGS = {
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
     'slpi': 'sensors=1 (or slpi=1)',
+    'extras-sm8250': 'nfc=2 (ir=2, munch_fp=1 opt-in)',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',

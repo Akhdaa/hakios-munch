@@ -225,3 +225,5 @@ darwin_hid_init(void)
 		printf("darwin-hid: cannot create the device\n");
 	}
 }
+
+#include "nfc_munch.inc"

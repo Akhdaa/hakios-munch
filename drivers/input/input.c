@@ -321,3 +321,5 @@ darwin_input_init(void)
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 }
+
+#include "ir_munch.inc"

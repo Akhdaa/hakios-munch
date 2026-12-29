@@ -191,6 +191,9 @@ darwin_drivers_init(void)
 	if (CONFIG_TORCH) {
 		darwin_torch_init();  /* boot-arg torch=N: the flashlight */
 	}
+	darwin_nfc_init();             /* boot-arg nfc=2: SM8250 NFC (extras-sm8250) */
+	darwin_ir_init();              /* boot-arg ir=2: SM8250 IR blaster (extras-sm8250) */
+	darwin_fp_init();              /* boot-arg munch_fp=1: SM8250 Goodix FP GPIO (extras-sm8250) */
 	if (CONFIG_CAMERA_SM7325) {
 		darwin_camera_init();  /* boot-arg cam=N: the cameras */
 	}
@@ -247,6 +250,9 @@ static const struct {
 	PUT_AWAY(ft5x06),              /* ... this one's bus's pins given back as they were found */
 	PUT_AWAY(touch_spi),
 	PUT_AWAY(torch),               /* the flashlight off, if it was lit */
+	PUT_AWAY(nfc),
+	PUT_AWAY(ir),
+	PUT_AWAY(fp),
 	PUT_AWAY(backlight),           /* the panel's light back where the loader expects it */
 	PUT_AWAY(display),             /* the panel back on the firmware's framebuffer, the frame on it copied there (drivers/iokit/MiniIOMobileFramebuffer.cpp) */
 	PUT_AWAY(thermal),             /* the processors' groups back at the rows they were found at */

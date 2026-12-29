@@ -76,6 +76,7 @@ enum {
 	DARWIN_HAS_SPEAKER_TFA9874  = 1u << 27, /* two NXP TFA9874 amplifiers on I2C + TERT_MI2S_RX (drivers/sound/speaker.c, drivers/sound/sound.c) */
 	DARWIN_HAS_CAMERA_SM8250    = 1u << 28, /* SM8250 Titan 480 cameras (PM8008 on I2C + OV64B40/IMX582/IMX596, drivers/media/camera_munch.inc) */
 	DARWIN_HAS_SLPI             = 1u << 29, /* dedicated sensor DSP (SLPI, PAS 12, drivers/sensors/slpi.inc) */
+	DARWIN_HAS_EXTRAS_SM8250    = 1u << 30, /* SM8250 extras: NFC QUP0 SE1, IR QUP0 SE2, Goodix FP GPIO 23/24 */
 };
 
 /* how the panel's light is set (drivers/video/backlight.c) */
