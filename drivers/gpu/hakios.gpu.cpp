@@ -38,6 +38,7 @@
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <mach/vm_statistics.h>
 #include <sys/systm.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
@@ -1056,6 +1057,14 @@ static TUNABLE(uint32_t, gGPUTestNoMem, "gpu_test_nomem", 0);
  * in the program's own task memory instead of the kernel's data range. On by default; gpu_umem=0 disables. */
 static TUNABLE(uint32_t, gGPUUmem, "gpu_umem", 1);
 
+/* Opt-in GPU BO graphics ledger accounting (default 0 per melvincarroz/ios-hyper e575c485). */
+static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 0);
+static uint64_t gGPULedgerOk, gGPULedgerErr, gGPUJetsamCalls, gGPUJetsamBytes;
+
+#define GPU_MAX_CLIENTS 64
+class HakiosGPUUserClient;
+static HakiosGPUUserClient * gGPUClients[GPU_MAX_CLIENTS];
+
 class HakiosGPUUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(HakiosGPUUserClient);
@@ -1095,6 +1104,7 @@ class HakiosGPUUserClient : public IOUserClient
 	IOReturn show(const struct hakios_show * request);
 
 public:
+	uint64_t drainKeptOwned(void);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -1131,6 +1141,14 @@ HakiosGPUUserClient::start(IOService * provider)
 	IOLockLock(gGPULock);
 	fSpace = hakios_gpu_space_new();
 	bool ready = hakios_gpu_ready() && (fSpace != NULL || !hakios_gpu_spaces_on());
+	if (ready) {
+		for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+			if (gGPUClients[i] == NULL) {
+				gGPUClients[i] = this;
+				break;
+			}
+		}
+	}
 	IOLockUnlock(gGPULock);
 	return ready;
 }
@@ -1270,6 +1288,11 @@ HakiosGPUUserClient::clientClose(void)
 {
 	if (fBuffers != NULL) {
 		IOLockLock(gGPULock);
+		for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+			if (gGPUClients[i] == this) {
+				gGPUClients[i] = NULL;
+			}
+		}
 		if (fClosing) {
 			IOLockUnlock(gGPULock);
 			return kIOReturnSuccess;
@@ -1304,6 +1327,11 @@ HakiosGPUUserClient::free(void)
 		 */
 		if (gGPULock != NULL && gpuFix(GPU_FIX_CLOSED)) {
 			IOLockLock(gGPULock);
+			for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+				if (gGPUClients[i] == this) {
+					gGPUClients[i] = NULL;
+				}
+			}
 			fClosing = true;
 			giveBack();
 			if (fSpace != NULL && fLeftCount == 0) {
@@ -1420,6 +1448,22 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
 	fKeptBytes -= k->size;
 }
 
+/* With gGPULock held: release every kept buffer on this client for Jetsam reclaim (melvincarroz/ios-hyper 692ed1b1). */
+uint64_t
+HakiosGPUUserClient::drainKeptOwned(void)
+{
+	if (fClosing || fKeptBytes == 0) {
+		return 0;
+	}
+	uint64_t before = fKeptBytes;
+	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+		if (fKept[i].memory != NULL) {
+			dropKept(&fKept[i]);
+		}
+	}
+	return before > fKeptBytes ? before - fKeptBytes : 0;
+}
+
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
 bool
 HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags,
@@ -1478,6 +1522,14 @@ HakiosGPUUserClient::umemNew(uint64_t size)
 			hakios_tl("HakiosGPU: gpu_umem: a buffer of %llu bytes of the program's memory not made: in the kernel's\n", size);
 		}
 		return NULL;
+	}
+	if (gGPULedger != 0 && fTask != NULL && fTask != kernel_task) {
+		IOReturn lr = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, 0);
+		if (lr == kIOReturnSuccess) {
+			__atomic_fetch_add(&gGPULedgerOk, 1ull, __ATOMIC_RELAXED);
+		} else {
+			__atomic_fetch_add(&gGPULedgerErr, 1ull, __ATOMIC_RELAXED);
+		}
 	}
 	if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) {
 		if (said++ < 8) {
@@ -2524,4 +2576,29 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		memcpy(args->structureOutput, &r, args->structureOutputSize);
 	}
 	return ret;
+}
+
+/*
+ * Non-blocking Jetsam reclaim hook invoked from memorystatus_thread_internal().
+ * Ported from melvincarroz/ios-hyper 692ed1b1 (munch has no gSpares).
+ */
+extern "C" uint64_t
+hakios_gpu_jetsam_reclaim(void)
+{
+	uint64_t freed = 0;
+
+	if (gGPULock != NULL && IOLockTryLock(gGPULock)) {
+		for (uint32_t i = 0; i < GPU_MAX_CLIENTS; i++) {
+			if (gGPUClients[i] != NULL) {
+				freed += gGPUClients[i]->drainKeptOwned();
+			}
+		}
+		IOLockUnlock(gGPULock);
+	}
+	freed += MiniIOSurfaceDrainKept(true);
+	__atomic_fetch_add(&gGPUJetsamCalls, 1ull, __ATOMIC_RELAXED);
+	if (freed != 0) {
+		__atomic_fetch_add(&gGPUJetsamBytes, freed, __ATOMIC_RELAXED);
+	}
+	return freed;
 }

@@ -183,6 +183,11 @@ static TUNABLE(uint32_t, gFBHole, "fb_hole", 0);
  * read twice 3 ms apart, and its frame count a second apart.
  */
 static TUNABLE(uint32_t, gScan, "fb_scan", 0);
+/*
+ * Ported from melvincarroz/ios-hyper e3ac88d1.
+ * Boot-arg fb_applayer=0 (default): expose 1x1 IOMFBMaxSrcPixels so CoreAnimation blends game CAMetalLayer on GPU.
+ */
+static TUNABLE(uint32_t, gAppLayer, "fb_applayer", 0);
 #define MUNCH_INTF1             0x0ae6b800UL
 #define MUNCH_PP0               0x0ae71000UL
 #define PP_TEAR_CHECK_EN        0x000
@@ -1041,6 +1046,16 @@ IOMobileFramebuffer::publishModes(void)
 
 	setProperty("TimingElements", timings);
 	setProperty("ColorElements", colors);
+	if (gAppLayer == 0) {
+		OSDictionary * most = OSDictionary::withCapacity(2);
+
+		if (most != NULL) {
+			setNumber(most, "MaxSrcBufferWidth", 1);
+			setNumber(most, "MaxSrcBufferHeight", 1);
+			setProperty("IOMFBMaxSrcPixels", most);
+			most->release();
+		}
+	}
 	publishRefresh();
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);

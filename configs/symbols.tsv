@@ -201,6 +201,7 @@ DSU_NEWFS	arg	dsu_newfs	Loader	l	loader.c	1 permits first-time formatting of a n
 DT_BUTTONS	arg	dt_buttons	Loader	lu	inject_prefs.c,loader.c	0 suppresses the loader's buttons and multi-touch nodes on Munch.
 DT_SERIAL	arg	dt_serial	Loader	l	loader.c	
 EXEC_ENV	arg	exec_env	CPU, memory and boot	k	(patch)	
+FB_APPLAYER	arg	fb_applayer	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_BACK	arg	fb_back	GPU and display	kl	MiniIOMobileFramebuffer.cpp,loader.c	1 reserves an EFI RAM back-buffer for tear-free CPU-composited flips on TE (munch-specific; 0 uses single buffer).
 FB_BACKLIGHT	arg	fb_backlight	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject.c,inject_sb.c,munch_dsi.c	
 FB_BEAM	arg	fb_beam	GPU and display	k	MiniIOMobileFramebuffer.cpp	frames written to the panel's memory whenever their beat comes, as before
@@ -326,6 +327,7 @@ GPU_HWCG	arg	gpu_hwcg	GPU and display	k	hakios.adreno.c	1 enables A650 hardware 
 GPU_INVAL_SCAN	arg	gpu_inval_scan	GPU and display	k	hakios.gpu.cpp	
 GPU_IRQ	arg	gpu_irq	GPU and display	k	hakios.adreno.c	
 GPU_KEEP	arg	gpu_keep	GPU and display	k	hakios.gpu.cpp	
+GPU_LEDGER	arg	gpu_ledger	GPU and display	k	hakios.gpu.cpp	
 GPU_LEVEL	arg	gpu_level	GPU and display	k	hakios.adreno.c	
 GPU_LOG	arg	gpu_log	GPU and display	k	hakios.adreno.c	
 GPU_OPP	arg	gpu_opp	GPU and display	k	hakios.adreno.c	1 enables full Adreno A650 OPP frequency table (305-670 MHz).

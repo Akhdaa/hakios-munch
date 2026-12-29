@@ -1058,7 +1058,31 @@ index 1750d3a52d3c..0373d0dd160f 100644
  
  	/* Set the swapin trigger in pages based on the maximum size allocated for each c_seg */
  	memorystatus_swapin_trigger_pages = (unsigned int) atop_64(memorystatus_swapin_trigger_segments * c_seg_allocsize);
-@@ -5103,7 +5112,7 @@ memorystatus_pages_update(unsigned int pages_avail)
+@@ -4030,6 +4039,8 @@
+  *
+  * Or when thrashing is detected in the compressor or file cache.
+  */
++extern uint64_t hakios_gpu_jetsam_reclaim(void) __attribute__((weak));
++
+ static void
+ memorystatus_thread_internal(jetsam_thread_state_t *jetsam_thread)
+ {
+@@ -4074,6 +4085,14 @@ memorystatus_thread_internal(jetsam_thread_state_t *jetsam_thread)
+ 		"memorystatus: c_segment_count=%u major compaction occurred %u seconds ago\n",
+ 		c_segment_count, major_compact_diff.tv_sec);
+ 
++	if (hakios_gpu_jetsam_reclaim != NULL) {
++		uint64_t gpu_reclaimed = hakios_gpu_jetsam_reclaim();
++		if (gpu_reclaimed != 0) {
++			memorystatus_log("memorystatus: recovered %llu MB from HakiosGPU/MiniIOSurface caches\n",
++			    (unsigned long long)(gpu_reclaimed >> 20));
++		}
++	}
++
+ 	/*
+ 	 * Jetsam aware version.
+ 	 *
+@@ -5103,7 +5122,7 @@ memorystatus_pages_update(unsigned int pages_avail)
  	if (critical || delta) {
  		unsigned int total_pages;
  
@@ -1067,7 +1091,7 @@ index 1750d3a52d3c..0373d0dd160f 100644
  #if CONFIG_SECLUDED_MEMORY
  		total_pages -= vm_page_secluded_count;
  #endif /* CONFIG_SECLUDED_MEMORY */
-@@ -6609,7 +6618,7 @@ memorystatus_update_levels_locked(boolean_t critical_only)
+@@ -6609,7 +6628,7 @@ memorystatus_update_levels_locked(boolean_t critical_only)
  	}
  
  #if VM_PRESSURE_EVENTS
