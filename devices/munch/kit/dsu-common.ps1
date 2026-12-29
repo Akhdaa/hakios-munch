@@ -114,9 +114,13 @@ function Assert-DsuInstalled($State, [switch]$AllowEnabled) {
 }
 
 function Get-DsuImageSizes {
-    # Count the numbered payload pieces when libfiemap uses a split image header.
-    # Support both Android 11+ slot dir (/data/gsi/dsu/dsu/) and flat (/data/gsi/dsu/).
-    $cmd = 'find /data/gsi/dsu -maxdepth 2 -type f -name "*_gsi.img*" -exec stat -c "%s %n" {} + 2>/dev/null; true'
+    # Count only numbered payload pieces (*.img.0000, ...) when libfiemap uses a split image header
+    # (*.img), otherwise count the single *.img file. Support both /data/gsi/dsu/dsu/ and /data/gsi/dsu/.
+    $cmd = 'if test -f /data/gsi/dsu/dsu/system_gsi.img || test -f /data/gsi/dsu/dsu/system_gsi.img.0000; then d=/data/gsi/dsu/dsu; ' +
+        'elif test -f /data/gsi/dsu/system_gsi.img || test -f /data/gsi/dsu/system_gsi.img.0000; then d=/data/gsi/dsu; else exit 1; fi; ' +
+        'for n in system_gsi userdata_gsi; do b="$d/$n.img"; ' +
+        'set -- "$b".*; if [ ! -f "$1" ]; then test -f "$b" || exit 1; set -- "$b"; fi; ' +
+        'for f in "$@"; do stat -c "%s %n" "$f" || exit 1; done; done'
     $sizes = @{ system_gsi = [int64]0; userdata_gsi = [int64]0 }
     foreach ($line in ((Invoke-DsuAndroid $cmd 60) -split "`r?`n")) {
         $trimmed = $line.Trim()
@@ -127,7 +131,7 @@ function Get-DsuImageSizes {
         $sizes[$Matches[2]] += [int64]$Matches[1]
     }
     if ($sizes.system_gsi -ne $DsuSystemBytes -or $sizes.userdata_gsi -notin @(2GB, 16GB, 32GB, 48GB)) {
-        throw 'The installed images do not have the Munch kit DSU sizes.'
+        throw "The installed images do not have the Munch kit DSU sizes (system_gsi=$($sizes.system_gsi), userdata_gsi=$($sizes.userdata_gsi))."
     }
     return $sizes
 }
