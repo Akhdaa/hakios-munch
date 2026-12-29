@@ -231,6 +231,8 @@ void            MiniIOSurfaceReport(uint64_t * count, uint64_t * bytes, uint64_t
 void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint64_t * waitedUs);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
+/* Evict all non-busy kept surface buffers immediately under memory pressure; returns bytes freed. */
+extern "C" uint64_t MiniIOSurfaceDrainKept(bool try_lock);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);

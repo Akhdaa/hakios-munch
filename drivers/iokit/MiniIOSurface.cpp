@@ -190,6 +190,40 @@ MiniIOSurfaceClearKept(void)
 	IOLockUnlock(gSurfaceKeptLock);
 }
 
+extern "C" uint64_t
+MiniIOSurfaceDrainKept(bool try_lock)
+{
+	IOBufferMemoryDescriptor * evicted[SURFACE_KEPT];
+	uint32_t evCount = 0;
+	uint64_t freedBytes = 0;
+
+	if (gSurfaceKeptLock == NULL) {
+		return 0;
+	}
+	if (try_lock) {
+		if (!IOLockTryLock(gSurfaceKeptLock)) {
+			return 0;
+		}
+	} else {
+		IOLockLock(gSurfaceKeptLock);
+	}
+	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
+
+		if (memory == NULL || gSurfaceKept[i].busy) {
+			continue;
+		}
+		freedBytes += (uint64_t) memory->getCapacity();
+		evicted[evCount++] = memory;
+		bzero(&gSurfaceKept[i], sizeof(gSurfaceKept[i]));
+	}
+	IOLockUnlock(gSurfaceKeptLock);
+	for (uint32_t e = 0; e < evCount; e++) {
+		evicted[e]->release();
+	}
+	return freedBytes;
+}
+
 static void
 surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
 {

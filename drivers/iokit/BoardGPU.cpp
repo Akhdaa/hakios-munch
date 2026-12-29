@@ -348,6 +348,45 @@ DarwinGPUStop(void)
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+/*
+ * Boot-arg gpu_ledger=1 (opt-in): account GPU private BOs to the requesting task's graphics ledger.
+ * Default 0 (melvincarroz/ios-hyper e575c485): large games can otherwise hit their task memory limit
+ * and be killed by Jetsam while free system RAM remains.
+ */
+static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 0);
+static uint64_t gGPULedgerOk, gGPULedgerErr, gGPUJetsamCalls, gGPUJetsamBytes;
+
+static void
+gpuDeferDropRelease(struct gpu_defer_drop * d)
+{
+	if (d == NULL) {
+		return;
+	}
+	if (d->map != NULL) {
+		d->map->release();
+		d->map = NULL;
+	}
+	if (d->memory != NULL) {
+		d->memory->release();
+		d->memory = NULL;
+	}
+	if (d->surface != NULL) {
+		MiniIOSurfaceDrop(d->surface);
+		d->surface = NULL;
+	}
+}
+
+static void
+gpuReturnUnmappedToKernel(IOMemoryDescriptor * memory)
+{
+	if (gGPULedger != 0 && memory != NULL) {
+		IOBufferMemoryDescriptor * bmd = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+		if (bmd != NULL) {
+			(void) bmd->setOwnership(kernel_task, kIOMemoryLedgerTagGraphics,
+			    VM_LEDGER_FLAG_FROM_KERNEL | VM_LEDGER_FLAG_NO_FOOTPRINT);
+		}
+	}
+}
 
 /*
  * Pre-allocated spare GPU buffers (1..32 MiB): a background thread keeps recently allocated sizes wired,
@@ -381,13 +420,23 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continua
 extern "C" void thread_deallocate(thread_t thread);
 
 static IOBufferMemoryDescriptor *
-gpuMakeMemory(uint64_t size)
+gpuMakeMemory(uint64_t size, task_t ownerTask)
 {
+	const bool account = (gGPULedger != 0 && ownerTask != NULL && ownerTask != kernel_task);
+	IOOptionBits opts = kIODirectionInOut | kIOMemoryPageable |
+	    (account ? kIOMemoryPurgeable : 0u) | (gGPUCached ? 0 : kIOMapWriteCombineCache);
 	IOBufferMemoryDescriptor * memory = NULL;
 
 	for (int attempt = 0; attempt < 2; attempt++) {
-		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut |
-		    kIOMemoryPageable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, opts, (vm_size_t) size, PAGE_SIZE);
+		if (memory != NULL && account) {
+			IOReturn lr = memory->setOwnership(ownerTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+			if (lr == kIOReturnSuccess) {
+				__atomic_fetch_add(&gGPULedgerOk, 1ull, __ATOMIC_RELAXED);
+			} else {
+				__atomic_fetch_add(&gGPULedgerErr, 1ull, __ATOMIC_RELAXED);
+			}
+		}
 		if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 			memory->release();
 			memory = NULL;
@@ -441,7 +490,7 @@ spareAsked(uint64_t size, bool missed)
 }
 
 static void
-spareDrop(struct gpu_spare * s)
+spareDrop(struct gpu_spare * s, IOMemoryDescriptor ** deferOut = NULL)
 {
 	if (darwin_gpu_ready()) {
 		if (darwin_gpu_unmap(s->address, s->size)) {
@@ -450,7 +499,11 @@ spareDrop(struct gpu_spare * s)
 			s->memory->retain();
 		}
 	}
-	s->memory->release();
+	if (deferOut != NULL) {
+		*deferOut = s->memory;
+	} else {
+		s->memory->release();
+	}
 	s->memory = NULL;
 	gSpareBytes -= s->size;
 	s->size = 0;
@@ -512,7 +565,7 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 		gSpareBytes += size;
 		IOLockUnlock(gGPULock);
 
-		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size);
+		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size, NULL);
 		uint64_t address = 0;
 		bool mapped = memory != NULL;
 
@@ -816,7 +869,7 @@ DarwinGPUUserClient::start(IOService * provider)
  * written, and must not be somebody else's by then.
  */
 void
-DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot, struct gpu_defer_drop * defer)
 {
 	/*
 	 * gpuWait() below lets go of the lock: take the buffer out of its handle first and work on a copy, so that
@@ -889,17 +942,19 @@ DarwinGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 			if (darwin_gpu_unmap(b->address, b->size)) {
 				darwin_gpu_address_free(b->address, b->size);
 			} else {
+				gpuReturnUnmappedToKernel(b->memory);
 				if (b->memory != NULL) b->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
 			}
 		}
-		if (b->map != NULL) {
-			b->map->release();
-		}
-		if (b->memory != NULL) {
-			b->memory->release();
-		}
-		if (b->surface != NULL) {
-			MiniIOSurfaceDrop(b->surface);
+		if (defer != NULL) {
+			defer->map = b->map;
+			defer->memory = b->memory;
+			defer->surface = b->surface;
+		} else if (b->map != NULL || b->memory != NULL || b->surface != NULL) {
+			struct gpu_defer_drop tmp = { b->map, b->memory, b->surface };
+			IOLockUnlock(gGPULock);
+			gpuDeferDropRelease(&tmp);
+			IOLockLock(gGPULock);
 		}
 	}
 }
@@ -922,6 +977,7 @@ DarwinGPUUserClient::reap(void)
 			if (darwin_gpu_unmap(left->address, left->size)) {
 				darwin_gpu_address_free(left->address, left->size);
 			} else {
+				gpuReturnUnmappedToKernel(left->memory);
 				if (left->memory != NULL) left->memory->retain(); /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
 			}
 		}
@@ -1119,7 +1175,7 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 
 /* With the lock held. */
 void
-DarwinGPUUserClient::dropKept(struct gpu_kept * k)
+DarwinGPUUserClient::dropKept(struct gpu_kept * k, IOMemoryDescriptor ** deferOut)
 {
 	if (k->memory == NULL) {
 		return;
@@ -1128,12 +1184,36 @@ DarwinGPUUserClient::dropKept(struct gpu_kept * k)
 		if (darwin_gpu_unmap(k->address, k->size)) {
 			darwin_gpu_address_free(k->address, k->size);
 		} else {
+			gpuReturnUnmappedToKernel(k->memory);
 			k->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
 		}
 	}
-	k->memory->release();
+	if (deferOut != NULL) {
+		*deferOut = k->memory;
+	} else {
+		k->memory->release();
+	}
 	k->memory = NULL;
 	fKeptBytes -= k->size;
+}
+
+uint64_t
+DarwinGPUUserClient::drainKeptForJetsam(IOMemoryDescriptor ** out, uint32_t * outCount, uint32_t outCap)
+{
+	if (fClosed || fKeptBytes == 0) {
+		return 0;
+	}
+	uint64_t before = fKeptBytes;
+	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+		if (fKept[i].memory != NULL) {
+			if (out != NULL && outCount != NULL && *outCount < outCap) {
+				dropKept(&fKept[i], &out[(*outCount)++]);
+			} else {
+				dropKept(&fKept[i], NULL);
+			}
+		}
+	}
+	return before > fKeptBytes ? before - fKeptBytes : 0;
 }
 
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
@@ -1267,7 +1347,7 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
 		break;
 	}
 	IOLockUnlock(gGPULock);
-	memory = gpuMakeMemory(size);
+	memory = gpuMakeMemory(size, fTask);
 	if (memory == NULL) {
 		/* Why: the same size from the kernel's shared data range directly, for its error */
 		static uint32_t asked;
@@ -1799,17 +1879,20 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			copyout(&zero, (user_addr_t) r.query.data, sizeof(zero));
 		}
 		break;
-	case kDrmGemClose:
+	case kDrmGemClose: {
+		struct gpu_defer_drop drop = {};
 		IOLockLock(gGPULock);
 		b = buffer(r.close.handle);
 		if (b == NULL) {
 			ret = kIOReturnBadArgument;
 		} else {
-			freeBuffer(b);
+			freeBuffer(b, &drop);
 			reap();
 		}
 		IOLockUnlock(gGPULock);
+		gpuDeferDropRelease(&drop);
 		break;
+	}
 	case kDarwinGPUWorked:
 		/*
 		 * Under gGPULock because darwin_gpu_worked() calls gpu_times(), which reads the
@@ -1866,4 +1949,49 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		memcpy(args->structureOutput, &r, args->structureOutputSize);
 	}
 	return ret;
+}
+
+/*
+ * Non-blocking Jetsam reclaim hook invoked from memstat_purge_caches().
+ * Uses IOLockTryLock so Jetsam can never deadlock against GPU work, and keeps
+ * descriptor releases outside gGPULock with a bounded 64-entry stack buffer.
+ */
+extern "C" uint64_t
+darwin_gpu_jetsam_reclaim(void)
+{
+	IOMemoryDescriptor * evicted[64];
+	uint32_t evCount = 0;
+	uint64_t freed = 0;
+
+	if (gGPULock != NULL && IOLockTryLock(gGPULock)) {
+		for (unsigned i = 0; i < GPU_CLIENTS; i++) {
+			if (gGPUClients[i] != NULL) {
+				freed += gGPUClients[i]->drainKeptForJetsam(evicted, &evCount,
+				    (uint32_t) (sizeof(evicted) / sizeof(evicted[0])));
+			}
+		}
+		for (uint32_t i = 0; i < GPU_SPARES; i++) {
+			if (gSpares[i].memory != NULL && !gSpares[i].making) {
+				freed += gSpares[i].size;
+				if (evCount < (uint32_t) (sizeof(evicted) / sizeof(evicted[0]))) {
+					spareDrop(&gSpares[i], &evicted[evCount++]);
+				} else {
+					spareDrop(&gSpares[i], NULL);
+				}
+			}
+		}
+		gGPUTrimmed += freed;
+		IOLockUnlock(gGPULock);
+		for (uint32_t e = 0; e < evCount; e++) {
+			if (evicted[e] != NULL) {
+				evicted[e]->release();
+			}
+		}
+	}
+	freed += MiniIOSurfaceDrainKept(true);
+	__atomic_fetch_add(&gGPUJetsamCalls, 1ull, __ATOMIC_RELAXED);
+	if (freed != 0) {
+		__atomic_fetch_add(&gGPUJetsamBytes, freed, __ATOMIC_RELAXED);
+	}
+	return freed;
 }

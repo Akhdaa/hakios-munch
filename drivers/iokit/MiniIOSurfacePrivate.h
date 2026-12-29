@@ -111,6 +111,7 @@ class IOSurfaceSendRight;
 typedef IOSurfaceSendRight MiniSharedEvent;
 
 #define MINI_EVENT_WAITS        512
+#define MINI_EVENT_LISTENERS    128
 struct mini_event_wait {
 	MiniSharedEvent *       event;          /* held while waiting */
 	void *                  client;         /* the user client that asked (forgotten as it closes) */
@@ -173,7 +174,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 		 * once the call succeeded: kept here, and given back when the listener is replaced, removed or forgotten.
 		 */
 		mach_port_t             port;
-	}                               fListeners[16];
+	}                               fListeners[MINI_EVENT_LISTENERS];
 	OSArray *                       fEventMaps;     /* the event pages mapped into the task */
 
 	struct minisurf_client_ref * findRef(uint32_t sid, bool detached);

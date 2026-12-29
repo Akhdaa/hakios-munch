@@ -17,6 +17,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <mach/vm_statistics.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -30,6 +31,12 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include "MiniIOSurface.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
+
+struct gpu_defer_drop {
+	IOMemoryMap *                   map;
+	IOMemoryDescriptor *            memory;
+	MiniIOSurface *                 surface;
+};
 
 struct gpu_buffer {
 	IOMemoryDescriptor *            memory;         /* NULL: this handle is free */
@@ -122,12 +129,12 @@ class DarwinGPUUserClient : public IOUserClient
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
 	    uint64_t shift = 0, uint64_t length = 0);
-	void freeBuffer(struct gpu_buffer * b);
+	void freeBuffer(struct gpu_buffer * b, struct gpu_defer_drop * defer = NULL);
 	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
 	IOReturn hostBuffer(struct darwin_host * request);
 	IOReturn userBuffer(struct darwin_user_memory * request);
-	void dropKept(struct gpu_kept * k);
+	void dropKept(struct gpu_kept * k, IOMemoryDescriptor ** deferOut = NULL);
 	void reap(void);
 	IOReturn gemNew(struct msm_gem_new * request);
 	IOReturn surfaceBuffer(struct darwin_surface * request);
@@ -148,6 +155,7 @@ public:
 		return text;
 	}
 	uint64_t trimKept(uint64_t now, uint64_t age);
+	uint64_t drainKeptForJetsam(IOMemoryDescriptor ** out, uint32_t * outCount, uint32_t outCap);
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
