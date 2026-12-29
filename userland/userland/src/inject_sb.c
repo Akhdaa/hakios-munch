@@ -636,6 +636,20 @@ unlock(void)
 		say("darwin: unlock: SBLockScreenManager is not what it was\n");
 		return;
 	}
+	{
+		Class uiapp = objc_getClass("UIApplication");
+		id app = uiapp ? ((id (*)(Class, SEL))objc_msgSend)(uiapp, sel_registerName("sharedApplication")) : NULL;
+		id auth = app && class_respondsToSelector(object_getClass(app), sel_registerName("authenticationController"))
+		    ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("authenticationController")) : NULL;
+		if (auth != NULL &&
+		    class_respondsToSelector(object_getClass(auth), sel_registerName("hasPasscodeSet")) &&
+		    class_respondsToSelector(object_getClass(auth), sel_registerName("isAuthenticated")) &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(auth, sel_registerName("hasPasscodeSet")) &&
+		    !((BOOL (*)(id, SEL))objc_msgSend)(auth, sel_registerName("isAuthenticated"))) {
+			say("darwin: unlock: passcode is set and user is not authenticated; leaving lock screen up\n");
+			return;
+		}
+	}
 	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
 	if (manager == NULL) {
 		say("darwin: unlock: no lock screen manager yet\n");

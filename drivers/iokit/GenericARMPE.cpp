@@ -396,6 +396,37 @@ GenericARMPE::start(IOService * provider)
 	/* Stand-ins for the closed graphics drivers that the Darwin window server talks to. */
 	MiniIOSurfaceStart(this);
 	MiniIOMobileFramebufferStart(this);
+	/* Tier 3 opt-in (passcode=1): tell keybagd to persist /private/var/keybags/systembag.kb without AppleEffaceableStorage. */
+	{
+		uint32_t pc_on = 0;
+		if (PE_parse_boot_argn("passcode", &pc_on, sizeof(pc_on)) && pc_on != 0) {
+			IORegistryEntry * defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
+			if (defaults == NULL) {
+				IORegistryEntry * root = IORegistryEntry::fromPath("/", gIODTPlane);
+				if (root != NULL) {
+					defaults = OSTypeAlloc(IORegistryEntry);
+					if (defaults != NULL && defaults->init()) {
+						defaults->setName("defaults");
+						if (!defaults->attachToParent(root, gIODTPlane)) {
+							defaults->release();
+							defaults = NULL;
+						}
+					} else {
+						OSSafeReleaseNULL(defaults);
+					}
+					root->release();
+				}
+			}
+			if (defaults != NULL) {
+				OSData * empty = OSData::withCapacity(0);
+				if (empty != NULL) {
+					defaults->setProperty("no-effaceable-storage", empty);
+					empty->release();
+				}
+				defaults->release();
+			}
+		}
+	}
 	MiniAppleKeyStoreStart();
 	MiniIONetworkStackStart();
 	MiniFairPlayStart();

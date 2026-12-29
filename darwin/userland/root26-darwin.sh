@@ -91,6 +91,10 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+# Tier 3 opt-in: restore persisted /private/var/keybags/systembag.kb into AppleKeyStore (passcode=1)
+$DYN -framework CoreFoundation -framework IOKit -o "$OBJ/keybag_load" "$US/src/keybag_load.c"
+pac_strip "$OBJ/keybag_load"
+"$LDID" -S "$OBJ/keybag_load"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -120,6 +124,7 @@ cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/keybag_load" "$T/bin/keybag_load"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -742,7 +747,7 @@ check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBund
 exit 0
 SIRIPL
 chmod 755 "$T/bin/siri-plugin-list.sh"
-{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && echo "/var/jb/bin/sh /darwin/bin/nac-bridge-init.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /darwin/bin/anisetted-keepalive.sh &"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /darwin/bin/nacd-keepalive.sh &"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; [ "${PASSCODE:-0}" = "1" ] && echo "/darwin/bin/keybag_load"; [ -n "${APPLE_AUTH_RC:-}" ] && echo "/var/jb/bin/sh /darwin/bin/nac-bridge-init.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /darwin/bin/anisetted-keepalive.sh &"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /darwin/bin/nacd-keepalive.sh &"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
