@@ -134,6 +134,8 @@ HM_REFUSES_OUT_LOUD
 	if (to == NULL) {
 		return;
 	}
+	[(ArcturusCommandBuffer *)_commandBuffer darwinHoldIOSurface:sourceTexture];
+	[(ArcturusCommandBuffer *)_commandBuffer darwinHoldIOSurface:destinationTexture];
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 
@@ -190,6 +192,9 @@ HM_REFUSES_OUT_LOUD
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_texture *t = hm_blit_texture(cb, texture, "texture");
 
+	if (t != NULL) {
+		[(ArcturusCommandBuffer *)_commandBuffer darwinHoldIOSurface:texture];
+	}
 	if (t != NULL && arcturus_engine_cb_generate_mipmaps(cb, t) != 0) {
 		hm_print("refused: generateMipmaps of a %lux%lu texture of %lu levels: %s\n", (unsigned long)[texture width],
 			 (unsigned long)[texture height], (unsigned long)[texture mipmapLevelCount], arcturus_engine_error());
@@ -237,6 +242,7 @@ HM_REFUSES_OUT_LOUD
 	if (to == NULL) {
 		return;
 	}
+	[(ArcturusCommandBuffer *)_commandBuffer darwinHoldIOSurface:destinationTexture];
 	/* a layer of an array or cube, or planes of a 3D texture: the processor copies them out of the buffer's shared memory
 	 * when the copy is encoded, as for block formats below -- the 2D copy writes one 2D image, and Resident Evil 4 fills
 	 * its 64-layer and 3D tables so */
@@ -351,6 +357,7 @@ HM_REFUSES_OUT_LOUD
 	if (from == NULL) {
 		return;
 	}
+	[(ArcturusCommandBuffer *)_commandBuffer darwinHoldIOSurface:sourceTexture];
 	if (to == NULL) {
 		arcturus_engine_cb_refuse(cb, "a texture-to-buffer copy named a buffer that is not this device's");
 		return;

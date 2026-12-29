@@ -117,6 +117,18 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
  */
 static TUNABLE(uint32_t, gYUV, "fb_yuv", 1);
 /*
+ * Boot-arg fb_yuvlayer=0 (default): tell CoreAnimation this display takes no YCbCr hardware layer
+ * ("IOMFBYUVSupportKey" false), so camera preview and video are GPU-blended instead of CPU-converted.
+ * fb_yuvlayer=1 restores the previous behavior.
+ */
+static TUNABLE(uint32_t, gYUVLayer, "fb_yuvlayer", 0);
+/*
+ * Boot-arg fb_applayer=0 (default): advertise "IOMFBMaxSrcPixels" 1x1 so detachable_layer_impl()
+ * keeps application/game CAMetalLayers GPU-blended instead of CPU-scaled per frame.
+ * fb_applayer=1 restores the previous behavior.
+ */
+static TUNABLE(uint32_t, gAppLayer, "fb_applayer", 0);
+/*
  * Boot-arg fb_small=0: the drawers anywhere, as before. By default, on a phone with slower cores
  * (three Cortex-A55 beside four A78 on a Snapdragon 780G), the presenter and its helpers are bound to those, one
  * each, and there are no more of them than there are such cores. Kernel threads run above every
@@ -572,6 +584,19 @@ IOMobileFramebuffer::publishModes(void)
 	setNumber(refresh, "displayRefreshStep", 0);
 	setNumber(refresh, "displayRefreshStepMachTime", 0);
 	setProperty("IOMFBDisplayRefresh", refresh);
+	if (gYUVLayer == 0) {
+		setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+	}
+	if (gAppLayer == 0) {
+		OSDictionary * most = OSDictionary::withCapacity(2);
+
+		if (most != NULL) {
+			setNumber(most, "MaxSrcBufferWidth", 1);
+			setNumber(most, "MaxSrcBufferHeight", 1);
+			setProperty("IOMFBMaxSrcPixels", most);
+			most->release();
+		}
+	}
 out:
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
@@ -1001,6 +1026,7 @@ IOMobileFramebuffer::pollFlipSettle(void)
 	}
 	IOLockUnlock(fFlipLock);
 	if (drop != NULL) {
+		MiniIOSurfaceDropUse(drop);
 		MiniIOSurfaceDrop(drop);
 		return true;
 	}
@@ -1049,6 +1075,7 @@ IOMobileFramebuffer::flipSettle(void)
 			IOLockUnlock(fFlipLock);
 		}
 		if (drop != NULL) {
+			MiniIOSurfaceDropUse(drop);
 			MiniIOSurfaceDrop(drop);
 		}
 	}
@@ -1135,6 +1162,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	if (held == NULL) {
 		return;
 	}
+	MiniIOSurfaceHoldUse(held);
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
@@ -2051,6 +2079,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (fSwapSurfaces[slot][layer] != NULL) {
+			MiniIOSurfaceHoldUse(fSwapSurfaces[slot][layer]);
+		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -2086,6 +2117,7 @@ IOMobileFramebuffer::presenter(void)
 		show(swap, surfaces);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
+				MiniIOSurfaceDropUse(surfaces[layer]);
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
 		}

@@ -164,6 +164,7 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)bufferOffset          { return 0; }
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)arcturus_engine_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
 - (IOSurfaceRef)iosurface           { return _iosurface; }
+- (IOSurfaceRef)darwinIOSurface     { return _parent != nil ? [_parent darwinIOSurface] : _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }
 /* A surface whose rows the GPU cannot take as they lie (a pitch that is not a multiple of 64 bytes: a client that chose
  * its own bytesPerRow, 480 for a 120-pixel BGRA picture) is read through a copy of its rows in a texture of the GPU's

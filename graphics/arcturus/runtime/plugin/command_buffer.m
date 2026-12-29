@@ -306,6 +306,7 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
+	[self darwinReleaseHeldIOSurfaces];
 	[self darwinPaySlot];
 	if (_cb != NULL) {
 		arcturus_engine_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
@@ -406,6 +407,21 @@ HM_REFUSES_OUT_LOUD
 	return [self blitCommandEncoder];
 }
 
+static void
+hm_hold_pass_surfaces(MTLRenderPassDescriptor *descriptor, ArcturusCommandBuffer *cb)
+{
+	if (descriptor == nil || cb == nil) {
+		return;
+	}
+	for (NSUInteger i = 0; i < 8; i++) {
+		MTLRenderPassColorAttachmentDescriptor *c = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+		[cb darwinHoldIOSurface:[c texture]];
+		[cb darwinHoldIOSurface:[c resolveTexture]];
+	}
+	[cb darwinHoldIOSurface:[[descriptor depthAttachment] texture]];
+	[cb darwinHoldIOSurface:[[descriptor stencilAttachment] texture]];
+}
+
 /* A pass that cannot be served ends the command buffer in error and gives NO encoder: a caller then sends its draws
  * to nil, and -commit reports the sentence. (The alternative, an encoder that fails its draws one by one, was measured
  * no clearer in the earlier plug-in, and a nil texture in a drawable was what cost it most -- here the nil is said.) */
@@ -424,6 +440,7 @@ HM_REFUSES_OUT_LOUD
 		ArcturusRenderCommandEncoder *encoder = [[[ArcturusRenderCommandEncoder alloc] initWithDarwinCommandBuffer:self pass:&pass
 													     colorTexture:texture] autorelease];
 
+		hm_hold_pass_surfaces(descriptor, self);
 		hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
 
 		[encoder darwinTakeResolves:descriptor];   /* hm_read_render_pass judged them */
@@ -443,6 +460,7 @@ HM_REFUSES_OUT_LOUD
 		arcturus_engine_cb_refuse(_cb, why);
 		return nil;
 	}
+	hm_hold_pass_surfaces(descriptor, self);
 	hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
 	return [[[ArcturusParallelRenderCommandEncoder alloc] initWithDarwinCommandBuffer:self pass:&pass colorTexture:texture
 											descriptor:descriptor] autorelease];
@@ -475,6 +493,55 @@ HM_REFUSES_OUT_LOUD
 {
 	if (_turned == nil) _turned = [[NSMutableArray alloc] init];
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
+}
+
+- (void)darwinHoldIOSurface:(id)texture
+{
+	if (texture == nil || ![texture isKindOfClass:[ArcturusTexture class]]) {
+		return;
+	}
+	IOSurfaceRef s = [(ArcturusTexture *)texture darwinIOSurface];
+	if (s == NULL) {
+		return;
+	}
+	@synchronized (self) {
+		for (unsigned i = 0; i < _heldCount; i++) {
+			if (_heldSurfaces[i] == s) {
+				return;
+			}
+		}
+		if (_heldCount == _heldCap) {
+			unsigned newCap = _heldCap == 0 ? 8 : _heldCap * 2;
+			IOSurfaceRef *arr = realloc(_heldSurfaces, (size_t)newCap * sizeof(*arr));
+			if (arr == NULL) {
+				return;
+			}
+			_heldSurfaces = arr;
+			_heldCap = newCap;
+		}
+		CFRetain(s);
+		IOSurfaceIncrementUseCount(s);
+		_heldSurfaces[_heldCount++] = s;
+	}
+}
+
+- (void)darwinReleaseHeldIOSurfaces
+{
+	IOSurfaceRef *arr;
+	unsigned count;
+
+	@synchronized (self) {
+		arr = _heldSurfaces;
+		count = _heldCount;
+		_heldSurfaces = NULL;
+		_heldCount = 0;
+		_heldCap = 0;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		IOSurfaceDecrementUseCount(arr[i]);
+		CFRelease(arr[i]);
+	}
+	free(arr);
 }
 
 - (void)commit
@@ -766,6 +833,8 @@ HM_REFUSES_OUT_LOUD
 		[self darwinDeliver:(MTLCommandBufferHandler)handler];
 	}
 	[completed release];
+	/* Drop held IOSurface use counts after completed handlers have run. */
+	[self darwinReleaseHeldIOSurfaces];
 	[self darwinPaySlot];
 }
 
