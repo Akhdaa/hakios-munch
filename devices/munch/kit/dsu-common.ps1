@@ -39,11 +39,33 @@ function Invoke-DsuTool([string]$Tool, [string[]]$Arguments, [int]$Timeout = 30)
     }
 }
 
-function Invoke-DsuAdb([string[]]$Arguments, [int]$Timeout = 30) {
-    if ($Serial -cnotmatch '^[a-zA-Z0-9_-]{1,80}$') {
-        throw 'Supply the USB Android device with -Serial or ANDROID_SERIAL.'
+$script:DsuAdbDevice = ''
+
+function Resolve-DsuAdbDevice {
+    if ($script:Serial -cmatch '^[a-zA-Z0-9_-]{1,80}$') {
+        return $script:Serial
     }
-    Invoke-DsuTool $DsuAdb (@('-s', $Serial) + $Arguments) $Timeout
+    if (![string]::IsNullOrWhiteSpace($script:Serial)) {
+        throw 'Supply a valid USB Android device with -Serial or ANDROID_SERIAL.'
+    }
+    if ($script:DsuAdbDevice) {
+        return $script:DsuAdbDevice
+    }
+    $list = Invoke-DsuTool $DsuAdb @('devices')
+    $devs = [regex]::Matches($list, '(?m)^([A-Za-z0-9_-]+)\s+device\s*$')
+    if ($devs.Count -eq 0) {
+        throw 'No Android USB device found. Connect the POCO F4 in Android with USB debugging enabled.'
+    }
+    if ($devs.Count -ne 1) {
+        throw 'Multiple Android USB devices found. Supply one with -Serial or ANDROID_SERIAL.'
+    }
+    $script:DsuAdbDevice = $devs[0].Groups[1].Value
+    return $script:DsuAdbDevice
+}
+
+function Invoke-DsuAdb([string[]]$Arguments, [int]$Timeout = 30) {
+    $dev = Resolve-DsuAdbDevice
+    Invoke-DsuTool $DsuAdb (@('-s', $dev) + $Arguments) $Timeout
 }
 
 function Invoke-DsuAndroid([string]$Command, [int]$Timeout = 30) {

@@ -35,7 +35,8 @@ function Install-Dsu([int64]$Size, [int64]$Data) {
     $owned = $false
     $launched = $false
     try {
-        $null = Invoke-DsuAdb @('shell', "umask 077; mkdir $work")
+        $null = Invoke-DsuAndroid "rm -rf $work"
+        $null = Invoke-DsuAdb @('shell', "umask 077; mkdir -p $work")
         $owned = $true
         $null = Invoke-DsuAdb @('push', $DsuImage, $image) 1800
         $expected = (Get-FileHash -LiteralPath $DsuImage -Algorithm SHA256).Hash
