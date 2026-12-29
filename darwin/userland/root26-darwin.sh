@@ -656,7 +656,27 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+# Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
+# had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
+# lacks a plug-in the system has is removed here, before Siri starts, and Siri makes it again.
+P=/System/Library/Assistant
+C=/private/var/mobile/Library/Caches
+check() { # the list, the plug-in's file in the system, its name in the list
+	[ -d "$P/$2" ] && [ -f "$C/$1" ] || return 0
+	grep -q "$3" "$C/$1"
+	[ $? -eq 1 ] || return 0
+	rm -f "$C/$1" && echo "darwin: siri: an outdated plug-in list was removed: $1" > /dev/console 2>/dev/null
+}
+check com.apple.siri.conversationhandlercache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.transformationplugincache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBundle Applications.assistantBundle
+exit 0
+SIRIPL
+chmod 755 "$T/bin/siri-plugin-list.sh"
+{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

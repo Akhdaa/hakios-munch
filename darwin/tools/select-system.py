@@ -33,6 +33,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     for all languages: they are how CoreFoundation knows which languages a bundle has, and
     without them every string comes out as its key.
 """
+import os
 import re
 import stat
 import sys
@@ -44,8 +45,10 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # News refuses to start without its own -- "a legal requirement"; nor Health, the plug-ins the Health
 # application and its daemon are made of: both stop with a fatal error when the directory is not there.
 # Of Health only the pictures and films of the activity awards are left out, see SKIP_PREFIX and HEALTH)
+# ('Assistant' restored per melvincarroz/ios-hyper e4c1d84b: Siri's plug-ins for timers, alarms, and opening apps,
+#  with RAM-budget pruning below to stay under fastboot's 4 GiB - 1 download limit.)
 SKIP_SYSTEM_LIBRARY = ('LinguisticData', 'PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
-                       'Assistant', 'AccessibilityBundles',
+                       'AccessibilityBundles',
                        'VideoProcessors', 'ScreenReader', 'Photos', 'Carrier Bundles', 'NanoPreferenceBundles',
                        'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders', 'UserNotifications',
                        'Caches')
@@ -106,6 +109,17 @@ AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+# RAM-budget pruning for System/Library/Assistant (fastboot 4 GiB - 1 limit; set ASSISTANT_FULL=1 to keep all):
+# skip bulky cellular/CarPlay/Watch FlowDelegate bundles and non-en/id .cat.bin dialog templates.
+ASSISTANT_SKIP_FLOWS = (
+    'PhoneCallFlowDelegatePlugin.bundle',
+    'CarCommandsFlowDelegatePlugin.bundle',
+    'WellnessFlowPlugin.bundle',
+    'HealthFlowDelegatePlugin.bundle',
+    'EmergencyFlowPlugin.bundle',
+    'HomeCommunicationFlowDelegatePlugin.bundle',
+)
+ASSISTANT_CAT_KEEP = ('_params', 'en', 'en_US', 'en_GB', 'en-gb', 'en-au', 'en-ca', 'id', 'id_ID', 'Base', 'base')
 
 
 def entries(listing):
@@ -170,6 +184,17 @@ def wanted_file(path, size):
         if path.startswith(DATA_FRAMEWORKS) and path.lower().endswith(('.dat', '.bin')):
             return size <= SMALL
         return size <= SMALL and not path.lower().endswith(SKIP_EXT) and '.mlmodelc/' not in path
+    if path.startswith('System/Library/Assistant/'):
+        if os.environ.get('ASSISTANT_FULL') != '1':
+            if path.startswith('System/Library/Assistant/FlowDelegatePlugins/'):
+                bundle = path[len('System/Library/Assistant/FlowDelegatePlugins/'):].split('/', 1)[0]
+                if bundle in ASSISTANT_SKIP_FLOWS:
+                    return False
+            if '.cat/' in path:
+                stem = path.rsplit('/', 1)[-1].split('.', 1)[0]
+                if stem not in ASSISTANT_CAT_KEEP:
+                    return False
+        return True
     return path.startswith(WHOLE)
 
 
