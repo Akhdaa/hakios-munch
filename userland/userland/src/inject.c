@@ -1307,6 +1307,9 @@ send_wake(int notification)
 	}
 }
 
+static dispatch_source_t motion_timer;
+static bool motion_fast;
+
 static void
 motion_wake(const struct darwin_motion_ring *r)
 {
@@ -1326,7 +1329,7 @@ motion_wake(const struct darwin_motion_ring *r)
 	}
 	if (motion.woke) {
 		motion.flat_ticks = motion.current == 5 || motion.current == 6 ? motion.flat_ticks + 1 : 0;
-		if (motion.flat_ticks >= 50) {
+		if (motion.flat_ticks >= (motion_fast ? 200u : 50u)) {
 			motion.woke = 0;
 			send_wake(2);
 		}
@@ -1374,6 +1377,20 @@ motion_tick(void)
 		}
 		if (want != motion.wanted && sysctlbyname("kern.darwin.sensors_wanted", NULL, NULL, &want, sizeof(want)) == 0) {
 			motion.wanted = want;
+		}
+		if (motion_timer != NULL) {
+			bool want_fast = false;
+
+			for (int s = 0; s < 3; s++) {
+				if (motion.sensor_ours[s] != NULL && motion.sensor_ours[s]->report_interval > 0) {
+					want_fast = true;
+				}
+			}
+			if (want_fast != motion_fast) {
+				motion_fast = want_fast;
+				dispatch_source_set_timer(motion_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+				    NSEC_PER_SEC / (want_fast ? 200 : 50), NSEC_PER_MSEC);
+			}
 		}
 	}
 	motion.ticks++;
@@ -1513,7 +1530,7 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	if (motion.orientation == NULL) {
 		return;
 	}
-	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("darwin.motion", NULL));
+	motion_timer = timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_queue_create("darwin.motion", NULL));
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 50, NSEC_PER_MSEC);
 	dispatch_source_set_event_handler_f(timer, motion_tick_f);
 	dispatch_resume(timer);

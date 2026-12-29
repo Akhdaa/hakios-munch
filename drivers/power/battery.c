@@ -551,6 +551,10 @@ bq_read_word(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint16_t *va
 	return ok;
 }
 
+/* Cache slow-changing fuel gauge registers (full/design/cycles) to cut GPIO I2C bit-bang time
+ * (adapted from melvincarroz/ios-hyper f479e3dd). Fast telemetry is still read every poll. */
+#define BQ27_SLOW_LOOKS         30
+
 /* Read-only SMBus word snapshot of the bq27z561; never writes a data byte to the gauge. */
 static bool
 bq27z561_sample(struct i2c_gpio *bus, uint8_t addr, uint16_t values[9])
@@ -559,6 +563,11 @@ bq27z561_sample(struct i2c_gpio *bus, uint8_t addr, uint16_t values[9])
 		BQ_REG_SOC, BQ_REG_VOLTAGE, BQ_REG_CURRENT, BQ_REG_TEMPERATURE, BQ_REG_STATUS,
 		BQ_REG_REMAINING, BQ_REG_FULL, BQ_REG_DESIGN, BQ_REG_CYCLES
 	};
+	static struct {
+		uint16_t full, design, cycles;
+		unsigned left;
+	} slow;
+	unsigned count = (slow.left > 0 && slow.full != 0 && slow.design != 0) ? 6u : 9u;
 	bool ok = true;
 
 	i2c_gpio_take(bus);
@@ -573,13 +582,26 @@ bq27z561_sample(struct i2c_gpio *bus, uint8_t addr, uint16_t values[9])
 		}
 		i2c_gpio_stop(bus);
 	}
-	for (unsigned i = 0; i < 9 && ok; i++) {
+	for (unsigned i = 0; i < count && ok; i++) {
 		ok = bq_read_word(bus, addr, regs[i], &values[i]);
 		if (!ok) {
 			ok = bq_read_word(bus, addr, regs[i], &values[i]);
 		}
 	}
 	i2c_gpio_give_back(bus);
+	if (ok) {
+		if (count == 6u) {
+			slow.left--;
+			values[6] = slow.full;
+			values[7] = slow.design;
+			values[8] = slow.cycles;
+		} else if (values[6] >= 1000 && values[6] <= 12000 && values[7] != 0) {
+			slow.full = values[6];
+			slow.design = values[7];
+			slow.cycles = values[8];
+			slow.left = BQ27_SLOW_LOOKS - 1;
+		}
+	}
 	return ok;
 }
 

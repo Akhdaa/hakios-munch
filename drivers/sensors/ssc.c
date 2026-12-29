@@ -66,6 +66,7 @@
 #define EVENT_PROXIMITY         769u
 
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
+#define RATE_200_HZ             0x43480000u     /* 200.0f (printlndarling/hakios-thyme a667e598) */
 
 static LCK_GRP_DECLARE(ssc_lock_group, "darwin-ssc");
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
@@ -877,7 +878,7 @@ follow_wanted(uint32_t *now_active)
 				ask_attributes(s);
 				sleep_ms(20);
 			}
-			ask_stream(s, RATE_50_HZ);
+			ask_stream(s, (s == DARWIN_MOTION_ACCEL || s == DARWIN_MOTION_GYRO) ? RATE_200_HZ : RATE_50_HZ);
 			lck_mtx_lock(&ssc_lock);
 			*active_bits |= 1u << s;
 			lck_mtx_unlock(&ssc_lock);
