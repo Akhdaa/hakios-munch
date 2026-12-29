@@ -111,7 +111,7 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # both ended and were started again for as long as the phone ran, 32 and 49 times in 12 minutes. 21 MB; the *_bin ones
 # are an Apple GPU's machine code and stay out.
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
-METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
+METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions', 'MPSMatrix')) + \
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive')) + \
     tuple(f'System/Library/Frameworks/CoreImage.framework/{name}.metallib' for name in (
         'default', 'ci_stdlib', 'ci_stdlib_h', 'ci_stdlib_stitchable', 'ci_stdlib_stitchable_h', 'ci_filters',
@@ -119,7 +119,11 @@ METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPS
     tuple(f'System/Library/PrivateFrameworks/NanoUniverse.framework/{name}.metallib' for name in (
         'default', 'NUNICalliopeShadersCompanion')) + \
     ('System/Library/Frameworks/ImageIO.framework/default.metallib',
-     'System/Library/PrivateFrameworks/VectorKit.framework/default.metallib')
+     'System/Library/PrivateFrameworks/VectorKit.framework/default.metallib',
+     'System/Library/Frameworks/SpriteKit.framework/default.metallib',
+     'System/Library/Frameworks/SceneKit.framework/default.metallib',
+     'System/Library/PrivateFrameworks/IconRendering.framework/default.metallib',
+     'System/Library/PrivateFrameworks/IconRendering.framework/binary.metallib')
 # ... and every other framework's of up to this size, 27 MB before compression: which of them a process draws with shows
 # only when it ends for want of one. (The astronomy poster, given NanoUniverse's, came as far as ClockKitUI's, 17 KB:
 # -[MTLComputePipelineDescriptorInternal setComputeFunction:] with nil, in CLKUIComputeTextureAPL.)
