@@ -237,8 +237,6 @@ extern "C" uint64_t MiniIOSurfaceDrainKept(bool try_lock);
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
-void            MiniIOSurfaceHoldUse(MiniIOSurface * surface);
-void            MiniIOSurfaceDropUse(MiniIOSurface * surface);
 /*
  * The display's size (the framebuffer driver's): the window server's surfaces of that size and BGRA are made of memory
  * in one piece below 4 GB, which the display controller can show directly, scaled to the panel (MiniIOMobileFramebuffer:

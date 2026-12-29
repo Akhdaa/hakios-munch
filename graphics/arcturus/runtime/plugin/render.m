@@ -332,7 +332,6 @@
 		_vsTexDirty = YES;
 	}
 	[(ArcturusTexture *)texture darwinRefreshShadow];
-	[(ArcturusCommandBuffer *)_commandBuffer darwinHoldIOSurface:texture];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}

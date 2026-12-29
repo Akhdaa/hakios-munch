@@ -123,11 +123,11 @@ static TUNABLE(uint32_t, gYUV, "fb_yuv", 1);
  */
 static TUNABLE(uint32_t, gYUVLayer, "fb_yuvlayer", 0);
 /*
- * Boot-arg fb_applayer=0 (default): advertise "IOMFBMaxSrcPixels" 1x1 so detachable_layer_impl()
+ * Boot-arg fb_applayer=1 (default): keep default IOMFBMaxSrcPixels advertising.
+ * fb_applayer=0 (opt-in) advertises "IOMFBMaxSrcPixels" 1x1 so detachable_layer_impl()
  * keeps application/game CAMetalLayers GPU-blended instead of CPU-scaled per frame.
- * fb_applayer=1 restores the previous behavior.
  */
-static TUNABLE(uint32_t, gAppLayer, "fb_applayer", 0);
+static TUNABLE(uint32_t, gAppLayer, "fb_applayer", 1);
 /*
  * Boot-arg fb_small=0: the drawers anywhere, as before. By default, on a phone with slower cores
  * (three Cortex-A55 beside four A78 on a Snapdragon 780G), the presenter and its helpers are bound to those, one
@@ -1026,7 +1026,6 @@ IOMobileFramebuffer::pollFlipSettle(void)
 	}
 	IOLockUnlock(fFlipLock);
 	if (drop != NULL) {
-		MiniIOSurfaceDropUse(drop);
 		MiniIOSurfaceDrop(drop);
 		return true;
 	}
@@ -1075,7 +1074,6 @@ IOMobileFramebuffer::flipSettle(void)
 			IOLockUnlock(fFlipLock);
 		}
 		if (drop != NULL) {
-			MiniIOSurfaceDropUse(drop);
 			MiniIOSurfaceDrop(drop);
 		}
 	}
@@ -1162,7 +1160,6 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	if (held == NULL) {
 		return;
 	}
-	MiniIOSurfaceHoldUse(held);
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
 	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
@@ -2079,9 +2076,6 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
-		if (fSwapSurfaces[slot][layer] != NULL) {
-			MiniIOSurfaceHoldUse(fSwapSurfaces[slot][layer]);
-		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -2117,7 +2111,6 @@ IOMobileFramebuffer::presenter(void)
 		show(swap, surfaces);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
-				MiniIOSurfaceDropUse(surfaces[layer]);
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
 		}

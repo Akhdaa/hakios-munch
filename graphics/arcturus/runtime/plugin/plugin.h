@@ -341,7 +341,6 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (arcturus_engine_texture *)darwinTexture;
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
-- (IOSurfaceRef)darwinIOSurface;
 - (void)darwinShadow:(IOSurfaceRef)surface;
 - (BOOL)darwinIsShadow;
 - (BOOL)darwinIsTurned;
@@ -612,15 +611,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	unsigned _canaryCount;
 	uint64_t _commitSeq;                     /* (metal_canary) this process's commits, in order */
 	BOOL _wasHeld;                           /* (metal_canary) its commit was held for an event */
-	IOSurfaceRef *_heldSurfaces;             /* IOSurfaceIncrementUseCount held until GPU completion (+ completed handlers) */
-	unsigned _heldCount, _heldCap;
 }
 - (instancetype)initWithDarwinQueue:(ArcturusCommandQueue *)queue;
 - (void)darwinCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
 - (ArcturusBuffer *)darwinArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)darwinTurnAtCommit:(id)texture;
-- (void)darwinHoldIOSurface:(id)texture;
-- (void)darwinReleaseHeldIOSurfaces;
 - (arcturus_engine_cb *)darwinCommandBuffer;
 - (double)darwinCreatedAt;
 @end
