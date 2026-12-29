@@ -65,6 +65,7 @@
  * every frame (see frame_end()).
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -4473,6 +4474,19 @@ app_glCompressedTexImage2D(void *context, GLenum target, GLint level, GLenum int
  * APPLE multisample resolve (below; not for OpenGL ES 1) and BGRA textures. Added to the extensions' string, and the
  * PVRTC formats to GL_COMPRESSED_TEXTURE_FORMATS.
  */
+static bool
+app_names_have(const char *names, const char *name)
+{
+	size_t n = strlen(name);
+
+	for (const char *at = names; (at = strstr(at, name)) != NULL; at += n) {
+		if ((at == names || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static const GLubyte *
 app_glGetString(void *context, GLenum name)
 {
@@ -4480,21 +4494,123 @@ app_glGetString(void *context, GLenum name)
 	const GLubyte *answer;
 
 	EAGL_ENTER(context, 0x03b0);
+	if (name == 0x8a1e) {
+		/* Apple's private Core Image query: return empty string without raising GL_INVALID_ENUM. */
+		EAGL_LEAVE(context, 0x03b0);
+		return (const GLubyte *)"";
+	}
 	answer = glGetString(name);
 	if (name == GL_EXTENSIONS && answer != NULL) {
 		if (e->extensions == NULL) {
-			const char *ours = e->api == 1 ? " GL_IMG_texture_compression_pvrtc GL_APPLE_texture_format_BGRA8888" :
-			    " GL_IMG_texture_compression_pvrtc GL_APPLE_framebuffer_multisample GL_APPLE_texture_format_BGRA8888";
-			size_t length = strlen((const char *)answer) + strlen(ours) + 1;
+			static const char *const ext_all[] = {
+				"GL_IMG_texture_compression_pvrtc",
+				"GL_APPLE_texture_format_BGRA8888",
+			};
+			size_t length = strlen((const char *)answer) + 128;
 
 			if ((e->extensions = malloc(length)) != NULL) {
-				snprintf(e->extensions, length, "%s%s", (const char *)answer, ours);
+				strcpy(e->extensions, (const char *)answer);
+				size_t used = strlen(e->extensions);
+				if (used > 0 && e->extensions[used - 1] == ' ') {
+					e->extensions[--used] = 0;
+				}
+				for (size_t i = 0; i < sizeof(ext_all) / sizeof(ext_all[0]); i++) {
+					if (!app_names_have(e->extensions, ext_all[i])) {
+						used += (size_t)snprintf(e->extensions + used, length - used, "%s%s",
+						    used > 0 ? " " : "", ext_all[i]);
+					}
+				}
+				/* GL_APPLE_framebuffer_multisample is ES 2 only (melvincarroz/ios-hyper d80ac3bb). */
+				if (e->api == 2 && !app_names_have(e->extensions, "GL_APPLE_framebuffer_multisample")) {
+					used += (size_t)snprintf(e->extensions + used, length - used, "%s%s",
+					    used > 0 ? " " : "", "GL_APPLE_framebuffer_multisample");
+				}
 			}
 		}
 		answer = e->extensions != NULL ? (const GLubyte *)e->extensions : answer;
 	}
 	EAGL_LEAVE(context, 0x03b0);
-	return answer;
+	return answer != NULL ? answer : (const GLubyte *)"";
+}
+
+struct scene_picture {
+	uint8_t *pixels;
+	size_t width, height;
+};
+static _Thread_local struct scene_picture *scene_picture;
+static CGImageRef (*scene_snapshot)(id, SEL, double, id *);
+
+static void
+app_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
+{
+	struct scene_picture *p = scene_picture;
+
+	EAGL_ENTER(context, 0x0770);
+	glReadPixels(x, y, width, height, format, type, data);
+	if (p != NULL && p->pixels == NULL && data != NULL && x == 0 && y == 0 && width > 0 && height > 0 &&
+	    format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+		size_t row = (size_t)width * 4;
+
+		if ((p->pixels = malloc(row * (size_t)height)) != NULL) {
+			p->width = (size_t)width;
+			p->height = (size_t)height;
+			for (size_t j = 0; j < p->height; j++) {
+				memcpy(p->pixels + j * row, (const uint8_t *)data + (p->height - 1 - j) * row, row);
+			}
+		}
+	}
+	EAGL_LEAVE(context, 0x0770);
+}
+
+static CGImageRef
+my_scene_snapshot(id self, SEL selector, double time, id *error)
+{
+	struct scene_picture picture = { NULL, 0, 0 }, *before = scene_picture;
+	CGImageRef image, right = NULL;
+	CFDataRef data;
+
+	scene_picture = &picture;
+	image = scene_snapshot(self, selector, time, error);
+	scene_picture = before;
+	if (picture.pixels == NULL) {
+		return image;
+	}
+	data = CFDataCreate(NULL, picture.pixels, (CFIndex)(picture.width * picture.height * 4));
+	free(picture.pixels);
+	if (data != NULL) {
+		CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+		CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+
+		if (provider != NULL && space != NULL) {
+			right = CGImageCreate(picture.width, picture.height, 8, 32, picture.width * 4, space,
+			    (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, NULL, false,
+			    kCGRenderingIntentDefault);
+		}
+		CGColorSpaceRelease(space);
+		CGDataProviderRelease(provider);
+		CFRelease(data);
+	}
+	if (right == NULL) {
+		return image;
+	}
+	CGImageRelease(image);
+	return right;
+}
+
+static void
+mend_scene_snapshot(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	Class renderer = objc_getClass("SCNRenderer");
+	Method method;
+
+	pthread_mutex_lock(&lock);
+	if (scene_snapshot == NULL && renderer != Nil &&
+	    (method = class_getInstanceMethod(renderer, sel_registerName("createSnapshot:error:"))) != NULL) {
+		scene_snapshot = (CGImageRef (*)(id, SEL, double, id *))method_getImplementation(method);
+		method_setImplementation(method, (IMP)my_scene_snapshot);
+	}
+	pthread_mutex_unlock(&lock);
 }
 
 static void
@@ -4529,7 +4645,9 @@ app_attachment_size(GLenum target, GLsizei *height)
 	GLint type = 0, name = 0, width = 0, bound = 0;
 
 	glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-	glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+	if (type != 0) {
+		glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+	}
 	*height = 0;
 	if (type == 0x8d41 /* GL_RENDERBUFFER */) {
 		glGetIntegerv(0x8ca7 /* GL_RENDERBUFFER_BINDING */, &bound);
@@ -4844,12 +4962,32 @@ _Static_assert(EAGL_TABLE_SIZE <= SLOTS * 8, "the table has grown");
 /* ---- EAGLContext ---------------------------------------------------------------------------------- */
 
 static id eagl_init(id self, unsigned long api, struct eagl *share);
+static id app_initWithAPI_sharegroup(id self, SEL selector, unsigned long api, id sharegroup);
 
 static id
 my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 {
 	(void)selector;
-	(void)properties;
+	if (app_role && properties != nil && CFGetTypeID((CFTypeRef)properties) == CFDictionaryGetTypeID()) {
+		CFIndex count = CFDictionaryGetCount((CFDictionaryRef)properties);
+		const void *values[16];
+		id group = nil;
+
+		if (count > 0 && count <= 16) {
+			CFDictionaryGetKeysAndValues((CFDictionaryRef)properties, NULL, values);
+			for (CFIndex i = 0; i < count && group == nil; i++) {
+				for (Class c = object_getClass((id)values[i]); c != NULL; c = class_getSuperclass(c)) {
+					if (c == objc_getClass("EAGLSharegroup")) {
+						group = (id)values[i];
+						break;
+					}
+				}
+			}
+		}
+		if (group != nil) {
+			return app_initWithAPI_sharegroup(self, selector, api, group);
+		}
+	}
 	return eagl_init(self, api, NULL);
 }
 
@@ -4968,6 +5106,7 @@ eagl_init(id self, unsigned long api, struct eagl *share)
 		}
 	}
 	if (app_role) {
+		mend_scene_snapshot();
 		app_settle("-initWithAPI:");
 	}
 	return self;
