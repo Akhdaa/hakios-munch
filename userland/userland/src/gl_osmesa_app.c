@@ -469,7 +469,52 @@ darwin_gl_surface_texture(struct darwin_gl *gl, uint32_t surface)
 	return glGetError() == 0;
 }
 
+#define GL_RGBA                         0x1908
+#define GL_BGRA_EXT                     0x80e1
+#define GL_EXTENSIONS                   0x1f03
+#define GL_PACK_ALIGNMENT               0x0d05
+#define GL_UNPACK_ALIGNMENT             0x0cf5
+#define GL_TEXTURE_BINDING_2D           0x8069
+#define GL_FRAMEBUFFER_OES              0x8d40
+#define GL_RENDERBUFFER_OES             0x8d41
+#define GL_RENDERBUFFER_WIDTH_OES       0x8d42
+#define GL_RENDERBUFFER_HEIGHT_OES      0x8d43
+#define GL_COLOR_ATTACHMENT0_OES        0x8ce0
+#define GL_FRAMEBUFFER_COMPLETE_OES     0x8cd5
+#define GL_FRAMEBUFFER_BINDING_OES      0x8ca6
+#define GL_RENDERBUFFER_BINDING_OES     0x8ca7
+
 static unsigned char (*osmesa_copy)(unsigned renderbuffer, unsigned texture, unsigned char flip);
+static void (*gl_bind_fb)(unsigned target, unsigned fb);
+static void (*gl_gen_fb)(int n, unsigned *fbs);
+static void (*gl_del_fb)(int n, const unsigned *fbs);
+static void (*gl_fb_rb)(unsigned target, unsigned attachment, unsigned rbtarget, unsigned rb);
+static void (*gl_bind_rb)(unsigned target, unsigned rb);
+static void (*gl_get_rb_iv)(unsigned target, unsigned pname, int *params);
+static unsigned (*gl_check_fb)(unsigned target);
+static void (*gl_get_iv)(unsigned pname, int *params);
+static void (*gl_pixel_storei)(unsigned pname, int param);
+static void (*gl_read_pixels)(int x, int y, int width, int height, unsigned format, unsigned type, void *pixels);
+static void (*gl_bind_tex)(unsigned target, unsigned texture);
+static void (*gl_tex_sub2d)(unsigned target, int level, int xoff, int yoff, int width, int height, unsigned format,
+    unsigned type, const void *pixels);
+
+static void *
+mesa_proc(void *mesa, const char *a, const char *b)
+{
+	void *fn = (void *)OSMesaGetProcAddress(a);
+
+	if (fn == NULL && b != NULL) {
+		fn = (void *)OSMesaGetProcAddress(b);
+	}
+	if (fn == NULL && mesa != NULL) {
+		fn = dlsym(mesa, a);
+		if (fn == NULL && b != NULL) {
+			fn = dlsym(mesa, b);
+		}
+	}
+	return fn;
+}
 
 static void
 find_osmesa_copy(void)
@@ -479,8 +524,123 @@ find_osmesa_copy(void)
 
 	if (mesa != NULL) {
 		osmesa_copy = (unsigned char (*)(unsigned, unsigned, unsigned char))dlsym(mesa, "OSMesaDarwinCopy");
+	}
+	gl_bind_fb = mesa_proc(mesa, "glBindFramebufferOES", "glBindFramebuffer");
+	gl_gen_fb = mesa_proc(mesa, "glGenFramebuffersOES", "glGenFramebuffers");
+	gl_del_fb = mesa_proc(mesa, "glDeleteFramebuffersOES", "glDeleteFramebuffers");
+	gl_fb_rb = mesa_proc(mesa, "glFramebufferRenderbufferOES", "glFramebufferRenderbuffer");
+	gl_bind_rb = mesa_proc(mesa, "glBindRenderbufferOES", "glBindRenderbuffer");
+	gl_get_rb_iv = mesa_proc(mesa, "glGetRenderbufferParameterivOES", "glGetRenderbufferParameteriv");
+	gl_check_fb = mesa_proc(mesa, "glCheckFramebufferStatusOES", "glCheckFramebufferStatus");
+	gl_get_iv = mesa_proc(mesa, "glGetIntegerv", NULL);
+	gl_pixel_storei = mesa_proc(mesa, "glPixelStorei", NULL);
+	gl_read_pixels = mesa_proc(mesa, "glReadPixels", NULL);
+	gl_bind_tex = mesa_proc(mesa, "glBindTexture", NULL);
+	gl_tex_sub2d = mesa_proc(mesa, "glTexSubImage2D", NULL);
+	if (mesa != NULL) {
 		dlclose(mesa);
 	}
+}
+
+static pthread_mutex_t copy_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char *copy_buf;
+static size_t copy_cap;
+
+static int
+es1_copy_fallback(unsigned renderbuffer, unsigned texture, int flip)
+{
+	int prev_fb = 0, prev_rb = 0, prev_tex = 0, prev_pack = 4, prev_unpack = 4;
+	int w = 0, h = 0;
+	unsigned tmp_fb = 0, fmt = GL_RGBA;
+	const char *ext;
+	size_t row, need;
+	int ok = 0;
+
+	if (gl_bind_fb == NULL || gl_gen_fb == NULL || gl_del_fb == NULL || gl_fb_rb == NULL || gl_bind_rb == NULL ||
+	    gl_get_rb_iv == NULL || gl_check_fb == NULL || gl_get_iv == NULL || gl_pixel_storei == NULL ||
+	    gl_read_pixels == NULL || gl_bind_tex == NULL || gl_tex_sub2d == NULL) {
+		return 0;
+	}
+	gl_get_iv(GL_FRAMEBUFFER_BINDING_OES, &prev_fb);
+	gl_get_iv(GL_RENDERBUFFER_BINDING_OES, &prev_rb);
+	gl_get_iv(GL_TEXTURE_BINDING_2D, &prev_tex);
+	gl_get_iv(GL_PACK_ALIGNMENT, &prev_pack);
+	gl_get_iv(GL_UNPACK_ALIGNMENT, &prev_unpack);
+
+	gl_bind_rb(GL_RENDERBUFFER_OES, renderbuffer);
+	gl_get_rb_iv(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_WIDTH_OES, &w);
+	gl_get_rb_iv(GL_RENDERBUFFER_OES, GL_RENDERBUFFER_HEIGHT_OES, &h);
+	if (w <= 0 || h <= 0) {
+		goto restore_rb;
+	}
+	row = (size_t)w * 4;
+	if ((size_t)h > SIZE_MAX / row) {
+		goto restore_rb;
+	}
+	need = row * (size_t)h;
+	ext = (const char *)glGetString(GL_EXTENSIONS);
+	if (ext != NULL && strstr(ext, "GL_EXT_read_format_bgra") != NULL &&
+	    strstr(ext, "GL_EXT_texture_format_BGRA8888") != NULL) {
+		fmt = GL_BGRA_EXT;
+	}
+
+	pthread_mutex_lock(&copy_lock);
+	if (copy_cap < need) {
+		unsigned char *grown = realloc(copy_buf, need);
+
+		if (grown == NULL) {
+			pthread_mutex_unlock(&copy_lock);
+			goto restore_rb;
+		}
+		copy_buf = grown;
+		copy_cap = need;
+	}
+	while (glGetError() != 0) {
+	}
+	gl_gen_fb(1, &tmp_fb);
+	if (tmp_fb == 0) {
+		pthread_mutex_unlock(&copy_lock);
+		goto restore_rb;
+	}
+	gl_bind_fb(GL_FRAMEBUFFER_OES, tmp_fb);
+	gl_fb_rb(GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES, renderbuffer);
+	if (gl_check_fb(GL_FRAMEBUFFER_OES) != GL_FRAMEBUFFER_COMPLETE_OES) {
+		goto out_fb;
+	}
+	gl_pixel_storei(GL_PACK_ALIGNMENT, 4);
+	gl_read_pixels(0, 0, w, h, fmt, GL_UNSIGNED_BYTE, copy_buf);
+	if (glGetError() != 0) {
+		goto out_fb;
+	}
+	if (flip != 0 && h > 1) {
+		for (int y = 0; y < h / 2; y++) {
+			unsigned char *top = copy_buf + row * (size_t)y;
+			unsigned char *bot = copy_buf + row * (size_t)(h - 1 - y);
+			for (size_t x = 0; x < row; x++) {
+				unsigned char t = top[x];
+
+				top[x] = bot[x];
+				bot[x] = t;
+			}
+		}
+	}
+	gl_bind_tex(GL_TEXTURE_2D, texture);
+	gl_pixel_storei(GL_UNPACK_ALIGNMENT, 4);
+	gl_tex_sub2d(GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL_UNSIGNED_BYTE, copy_buf);
+	if (glGetError() == 0) {
+		ok = 1;
+	}
+
+ out_fb:
+	gl_bind_fb(GL_FRAMEBUFFER_OES, (unsigned)prev_fb);
+	gl_del_fb(1, &tmp_fb);
+	pthread_mutex_unlock(&copy_lock);
+	gl_bind_tex(GL_TEXTURE_2D, (unsigned)prev_tex);
+	gl_pixel_storei(GL_PACK_ALIGNMENT, prev_pack);
+	gl_pixel_storei(GL_UNPACK_ALIGNMENT, prev_unpack);
+ restore_rb:
+	gl_bind_rb(GL_RENDERBUFFER_OES, (unsigned)prev_rb);
+	return ok;
 }
 
 int
@@ -490,7 +650,10 @@ darwin_gl_copy(struct darwin_gl *gl, unsigned renderbuffer, unsigned texture, in
 
 	(void)gl;
 	pthread_once(&once, find_osmesa_copy);
-	return osmesa_copy != NULL && osmesa_copy(renderbuffer, texture, flip != 0);
+	if (osmesa_copy != NULL) {
+		return osmesa_copy(renderbuffer, texture, flip != 0);
+	}
+	return es1_copy_fallback(renderbuffer, texture, flip);
 }
 
 void
