@@ -161,19 +161,48 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
+static void darwin_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach);
+static bool redwood_edgeback_filter(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach, bool from_driver);
+static void redwood_edgeback_init(void);
+
+static void
+darwin_touch_inject_stamped(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time_mach)
+{
+	struct darwin_touch *t;
+
+	lck_mtx_lock(&touch_lock);
+	if (touch_tail - touch_head == TOUCH_QUEUE) {
+		touch_head++;
+	}
+	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
+	t->time = time_mach;
+	t->type = type;
+	t->finger = finger;
+	t->x = x > 65535 ? 65535 : x;
+	t->y = y > 65535 ? 65535 : y;
+	lck_mtx_unlock(&touch_lock);
+	wakeup(&touch_queue);
+}
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct darwin_touch *t;
+	uint64_t stamp = mach_absolute_time();
 
 	darwin_cpufreq_hint();          /* (the interface is about to move: drivers/cpufreq/cpufreq.c GOV_HINT_MS) */
+
+	if (type >= DARWIN_TOUCH_DOWN && type <= DARWIN_TOUCH_UP &&
+	    redwood_edgeback_filter(type, finger, x, y, stamp, from_driver)) {
+		return;
+	}
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = mach_absolute_time();
+	t->time = stamp;
 	if (latency_lines()) {
 		uint64_t ns;
 
@@ -320,6 +349,8 @@ darwin_input_init(void)
 		printf("darwin-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	redwood_edgeback_init();
 }
 
 #include "ir_munch.inc"
+#include "edgeback.inc"

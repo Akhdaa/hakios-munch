@@ -140,6 +140,15 @@ else
 		-framework Foundation -lobjc -Wl,-undefined,dynamic_lookup \
 		-o "$O/libdarwin-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
 fi
+# Tier 3 opt-in: Edge Back + Quick Ball / Side Toolbox (melvincarroz/ios-hyper be8cd81a; requires EDGEBACK=1 + edgeback=1)
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-edgeback.dylib \
+	-I"$RN/../include" -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
+	-o "$O/libdarwin-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m" "$RN/../components/edgeback/edge_tools.m"
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-edgeback-app.dylib \
+	-I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+	-o "$O/libdarwin-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

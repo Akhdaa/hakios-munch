@@ -811,6 +811,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
 | `cryptex_app` | cryptex_app=DEV: APFS device[,c=N] mounted at /private/preboot/Cryptexes/App |
 | `cryptex_os` | cryptex_os=DEV: APFS device[,c=N] mounted at /private/preboot/Cryptexes/OS |
 | `early_boot` | early_boot=0: skip in-kernel root/var/cryptex/vnode/inject early setup |
+| `edgeback` | edgeback=1: enable `/dev/redwood-edgeback` and Edge Back + Quick Ball UI overlays when built with `EDGEBACK=1` (default `0`, OFF) |
 | `epoch` | epoch=SECONDS: set initial kernel calendar timestamp before launchd starts |
 | `inject_conf` | inject_conf=PATH: override path of DYLD injection table loaded before PID 1 |
 | `root_apfs` | root_apfs=DEV: wait for /dev/DEV and switch root onto that APFS volume before launchd |

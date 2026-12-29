@@ -466,6 +466,11 @@ fi
 if [ -f "$OBJ/libdarwin-airpods.dylib" ]; then
 	echo "/darwin/lib/libdarwin-airpods.dylib sharingd HeadphoneProxService SharingViewService" >> "$T/etc/inject.conf"
 fi
+# Tier 3 opt-in: Edge Back + Quick Ball (set EDGEBACK=1 at build time AND boot-arg edgeback=1 to activate)
+if [ "${EDGEBACK:-0}" = "1" ] && [ -f "$OBJ/libdarwin-edgeback.dylib" ]; then
+	echo "/darwin/lib/libdarwin-edgeback.dylib SpringBoard" >> "$T/etc/inject.conf"
+	[ -f "$OBJ/libdarwin-edgeback-app.dylib" ] && echo "/darwin/lib/libdarwin-edgeback-app.dylib @apps" >> "$T/etc/inject.conf"
+fi
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
 # components/brightness/inject_backlight.c)
 echo "/darwin/lib/libdarwin-backlight.dylib SpringBoard" >> $T/etc/inject.conf
