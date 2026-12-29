@@ -397,6 +397,7 @@ static struct block tlmm = { "the pin controller", 0, 0x100000 };       /* where
 
 /* The codec's reset: which of the SoC's pins it is on is the board's mic { } (the codec node's reset-gpios). */
 #define RESET_PIN               ((uint32_t)darwin_board()->mic.codec_reset)
+static inline bool mic_is_sm8250(void) { return strcmp(darwin_board()->soc, "sm8250") == 0; }
 #define TLMM_CFG_RESET          (0x1000 * RESET_PIN)
 #define TLMM_IO_RESET           (0x1000 * RESET_PIN + 4)
 
@@ -444,7 +445,9 @@ look(void)
 	for (size_t i = 0; i < sizeof(swr) / sizeof(swr[0]); i++) {
 		(void)get(&tx_swr, swr[i].name, swr[i].offset);
 	}
-	(void)get(&tx_hctl, "HCTL", HCTL);
+	if (!mic_is_sm8250()) {
+		(void)get(&tx_hctl, "HCTL", HCTL);
+	}
 }
 
 /* ---- the codec's reset, the master's pins ------------------------------------------------------------ */
@@ -495,7 +498,7 @@ static bool pins_taken;
 static void
 blocks_from_board(void)
 {
-	tlmm.phys = darwin_board()->pins.tlmm;
+	tlmm.phys = mic_is_sm8250() ? 0x0f500000UL : darwin_board()->pins.tlmm;
 	tx_macro.phys = darwin_board()->lpass.tx_macro;
 	va_macro.phys = darwin_board()->lpass.va_macro;
 	tx_swr.phys = darwin_board()->lpass.tx_swr;
@@ -651,14 +654,16 @@ master_on(void)
 	uint32_t ssp = SWR_BUS_HZ * 2 / (SWR_ROWS * SWR_COLUMNS * SWR_FRAME_SYNC_HZ), cfg;
 	bool linked = false;
 
-	if (tx_hctl.base == 0) {
-		tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
-	}
-	found_hctl = rd(tx_hctl.base + HCTL);
 	master_taken = true;
-	/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
-	if (!put(&tx_hctl, "HCTL: bit 1 cleared", HCTL, found_hctl & ~2u, 0x3)) {
-		return false;
+	if (!mic_is_sm8250()) {
+		if (tx_hctl.base == 0) {
+			tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
+		}
+		found_hctl = rd(tx_hctl.base + HCTL);
+		/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
+		if (!put(&tx_hctl, "HCTL: bit 1 cleared", HCTL, found_hctl & ~2u, 0x3)) {
+			return false;
+		}
 	}
 	spin_us(505);
 	/* swrm_runtime_resume(): the reset written twice, as it does */
@@ -705,7 +710,9 @@ master_off(void)
 	(void)put(&tx_swr, "INTERRUPT_EN: none", SWRM_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "CPU1_INTERRUPT_EN: none", SWRM_CPU1_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0);
-	(void)put(&tx_hctl, "HCTL, as it was found", HCTL, found_hctl, 0x3);
+	if (!mic_is_sm8250()) {
+		(void)put(&tx_hctl, "HCTL, as it was found", HCTL, found_hctl, 0x3);
+	}
 	master_taken = false;
 }
 
@@ -976,7 +983,12 @@ static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic
 static bool
 port_config(uint8_t bank, bool first)
 {
-	uint8_t codec_interval = main_timing ? 7 : 3, master_interval = 7;
+	const bool kona = mic_is_sm8250();
+	uint8_t mport = kona ? 2 : 1;
+	uint8_t off1 = kona ? 1 : 0;
+	uint8_t lane = kona ? 0 : 1;
+	uint8_t codec_interval = kona ? 1 : (main_timing ? 7 : 3);
+	uint8_t master_interval = kona ? 1 : 7;
 
 	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
 	if (first) {
@@ -989,19 +1001,25 @@ port_config(uint8_t bank, bool first)
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_2_BANK(0, bank), 0, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), 0, write_id);
+	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), off1, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(0, bank), 0, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), 1, write_id);
-	note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets 0 0, lane 1\n", bank, codec_interval);
-	/* the master's port 1 */
-	return put(&tx_swr, "DP_PORT_CTRL (port 1): channel 1, offsets 0 0, interval 7", SWRM_DP_PORT_CTRL_BANK(1, bank),
-	           0x01u << 24 | 0u << 16 | 0u << 8 | master_interval, 0xffffffff) &&
-	       put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), 0, 0xff) &&
-	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane 1", SWRM_DP_PORT_CTRL_2_BANK(1, bank), 1, 0xff) &&
-	       /* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
-	       put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(1, bank), 0xf0, 0);
+	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), lane, write_id);
+	note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets %u 0, lane %u\n",
+	    bank, codec_interval, off1, lane);
+	/* the master's port (2 on SM8250, 1 otherwise) */
+	if (!put(&tx_swr, "DP_PORT_CTRL: channel 1", SWRM_DP_PORT_CTRL_BANK(mport, bank),
+	         0x01u << 24 | 0u << 16 | (uint32_t)off1 << 8 | master_interval, 0xffffffff) ||
+	    !put(&tx_swr, "DP_SAMPLECTRL2", SWRM_DP_SAMPLECTRL2_BANK(mport, bank), 0, 0xff) ||
+	    !put(&tx_swr, "DP_PORT_CTRL_2: lane", SWRM_DP_PORT_CTRL_2_BANK(mport, bank), lane, 0xff)) {
+		return false;
+	}
+	if (kona) {
+		return true;    /* hstart/hstop 0xFF in kona's table: not written */
+	}
+	/* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
+	return put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(mport, bank), 0xf0, 0);
 }
 
 static bool
@@ -1078,8 +1096,8 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       /* "ADC1 Volume" 6 (Xiaomi's mixer paths) */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, 6) &&
+	       /* "ADC1 Volume" 12 on SM8250 for SNR before iOS AGC (origin/munch ddee75f5); 6 otherwise */
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, mic_is_sm8250() ? 12 : 6) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, 0x05) &&
@@ -1132,9 +1150,13 @@ bolero_look(void)
 	uint32_t id0 = get(&va_macro, "CORE_ID_0", VA_CORE_ID_0) & 0xff, id1 = get(&va_macro, "CORE_ID_1", VA_CORE_ID_1) & 0xff;
 
 	bolero_version = id0 == 0x01 && id1 == 0x0f ? 20 : id0 == 0x02 && id1 == 0x0e ? 21 : 0;
-	say("mic: the digital codec is bolero %s\n", bolero_version == 20 ? "2.0" : bolero_version == 21 ? "2.1" : "OF AN UNKNOWN VERSION");
+	if (bolero_version == 0 && mic_is_sm8250()) {
+		bolero_version = 10;
+	}
+	say("mic: the digital codec is bolero %s\n", bolero_version == 20 ? "2.0" : bolero_version == 21 ? "2.1" :
+	    bolero_version == 10 ? "1.0" : "OF AN UNKNOWN VERSION");
 	if (bolero_version != 21) {
-		return bolero_version == 20;
+		return bolero_version == 20 || bolero_version == 10;
 	}
 	for (unsigned i = 0; i < 3; i++) {
 		found_va_mic[i] = get(&va_macro, "SWR_MIC_CTL (as found)", VA_SWR_MIC_CTL0 + 4 * i);

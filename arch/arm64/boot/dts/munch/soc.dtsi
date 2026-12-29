@@ -108,16 +108,16 @@
 	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the
 	// SoC's -audio.dtsi (the vendor's). tools/boards.py new finds the addresses and leaves the section commented
 	// out, with the SoundWire pins to fill in.
-	// lpass {
-		// tx-macro = <0x03220000>;     // tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
-		// va-macro = <0x03370000>;     // va-macro@3370000 (qcom,va-macro)
-		// tx-swr = <0x03230000>;       // the SoundWire master under the TX macro (qcom,swr-mstr): its reg
-		// tx-swr-hctl = <0x...>;       // TO FILL IN: ... and its hardware control register, its qcom,swrm-hctl-reg
-		// lpi = <0x033c0000>;          // the subsystem's own pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
-		// lpi-slew = <0x0355a000>;     // ... and that node's qcom,slew-reg
-		// swr-tx-pins = <0x...>;       // TO FILL IN: the TX SoundWire master's pins among them, its clock first, then its data
-		// swr-tx-slew = <0x...>;       // TO FILL IN: each pin's field in that slew register (the vendor's pinctrl-lpi.c)
-	// };
+	lpass {
+		tx-macro = <0x03220000>;
+		va-macro = <0x03370000>;
+		tx-swr = <0x03230000>;
+		tx-swr-hctl = <0x032a90a8>;
+		lpi = <0x033c0000>;
+		lpi-slew = <0x0355a000>;
+		swr-tx-pins = <0 1 2>;
+		swr-tx-slew = <0 2 4>;
+	};
 
 	// Adreno 650 blocks (SM8250 / kona), verified from the device FDT.
 	adreno {
