@@ -169,6 +169,7 @@ BOARD_SCHEMA = {
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
+    'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
     'modem': {'memory': (int, True), 'memory_size': (int, True), 'buffer': (int, True), 'ipa_firmware': (str, True),
               'ipa_memory': (int, True), 'ipa_memory_size': (int, True)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
@@ -210,11 +211,11 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-tfa9874': ('pins', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'modem-sm7325': ('ipc', 'rpmh', 'smmu', 'ipa'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the streams of the SMMU that a part's DMA comes in on: each [stream ID, mask], from the device tree's iommus
-STREAMS_OF = {'speaker-aw88261': ('audio_stream',), 'speaker-tfa9874': ('audio_stream',), 'wifi-wcn6750': ('wifi_stream',), 'camera-sm7325': ('camera_stream',), 'camera-sm8250': ('camera_stream',),
+STREAMS_OF = {'speaker-aw88261': ('audio_stream',), 'speaker-tfa9874': ('audio_stream',), 'wifi-wcn6750': ('wifi_stream',), 'camera-sm7325': ('camera_stream',), 'camera-sm8250': ('camera_stream',), 'slpi': ('sensors_stream',),
               'modem-sm7325': ('ipa_stream', 'ipa_uc_stream')}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
@@ -228,6 +229,7 @@ FEATURE_BOOTARGS = {
     'battery-bq27z561': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
+    'slpi': 'sensors=1 (or slpi=1)',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
     'virtio': 'virtio_net=1, virtio_input=1',
@@ -253,7 +255,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'slpi': 'slpi', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
                           'battery-bq27z561': 'battery',
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-spi': 'touch', 'touch-synaptics': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
@@ -1250,6 +1252,10 @@ def table_text(socs, boards):
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
                        f'.memory_size = {adsp["memory_size"]:#010x}, '
                        f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
+        slpi = board.get('slpi')
+        if slpi:
+            out.append(f'\t\t.slpi = {{ .firmware = {c_string(slpi["firmware"])}, .memory = {slpi["memory"]:#010x}, '
+                       f'.memory_size = {slpi["memory_size"]:#010x} }},')
         modem = board.get('modem')
         if modem:
             out.append('\t\t.modem = { ' + ', '.join(f'.{key} = {modem[key]:#010x}' for key in (

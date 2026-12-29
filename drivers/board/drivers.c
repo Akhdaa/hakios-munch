@@ -168,6 +168,7 @@ darwin_drivers_init(void)
 	}
 	if (CONFIG_AUDIO_DSP) {
 		darwin_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
+		darwin_slpi_init();  /* boot-arg sensors=1 / slpi=1: dedicated sensor DSP (SM8250 SLPI) */
 	}
 	if (CONFIG_MODEM_SM7325) {
 		darwin_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
@@ -220,6 +221,7 @@ darwin_drivers_stop(void)
 	darwin_adreno_stop();           /* a GPU kept for the system is given back while there is a thread to wait in */
 	darwin_wifi_stop();
 	darwin_adsp_stop();
+	darwin_slpi_stop();
 	darwin_mpss_stop();
 }
 
@@ -234,6 +236,7 @@ static const struct {
 	PUT_AWAY(wifi),                /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	PUT_AWAY(bt_wcn6750),          /* the WCN6750 held in reset, its UART stopped */
 	PUT_AWAY(adsp),                /* nor the audio DSP */
+	PUT_AWAY(slpi),                /* nor the sensor DSP */
 	PUT_AWAY(mpss),                /* nor the modem */
 	PUT_AWAY(ddr),                 /* the vote for the memory's bandwidth taken away */
 	PUT_AWAY(haptic),              /* the vibration motor's chip back into reset, if it was let out */

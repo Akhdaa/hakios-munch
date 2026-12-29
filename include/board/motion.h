@@ -21,5 +21,8 @@ void darwin_fastrpc_input(const uint8_t *data, uint32_t length);        /* a mes
 /* Its channel, "fastrpcglink-apps-dsp" (drivers/soc/adsp.c). */
 bool darwin_adsp_fastrpc_open(void);
 int darwin_adsp_fastrpc_send(const void *message, uint32_t length);
+/* Dedicated sensor DSP (SLPI, drivers/sensors/slpi.inc). */
+bool darwin_slpi_fastrpc_open(void);
+int darwin_slpi_fastrpc_send(const void *message, uint32_t length);
 
 #endif /* _SYS_BOARD_MOTION_H_ */

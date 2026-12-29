@@ -49,7 +49,8 @@ void darwin_adreno_init(void);         /* adreno=N: the first N steps of waking 
 void darwin_backlight_init(void);      /* backlight=N: the panel's light */
 void darwin_thermal_init(void);        /* thermal=N: held back when hot */
 void darwin_wifi_init(void);           /* wifi=1: the phone's Wi-Fi; wifi_step=N: the first N steps of it */
-void darwin_adsp_init(void);           /* adsp=1: the audio DSP started and linked; adsp_step=N: the first N steps */
+void darwin_adsp_init(void);
+void darwin_slpi_init(void);           /* adsp=1: the audio DSP started and linked; adsp_step=N: the first N steps */
 void darwin_mpss_init(void);           /* modem=1: the modem started and linked; modem_step=N: the first N steps */
 void darwin_audio_init(void);          /* /dev/darwin-audio */
 void darwin_virtio_sound_init(void);   /* virtio_sound=1: QEMU's virtio sound device */
@@ -69,7 +70,8 @@ void darwin_apfs_check_init(void);     /* (APFS) the checks of the file system a
 void darwin_var_save_on_return(void);  /* first of all, while the system is still whole: the data volume into the flash (ufs.c) */
 void darwin_adreno_stop(void);         /* the GPU kept for the system given back */
 void darwin_wifi_stop(void);           /* the Wi-Fi DSP shut down, if it was started */
-void darwin_adsp_stop(void);           /* ... and the audio DSP */
+void darwin_adsp_stop(void);
+void darwin_slpi_stop(void);           /* ... and the audio DSP */
 void darwin_mpss_stop(void);           /* ... and the modem */
 
 /* ---- put away, in this order ---- */
@@ -81,6 +83,7 @@ void darwin_adreno_quiesce(void);
 void darwin_wifi_quiesce(void);
 void darwin_bt_wcn6750_quiesce(void);
 void darwin_adsp_quiesce(void);
+void darwin_slpi_quiesce(void);
 void darwin_mpss_quiesce(void);
 void darwin_ddr_quiesce(void);
 void darwin_haptic_quiesce(void);

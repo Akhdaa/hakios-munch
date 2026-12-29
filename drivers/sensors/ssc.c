@@ -953,10 +953,12 @@ out:
 void
 darwin_ssc_dsp_up(const struct darwin_qrtr_ops *transport)
 {
-	uint32_t on = 0;
+	uint32_t on = 0, slpi_on = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0) {
+	(void)PE_parse_boot_argn("sensors", &on, sizeof(on));
+	(void)PE_parse_boot_argn("slpi", &slpi_on, sizeof(slpi_on));
+	if (on == 0 && slpi_on == 0) {
 		return;
 	}
 	if (transport == NULL || ssc.runs) {
@@ -1052,3 +1054,6 @@ SYSCTL_PROC(_kern_darwin, OID_AUTO, sensors_wanted, CTLTYPE_INT | CTLFLAG_RW | C
     sysctl_sensors_wanted, "I", "the sensors that are to stream, a bit each (sys/board/motion.h)");
 SYSCTL_PROC(_kern_darwin, OID_AUTO, motion, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
     sysctl_motion, "S,darwin_motion", "the motion sensors' latest samples (struct darwin_motion, sys/board/motion.h)");
+
+#include "slpi.inc"
+

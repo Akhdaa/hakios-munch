@@ -72,7 +72,7 @@
 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
 		ipa-stream = <0x5c0 0x0>;       // for mobile data: the IPA's (the iommus of ipa_smmu_ap), and its
 		ipa-uc-stream = <0x5c2 0x0>;    // microcontroller's (of ipa_smmu_uc)
-		sensors-stream = <0x1803 0x0>;  // for the sensor hub (sensors=1): the audio DSP's for FastRPC, the iommus of the
+		sensors-stream = <0x541 0x0>;  // for the sensor hub (sensors=1): the audio DSP's for FastRPC, the iommus of the
 		                                // first qcom,msm-fastrpc-compute-cb labelled "adsprpc-smd"
 		camera-stream = <0x800 0x400>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,

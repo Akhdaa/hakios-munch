@@ -329,7 +329,8 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
-	if (!darwin_frpc_files_open(darwin_board()->adsp.firmware)) {
+	if (!darwin_frpc_files_open(darwin_board_has(DARWIN_HAS_SLPI) && darwin_board()->slpi.firmware != NULL ?
+	    darwin_board()->slpi.firmware : darwin_board()->adsp.firmware)) {
 		tell("fastrpc: no /fw/sensors/manifest in the image: the sensors' domain has no files to read\n");
 	}
 	lck_mtx_lock(&darwin_smmu_lock);
@@ -465,10 +466,12 @@ out:
 void
 darwin_fastrpc_dsp_up(void)
 {
-	uint32_t on = 0;
+	uint32_t on = 0, slpi_on = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
+	(void)PE_parse_boot_argn("sensors", &on, sizeof(on));
+	(void)PE_parse_boot_argn("slpi", &slpi_on, sizeof(slpi_on));
+	if ((on == 0 && slpi_on == 0) || frpc.runs) {
 		return;
 	}
 	frpc.wanted = true;

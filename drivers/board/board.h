@@ -75,6 +75,7 @@ enum {
 	DARWIN_HAS_BATTERY_BQ27Z561 = 1u << 26, /* TI bq27z561 I2C fuel gauge and optional read-only PMIC charger telemetry (drivers/power/battery.c) */
 	DARWIN_HAS_SPEAKER_TFA9874  = 1u << 27, /* two NXP TFA9874 amplifiers on I2C + TERT_MI2S_RX (drivers/sound/speaker.c, drivers/sound/sound.c) */
 	DARWIN_HAS_CAMERA_SM8250    = 1u << 28, /* SM8250 Titan 480 cameras (PM8008 on I2C + OV64B40/IMX582/IMX596, drivers/media/camera_munch.inc) */
+	DARWIN_HAS_SLPI             = 1u << 29, /* dedicated sensor DSP (SLPI, PAS 12, drivers/sensors/slpi.inc) */
 };
 
 /* how the panel's light is set (drivers/video/backlight.c) */
@@ -391,6 +392,13 @@ struct darwin_board {
 		uint32_t memory_size;           /* how much of it the image may take */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
 	} adsp;
+
+	/* dedicated sensor DSP (board: slpi { }, feature "slpi") */
+	struct {
+		const char *firmware;           /* the root's directory with the SLPI's image (slpi.mdt and its parts) */
+		uint32_t memory;                /* where its reserved memory is */
+		uint32_t memory_size;           /* how much of it the image may take */
+	} slpi;
 
 	/* the microphones' codec (board: mic { }) */
 	struct {

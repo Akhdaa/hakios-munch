@@ -396,12 +396,18 @@ static void link_input(unsigned channel, const uint8_t *data, uint32_t length);
 bool
 darwin_adsp_fastrpc_open(void)
 {
+	if (darwin_board_has(DARWIN_HAS_SLPI)) {
+		return darwin_slpi_fastrpc_open();
+	}
 	return glink.up && glink.channel[CHANNEL_FASTRPC].open;
 }
 
 int
 darwin_adsp_fastrpc_send(const void *message, uint32_t length)
 {
+	if (darwin_board_has(DARWIN_HAS_SLPI)) {
+		return darwin_slpi_fastrpc_send(message, length);
+	}
 	if (!darwin_adsp_fastrpc_open()) {
 		return ENXIO;
 	}
@@ -1045,8 +1051,10 @@ void
 darwin_adsp_stop(void)
 {
 	battmgr_stop();
-	darwin_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
-	darwin_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
+	if (!darwin_board_has(DARWIN_HAS_SLPI)) {
+		darwin_ssc_dsp_down();         /* (the sensors' streams stopped and their port given back first) */
+		darwin_fastrpc_dsp_down();     /* (and the sensors' domain no longer served) */
+	}
 	darwin_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	darwin_mic_dsp_down();                 /* ... and the microphones' path: its stream, its votes and clocks, the codec */
 	lck_mtx_lock(&dsp_lock);
@@ -1108,8 +1116,10 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		if (!darwin_board_has(DARWIN_HAS_BATTERY_BQ27Z561)) {
 			battmgr_start();        /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		}
-		darwin_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: drivers/soc/fastrpc.c) */
-		darwin_ssc_dsp_up(&qrtr.ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: drivers/sensors/ssc.c) */
+		if (!darwin_board_has(DARWIN_HAS_SLPI)) {
+			darwin_fastrpc_dsp_up();    /* (boot-arg sensors=1: its sensors' domain served its files: drivers/soc/fastrpc.c) */
+			darwin_ssc_dsp_up(&qrtr.ops); /* (boot-arg sensors=1: the motion sensors, from its sensor hub: drivers/sensors/ssc.c) */
+		}
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", bringup.step + 1,
 		    bringup.last_write);
