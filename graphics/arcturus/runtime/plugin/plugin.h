@@ -275,8 +275,12 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
+	arcturus_engine_buffer *_zeroBuffer;     /* shared 64 KiB zero buffer for unbound uber-shader UBO slots */
+	BOOL _zeroBufferTried;
+	pthread_mutex_t _zeroLock;
 }
 - (arcturus_engine_device *)darwinDevice;
+- (arcturus_engine_buffer *)darwinZeroBuffer;
 @end
 
 @interface ArcturusBuffer : _MTLResource {

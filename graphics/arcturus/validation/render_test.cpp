@@ -646,6 +646,18 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0)), scissorXY(0, 4));
             CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0) + 1), scissorXY(63, 63));
         }
+        {
+            using namespace a6xx;
+            x = d;
+            x.viewport.y = 64;
+            x.viewport.height = -64;   // SpriteKit Y-flip: covers [0, 64) with positive yscale
+            Encoded e(r, p, pass, x);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0)), scissorXY(0, 0));
+            CHECK_EQ(e.reg(regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0) + 1), scissorXY(63, 63));
+            CHECK_EQ(e.reg(regGrasClVport(REG_A6XX_GRAS_CL_VPORT_XOFFSET, 0) + 2), fui(32.0f));
+            CHECK_EQ(e.reg(regGrasClVport(REG_A6XX_GRAS_CL_VPORT_XOFFSET, 0) + 3), fui(32.0f));
+        }
         x = d;
         x.scissor = Scissor{32, 0, 33, 64};
         refused(r, p, pass, x, "scissor (32, 0, 33, 64) lies outside the 64 x 64 target");

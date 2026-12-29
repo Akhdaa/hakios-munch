@@ -1661,13 +1661,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !finite(vp.znear) || !finite(vp.zfar)) {
         return refuse(why, "a viewport with a non-finite value");
     }
-    if (!(vp.width > 0.0) || !(vp.height > 0.0)) {
-        return refuse(why, "a viewport of " + n(uint64_t(std::max(vp.width, 0.0))) + " x " + n(uint64_t(std::max(vp.height, 0.0))) + " pixels: both sides must be positive");
+    if (vp.width == 0.0 || vp.height == 0.0) {
+        return refuse(why, "a viewport of " + n(uint64_t(std::abs(vp.width))) + " x " + n(uint64_t(std::abs(vp.height))) + " pixels: both sides must be positive");
     }
-    // A viewport may reach past the target, as Metal's may (sokol's sgl sample draws through a 406 x 406 one into a 375 x
-    // 812 drawable): what falls outside is clipped by the viewport scissor, which step 16 clamps to the window. One that
-    // covers no pixel of the window at all would need an empty scissor, which inclusive corners cannot say: refused.
-    if (vp.x >= double(W) || vp.y >= double(H) || vp.x + vp.width <= 0.0 || vp.y + vp.height <= 0.0) {
+    // A viewport may reach past the target or carry a negative height/width (SpriteKit Y-flip): order its corners before
+    // checking overlap and computing the viewport scissor. One covering no pixel of the window at all is refused.
+    const double vpX0 = std::min(vp.x, vp.x + vp.width), vpX1 = std::max(vp.x, vp.x + vp.width);
+    const double vpY0 = std::min(vp.y, vp.y + vp.height), vpY1 = std::max(vp.y, vp.y + vp.height);
+    if (vpX0 >= double(W) || vpY0 >= double(H) || vpX1 <= 0.0 || vpY1 <= 0.0) {
         return refuse(why, "viewport (" + std::to_string(vp.x) + ", " + std::to_string(vp.y) + ", " + std::to_string(vp.width) + ", " + std::to_string(vp.height) +
                                ") covers no pixel of the " + n(W) + " x " + n(H) + " target");
     }
@@ -2184,8 +2185,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.viewportScissor) {
         const ViewportWords v = viewportWords(vp.x, vp.y, vp.width, vp.height, vp.znear, vp.zfar);
         regs(stream, regGrasClVport(REG_A6XX_GRAS_CL_VPORT_XOFFSET, 0), {v.xoffset, v.xscale, v.yoffset, v.yscale, v.zoffset, v.zscale});
-        const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vp.x))), vy0 = uint32_t(std::max(0.0, std::floor(vp.y)));   // (clamped to the window)
-        const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vp.x + vp.width))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vp.y + vp.height))) - 1;
+        const uint32_t vx0 = uint32_t(std::max(0.0, std::floor(vpX0))), vy0 = uint32_t(std::max(0.0, std::floor(vpY0)));   // (clamped to the window)
+        const uint32_t vx1 = std::min(W, uint32_t(std::ceil(vpX1))) - 1, vy1 = std::min(H, uint32_t(std::ceil(vpY1))) - 1;
         regs(stream, regGrasScViewportScissor(REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL, 0), {scissorXY(vx0, vy0), scissorXY(vx1, vy1)});
         const float zmin = float(std::min(vp.znear, vp.zfar)), zmax = float(std::max(vp.znear, vp.zfar));
         regs(stream, regGrasClZClamp(REG_A6XX_GRAS_CL_Z_CLAMP_MIN, 0), {fui(zmin), fui(zmax)});
@@ -2607,12 +2608,16 @@ bool gmemClearWords(const FormatInfo& f, const double rgba[4], uint32_t out[4]) 
 bool drawArea(const RenderPass& pass, const Draw& draw, uint32_t area[4]) {
     const auto [W, H] = windowOf(pass);
     const Viewport& vp = draw.viewport;
-    if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || !(vp.width > 0.0) || !(vp.height > 0.0) || vp.x >= double(W) ||
-        vp.y >= double(H) || vp.x + vp.width <= 0.0 || vp.y + vp.height <= 0.0) {
+    if (!finite(vp.x) || !finite(vp.y) || !finite(vp.width) || !finite(vp.height) || vp.width == 0.0 || vp.height == 0.0) {
         return false;
     }
-    uint32_t x0 = uint32_t(std::max(0.0, std::floor(vp.x))), y0 = uint32_t(std::max(0.0, std::floor(vp.y)));
-    uint32_t x1 = std::min(W, uint32_t(std::ceil(vp.x + vp.width))) - 1, y1 = std::min(H, uint32_t(std::ceil(vp.y + vp.height))) - 1;
+    const double vpX0 = std::min(vp.x, vp.x + vp.width), vpX1 = std::max(vp.x, vp.x + vp.width);
+    const double vpY0 = std::min(vp.y, vp.y + vp.height), vpY1 = std::max(vp.y, vp.y + vp.height);
+    if (vpX0 >= double(W) || vpY0 >= double(H) || vpX1 <= 0.0 || vpY1 <= 0.0) {
+        return false;
+    }
+    uint32_t x0 = uint32_t(std::max(0.0, std::floor(vpX0))), y0 = uint32_t(std::max(0.0, std::floor(vpY0)));
+    uint32_t x1 = std::min(W, uint32_t(std::ceil(vpX1))) - 1, y1 = std::min(H, uint32_t(std::ceil(vpY1))) - 1;
     const Scissor& sc = draw.scissor;
     if (sc.width != 0) {
         if (sc.height == 0 || uint64_t(sc.x) + sc.width > W || uint64_t(sc.y) + sc.height > H) return false;

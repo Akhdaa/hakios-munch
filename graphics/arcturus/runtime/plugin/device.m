@@ -171,6 +171,7 @@ HM_REFUSES_OUT_LOUD
 	 * buffer, was measured worse than none: it lets CoreAnimation choose the Metal road and abort on it.
 	 */
 	_gpu = hm_open_device();
+	pthread_mutex_init(&_zeroLock, NULL);
 	if (_gpu == NULL) {
 		hm_print("no device: %s\n", arcturus_engine_error());
 		[self release];
@@ -220,6 +221,11 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
+	if (_zeroBuffer != NULL) {
+		arcturus_engine_buffer_free(_zeroBuffer);
+		_zeroBuffer = NULL;
+	}
+	pthread_mutex_destroy(&_zeroLock);
 	if (_gpu != NULL) {
 		arcturus_engine_close(_gpu);
 	}
@@ -232,6 +238,18 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (arcturus_engine_device *)darwinDevice { return _gpu; }
+
+- (arcturus_engine_buffer *)darwinZeroBuffer
+{
+	pthread_mutex_lock(&_zeroLock);
+	if (!_zeroBufferTried && _gpu != NULL) {
+		_zeroBufferTried = YES;
+		_zeroBuffer = arcturus_engine_buffer_new(_gpu, 65536);
+	}
+	arcturus_engine_buffer *buf = _zeroBuffer;
+	pthread_mutex_unlock(&_zeroLock);
+	return buf;
+}
 
 /* The profile is what -[_MTLDevice initLimits] switches on: measured on the phone, 0, 1 and 4 to 9 fill the limits
  * table and 2, 3 and 10 to 12 abort inside Apple on _limits.maxColorAttachments > 0. 0 claims only Apple1 and Common1

@@ -868,16 +868,58 @@
 		}
 		arcturus_engine_cb_set_indirect(cb, [(ArcturusBuffer *)indirectArgs darwinBuffer], (uint64_t)indirectOffset);
 	}
+	struct arcturus_engine_viewport vpLocal;
+	const struct arcturus_engine_viewport *vpArg = NULL;
+	if (_hasViewport) {
+		vpLocal = _viewport;
+		if (vpLocal.height < 0.0) {
+			HM_ONCE("negative viewport observed: origin (%g, %g) size %g x %g\n", vpLocal.x, vpLocal.y, vpLocal.width, vpLocal.height);
+			if (vpLocal.y == 0.0) {
+				vpLocal.y = -vpLocal.height;
+			}
+		}
+		vpArg = &vpLocal;
+	}
+	arcturus_engine_buffer *vsPtrs[HM_MAX_BUFFERS], *fsPtrs[HM_MAX_BUFFERS];
+	uint64_t vsOffs[HM_MAX_BUFFERS], fsOffs[HM_MAX_BUFFERS];
+	arcturus_engine_buffer *const *vsArg = _vsBufPtr, *const *fsArg = _fsBufPtr;
+	const uint64_t *vsOffArg = _vsOffsets, *fsOffArg = _fsOffsets;
+	unsigned vsCount = _vsHighest, fsCount = _fsHighest;
+	arcturus_engine_buffer *zeroBuf = [(ArcturusDevice *)[self device] darwinZeroBuffer];
+	if (zeroBuf != NULL) {
+		for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
+			if (i < _vsHighest && _vsBufPtr[i] != NULL) {
+				vsPtrs[i] = _vsBufPtr[i];
+				vsOffs[i] = _vsOffsets[i];
+			} else {
+				vsPtrs[i] = zeroBuf;
+				vsOffs[i] = 0;
+			}
+			if (i < _fsHighest && _fsBufPtr[i] != NULL) {
+				fsPtrs[i] = _fsBufPtr[i];
+				fsOffs[i] = _fsOffsets[i];
+			} else {
+				fsPtrs[i] = zeroBuf;
+				fsOffs[i] = 0;
+			}
+		}
+		vsArg = vsPtrs;
+		vsOffArg = vsOffs;
+		vsCount = HM_MAX_BUFFERS;
+		fsArg = fsPtrs;
+		fsOffArg = fsOffs;
+		fsCount = HM_MAX_BUFFERS;
+	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {
-		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, vpArg, _hasScissor ? &_scissor : NULL,
 						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(ArcturusBuffer *)indexBuffer darwinBuffer],
-						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr,
-						     _fsOffsets, _fsHighest, _fsTexPtr, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
+						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, vsArg, vsOffArg, vsCount, fsArg,
+						     fsOffArg, fsCount, _fsTexPtr, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
 	} else {
-		drawn = arcturus_engine_cb_draw3(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+		drawn = arcturus_engine_cb_draw3(cb, program, &_pass, vpArg, _hasScissor ? &_scissor : NULL,
 					      (unsigned)primitive, (unsigned)start, (unsigned)count, (unsigned)instances, (unsigned)baseInstance,
-					      _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr, _fsOffsets, _fsHighest, _fsTexPtr, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
+					      vsArg, vsOffArg, vsCount, fsArg, fsOffArg, fsCount, _fsTexPtr, _fsHighestTexture, _fsSampPtr, _fsHighestSampler);
 	}
 	if (coreBegan != 0) hm_fps_core(hm_now() - coreBegan);
 	if (drawn == 0 && _pass.visibility_mode != 0) {
