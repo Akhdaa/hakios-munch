@@ -56,6 +56,7 @@ bt_wait_us(uint32_t us)
 #define RCG(r) (gcc + W->clock_source + (r))
 #define VOTE (gcc + W->vote_register)
 #define START (1u << 27)
+#define START_RFR               (START | (1u << 7))
 #define M_DONE 1u
 #define M_ERRORS 0x3300002eu  /* command failure, overrun, illegal command, command abort */
 #define M_CANCELLED (1u << 4)
@@ -217,7 +218,49 @@ rf_clock_vote(bool on)
 }
 
 static bool
-power_on(void)
+bt_en_set_low(void)
+{
+	if (W->enable_ppid != 0) {
+		darwin_say("bt-uart: BT_EN low for 10 ms\n");
+		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
+			return false;
+		}
+		sleep_ms(10);
+		return true;
+	}
+	darwin_say("bt-uart: BT_EN gpio%u low for 50 ms\n", W->enable_gpio);
+	gpio_set(W->enable_gpio, false);
+	gpio_configure(W->enable_gpio, 0, PULL_NONE, 2, true);
+	sleep_ms(50);
+	return true;
+}
+
+static bool
+bt_en_raise(void)
+{
+	if (W->enable_ppid != 0) {
+		if (!pmic_write(0x44, 0x80)) {
+			return false;
+		}
+		darwin_say("bt-uart: BT_EN high\n");
+		pins_changed = true;
+		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
+	} else {
+		pins_changed = true;
+		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
+		gpio_set(W->enable_gpio, true);
+		darwin_say("bt-uart: BT_EN gpio%u high\n", W->enable_gpio);
+	}
+	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
+		sleep_ms(1);
+	}
+	darwin_say("bt-uart: sw-ctrl %s after wait (200 ms maximum)\n", gpio_get(W->sw_ctrl) ? "high" : "low");
+	sleep_ms(100);
+	return true;
+}
+
+static bool
+power_on(bool raise_en)
 {
 	for (unsigned i = 0; i < W->supply_count; i++) {
 		const char *problem;
@@ -238,34 +281,10 @@ power_on(void)
 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
 	sleep_ms(5);
 	enable_changed = true;
-	if (W->enable_ppid != 0) {
-		darwin_say("bt-uart: BT_EN low for 10 ms\n");
-		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
-			return false;
-		}
-		sleep_ms(10);
-		if (!pmic_write(0x44, 0x80)) {
-			return false;
-		}
-		darwin_say("bt-uart: BT_EN high\n");
-		pins_changed = true;
-		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
-	} else {
-		darwin_say("bt-uart: BT_EN gpio%u low for 50 ms\n", W->enable_gpio);
-		gpio_set(W->enable_gpio, false);
-		gpio_configure(W->enable_gpio, 0, PULL_NONE, 2, true);
-		sleep_ms(50);
-		pins_changed = true;
-		gpio_configure(W->sw_ctrl, 0, PULL_NONE, 2, false);
-		gpio_set(W->enable_gpio, true);
-		darwin_say("bt-uart: BT_EN gpio%u high\n", W->enable_gpio);
+	if (!bt_en_set_low()) {
+		return false;
 	}
-	for (unsigned i = 0; i < 200 && !gpio_get(W->sw_ctrl); i++) {
-		sleep_ms(1);
-	}
-	darwin_say("bt-uart: sw-ctrl %s after wait (200 ms maximum)\n", gpio_get(W->sw_ctrl) ? "high" : "low");
-	sleep_ms(100);
-	return true;
+	return raise_en ? bt_en_raise() : true;
 }
 
 static bool
@@ -362,11 +381,11 @@ clocks_on(void)
 	}
 	rcg_changed = true;
 	if (is_sm8250) {
-		/* P_GPLL0_OUT_EVEN 300 MHz * 384/15625 = 7,372,800 Hz, HID=1, dual-edge MND, HW_CLK_CTRL clear. */
-		wr(RCG(8), 384);
-		wr(RCG(12), (~(15625u - 384u)) & 0xffff);
-		wr(RCG(16), (~15625u) & 0xffff);
-		wr(RCG(4), 1 | (6 << 8) | (2 << 12));
+		/* 19.2 MHz XO * 48/125 = 7,372,800 Hz (HID=1, dual-edge MND, src_sel=0 XO; proven on munch). */
+		wr(RCG(8), 48);
+		wr(RCG(12), (~(125u - 48u)) & 0xffff);
+		wr(RCG(16), (~125u) & 0xffff);
+		wr(RCG(4), (saved_rcg[1] & ~0x371fu) | 0x2001);
 	} else {
 		/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
 		wr(RCG(8), 384);
@@ -453,7 +472,7 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x7c), clock_level);
 	wr(SE(0x48), (div << 4) | 1);
 	wr(SE(0x4c), (div << 4) | 1);
-	wr(SE(0x630), START);             /* UART_START_READ, once for both commands */
+	wr(SE(0x630), strcmp(darwin_board()->soc, "sm8250") == 0 ? START_RFR : START); /* UART_START_READ (+ RFR_OPEN on SM8250) */
 	darwin_say("bt-uart: UART 115200 8N1, %s, sampling %u divider %u, RX started\n", flow ? "CTS/RTS" : "no flow control",
 	    sampling, div);
 	return true;
@@ -1052,7 +1071,8 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	if (!inspect() || mode == -1) {
 		goto done;
 	}
-	if (!power_on() || !clocks_on() || (!engine_looked_at && !engine_ready())) {
+	bool is_sm8250_boot = strcmp(b->soc, "sm8250") == 0;
+	if (!power_on(!is_sm8250_boot) || !clocks_on() || (!engine_looked_at && !engine_ready())) {
 		goto failed;
 	}
 	/* The engine's oversampling (16 from QUP 2.5, 32 before) and the controller's CTS are what the first
@@ -1065,6 +1085,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		darwin_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
 		for (unsigned w = 0; w < sizeof(ways) / sizeof(ways[0]) && !answered; w++) {
 			if (w > 0) {
+				if (is_sm8250 && !bt_en_set_low()) {
+					goto failed;
+				}
 				uart_stop_rx();
 			}
 			if (!uart_init(ways[w].sampling, ways[w].flow)) {
@@ -1078,13 +1101,18 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				wr(SE(0x284), 0xf);
 				wr(SE(0x288), 0);
 				bt_byte_rx = true;
-				wr(SE(0x630), START);
+				wr(SE(0x630), START_RFR);
 			}
-			darwin_say("bt-uart: sending HCI_Reset\n");
-			answered = transmit(reset, sizeof(reset)) && wait_event(false);
-			if (answered && is_sm8250) {
+			if (is_sm8250) {
+				if (!bt_en_raise()) {
+					goto failed;
+				}
+				/* QCA6390 ROM bootloader expects EDL_PATCH_GETVER first (proven on origin/munch hakios.munch_bt.c). */
 				darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
 				answered = transmit(getver, sizeof(getver)) && wait_event(true);
+			} else {
+				darwin_say("bt-uart: sending HCI_Reset\n");
+				answered = transmit(reset, sizeof(reset)) && wait_event(false);
 			}
 			uart_state(answered ? "answered" : "no answer");
 		}
