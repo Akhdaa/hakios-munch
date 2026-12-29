@@ -41,6 +41,33 @@ const struct camera_sensor_hw *camera_hw = &camera_sensors[0];
 bool
 camera_sensors_from_board(void)
 {
+	if (darwin_board_has(DARWIN_HAS_CAMERA_SM8250)) {
+		camera_sensors[0] = (struct camera_sensor_hw){
+			.name = "macro (GC02M1)", .tab = "camera-gc02m1.tab", .bus_name = "CCI 0 master 1",
+			.chip = "GC02M1", .regs = CAMERA_REGS_OV_PAGED, .bayer = 0, .pattern_bayer = 0,
+			.gain_unity = 64, .gain_max = 0x400,
+		};
+		if (camera_munch_imx582) {
+			camera_sensors[1] = (struct camera_sensor_hw){
+				.name = "wide (IMX582)", .tab = "camera-imx582.tab", .bus_name = "CCI 0 master 0",
+				.chip = "IMX582", .regs = CAMERA_REGS_SMIA, .bayer = 3, .pattern_bayer = 3,
+				.exposure = true, .focus_motor = true, .gain_unity = 0x100, .gain_max = 0x1000,
+			};
+		} else {
+			camera_sensors[1] = (struct camera_sensor_hw){
+				.name = "wide (OV64B40)", .tab = "camera-munch-ov64b40.tab", .bus_name = "CCI 0 master 0",
+				.chip = "OV64B40", .regs = CAMERA_REGS_OV16, .bayer = 3, .pattern_bayer = 3,
+				.exposure = true, .focus_motor = true, .gain_unity = 0x100, .gain_max = 0xf80,
+			};
+		}
+		camera_sensors[2] = (struct camera_sensor_hw){
+			.name = "front (IMX596)", .tab = "camera-munch-imx596.tab", .bus_name = "CCI 1 master 1",
+			.chip = "IMX596", .regs = CAMERA_REGS_SMIA, .bayer = 0, .pattern_bayer = 0,
+			.exposure = true, .gain_unity = 0x100, .gain_max = 0x1000,
+		};
+		camera_sensor_count = 3;
+		return true;
+	}
 	const struct darwin_board *board = darwin_board();
 
 	for (unsigned i = 0; i < board->cameras.sensor_count && i < sizeof(camera_sensors) / sizeof(camera_sensors[0]); i++) {

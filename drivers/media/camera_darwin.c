@@ -149,6 +149,9 @@ smia_look(void)
 static bool
 exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 {
+	if (camera_munch_live) {
+		return camera_munch_stream_exposure(lines, gain, frame_lines);
+	}
 	bool ok;
 
 	switch (camera_hw->regs) {
@@ -231,6 +234,11 @@ darwin_stop(const char *why)
 	}
 	lck_mtx_unlock(&darwin_lock);
 	wakeup(&darwin_frames_done);
+	if (camera_munch_live) {
+		camera_munch_stream_stop();
+		ring_free();
+		goto stop_done;
+	}
 	if (!camera_broken && darwin_sensor_on && darwin_source != SOURCE_CSID_TPG) {
 		(void)camera_sensor_table("off");
 	}
@@ -245,6 +253,7 @@ darwin_stop(const char *why)
 	camera_titan_down();
 	camera_power_down();
 	ring_free();
+stop_done:
 	say("camera: the frames for Darwin stopped (%s): %llu done, %llu given, %llu written over\n", why, darwin_frames_done,
 	    darwin_given, darwin_writes_late);
 }
@@ -307,6 +316,33 @@ darwin_start(void)
 	darwin_odd_frames = 0;
 	if (!ring_alloc(RAW10_STRIDE(darwin_mode->width) * darwin_mode->height)) {
 		return false;
+	}
+	if (camera_munch_live) {
+		if (!camera_munch_stream_start(ring, ring_bytes, RAW10_STRIDE(darwin_mode->width), darwin_mode->height,
+		    camera_hw_index, camera_munch_imx582)) {
+			return false;
+		}
+		lck_mtx_lock(&darwin_lock);
+		for (int i = 0; i < RING; i++) {
+			place[i].state = PLACE_FREE;
+			place[i].sequence = 0;
+		}
+		place[0].state = PLACE_WRITING;
+		lines = darwin_ask.lines;
+		gain = darwin_ask.gain;
+		frame_lines = darwin_ask.frame_lines;
+		darwin_ask.pending = false;
+		lck_mtx_unlock(&darwin_lock);
+		exposure_limits(&lines, &gain, &frame_lines);
+		if (!exposure_write(lines, gain, frame_lines)) {
+			return false;
+		}
+		darwin_now.lines = darwin_next.lines = lines;
+		darwin_now.gain = darwin_next.gain = gain;
+		darwin_now.frame_lines = darwin_next.frame_lines = frame_lines;
+		darwin_next.from = 0;
+		say("camera: SM8250 live stream ready: mode %u, %ux%u\n", darwin_mode_n, darwin_mode->width, darwin_mode->height);
+		return true;
 	}
 	if (darwin_source == SOURCE_CSID_TPG) {
 		/* the CSID's colour bars in the mode's size, as cam=3 makes them: no sensor, no CSIPHY */
@@ -393,21 +429,32 @@ darwin_session(void)
 	darwin_started_sensor = camera_hw_index;
 	darwin_started_mode = darwin_mode_n;
 	darwin_longest_lines = darwin_now.frame_lines;
+	unsigned warmup = camera_munch_live ? 4 : 0;
 	last_frame = darwin_ms();
-	camera_put(camera_ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
-	camera_put(camera_ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	if (!camera_munch_live) {
+		camera_put(camera_ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
+		camera_put(camera_ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+	}
 	lck_mtx_lock(&darwin_lock);
 	darwin_streaming = true;
 	darwin_last_read = darwin_ms();
 	lck_mtx_unlock(&darwin_lock);
 	while (!camera_broken && darwin_open && darwin_switch_to == 0) {
-		uint32_t top, bus;
+		uint32_t top = 0, bus = 0;
 		uint64_t now;
 
 		wait_ms(1);
 		now = darwin_ms();
-		top = rd(camera_ife + IFE_IRQ_STATUS0);
-		bus = rd(camera_ife + BUS_IRQ_STATUS1);
+		if (camera_munch_live) {
+			bool sof = false, done = false;
+
+			camera_munch_stream_status(&sof, &done);
+			top = sof ? RDI0_SOF : 0;
+			bus = done ? WM0_DONE : 0;
+		} else {
+			top = rd(camera_ife + IFE_IRQ_STATUS0);
+			bus = rd(camera_ife + BUS_IRQ_STATUS1);
+		}
 		if (!(top & RDI0_SOF) && !(bus & WM0_DONE)) {
 			/*
 			 * (no frame for 1.5 s, or for two frames' time where Darwin asked for frames that long: a frame length
@@ -423,13 +470,16 @@ darwin_session(void)
 			}
 			continue;
 		}
-		camera_put(camera_ife, "IFE", IFE_IRQ_CLEAR0, top & RDI0_SOF, false);
-		camera_put(camera_ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
-		camera_put(camera_ife, "IFE", BUS_IRQ_CLEAR1, bus & WM0_DONE, false);
-		camera_put(camera_ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+		if (!camera_munch_live) {
+			camera_put(camera_ife, "IFE", IFE_IRQ_CLEAR0, top & RDI0_SOF, false);
+			camera_put(camera_ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
+			camera_put(camera_ife, "IFE", BUS_IRQ_CLEAR1, bus & WM0_DONE, false);
+			camera_put(camera_ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false);
+		}
 		lck_mtx_lock(&darwin_lock);
 		if (bus & WM0_DONE) {
-			uint32_t ping = rd(camera_csid + CSID_RDI0_BYTES_PING), pong = rd(camera_csid + CSID_RDI0_BYTES_PONG);
+			uint32_t ping = camera_munch_live ? 0 : rd(camera_csid + CSID_RDI0_BYTES_PING);
+			uint32_t pong = camera_munch_live ? 0 : rd(camera_csid + CSID_RDI0_BYTES_PONG);
 			uint32_t data = darwin_mode->width * 10 / 8 * darwin_mode->height;
 
 			last_frame = now;
@@ -453,7 +503,7 @@ darwin_session(void)
 			if (darwin_frames_done == 60) {
 				smia_look();
 			}
-			if ((ping != data || (pong != data && darwin_frames_done > 1)) && darwin_odd_frames++ < 8) {
+			if (!camera_munch_live && (ping != data || (pong != data && darwin_frames_done > 1)) && darwin_odd_frames++ < 8) {
 				say("camera: frame %llu: the CSID counted %u and %u bytes (the mode's frame is %u)\n",
 				    darwin_frames_done, ping, pong, data);
 			}
@@ -463,9 +513,16 @@ darwin_session(void)
 				/* (the last written has taken over: none other is to come) */
 				darwin_longest_lines = darwin_now.frame_lines;
 			}
-			(void)place_written(writing, next);
+			if (warmup > 0) {
+				warmup--;
+			} else {
+				(void)place_written(writing, next);
+			}
 		}
-		if (top & RDI0_SOF) {
+		if (camera_munch_live && (bus & WM0_DONE)) {
+			place_started(&writing, &next);
+			camera_munch_stream_queue((uint64_t)writing * ring_place_bytes);
+		} else if (!camera_munch_live && (top & RDI0_SOF)) {
 			place_started(&writing, &next);
 			if (next >= 0) {
 				camera_put(camera_ife, "IFE", WM0_IMAGE_ADDR,
@@ -481,7 +538,11 @@ darwin_session(void)
 		darwin_ask.focus_pending = darwin_ask.focus_pending && !focus;
 		lck_mtx_unlock(&darwin_lock);
 		if (focus) {
-			camera_af_move(position);
+			if (camera_munch_live) {
+				camera_munch_stream_focus(position);
+			} else {
+				camera_af_move(position);
+			}
 		}
 		if (bus & WM0_DONE) {
 			wakeup(&darwin_frames_done);
@@ -500,15 +561,22 @@ darwin_session(void)
 			}
 		}
 		if ((bus & WM0_DONE) && darwin_frames_done % 30 == 0) {
-			if (!camera_healthy()) {
-				break;
-			}
-			if (camera_smmu_faults()) {
-				camera_give_up("the SMMU refused the IFE");
-				break;
-			}
-			if (darwin_frames_done == 30 || darwin_frames_done % 900 == 0) {
-				camera_show_paths("streaming");
+			if (camera_munch_live) {
+				if (camera_munch_stream_faulted()) {
+					camera_give_up("the SM8250 IFE reported a fault");
+					break;
+				}
+			} else {
+				if (!camera_healthy()) {
+					break;
+				}
+				if (camera_smmu_faults()) {
+					camera_give_up("the SMMU refused the IFE");
+					break;
+				}
+				if (darwin_frames_done == 30 || darwin_frames_done % 900 == 0) {
+					camera_show_paths("streaming");
+				}
 			}
 		}
 	}
@@ -776,11 +844,21 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.frame_lines_max = FRAME_LINES_MAX;
 	f.margin = EXPOSURE_MARGIN;
 	f.sensor = camera_hw_index;
-	f.focus = camera_af_position;
-	strlcpy(f.chip, camera_hw->chip, sizeof(f.chip));
-	f.upside_down = darwin_board()->cameras.sensors[camera_hw_index].upside_down;
-	f.darwin_back = darwin_board()->cameras.darwin_sensor;
-	f.darwin_front = darwin_board()->cameras.darwin_front;
+	if (darwin_board_has(DARWIN_HAS_CAMERA_SM8250)) {
+		uint32_t fmin = 0, fmax = 0;
+
+		f.focus = camera_munch_live ? camera_munch_focus_position(&fmin, &fmax) : DARWIN_CAMERA_NO_FOCUS;
+		strlcpy(f.chip, camera_hw->chip, sizeof(f.chip));
+		f.upside_down = 0;
+		f.darwin_back = 1;
+		f.darwin_front = 2;
+	} else {
+		f.focus = camera_af_position;
+		strlcpy(f.chip, camera_hw->chip, sizeof(f.chip));
+		f.upside_down = darwin_board()->cameras.sensors[camera_hw_index].upside_down;
+		f.darwin_back = darwin_board()->cameras.darwin_sensor;
+		f.darwin_front = darwin_board()->cameras.darwin_front;
+	}
 	lck_mtx_unlock(&darwin_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
@@ -887,7 +965,7 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return 0;
 	}
 	if (c.command == DARWIN_CAMERA_SENSOR) {
-		if (c.a >= camera_sensor_count) {
+		if (c.a >= camera_sensor_count || (camera_munch_live && c.a != 1 && c.a != 2)) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&darwin_lock);
@@ -944,13 +1022,18 @@ static bool
 darwin_select(unsigned index, uint32_t mode_n)
 {
 	camera_select_sensor(index);
-	if (!camera_fake) {
+	if (!camera_fake && !camera_munch_live) {
 		camera_find_pins();
 	}
 	if (!camera_tab_load()) {
 		return false;
 	}
-	if (mode_n >= camera_tab->modes) {
+	if (camera_munch_live) {
+		mode_n = (camera_hw_index == 1 && !camera_munch_imx582) ? 2 : 1;
+		if (camera_tab->modes <= mode_n) {
+			return false;
+		}
+	} else if (mode_n >= camera_tab->modes) {
 		uint64_t best = 0;
 
 		mode_n = 0;

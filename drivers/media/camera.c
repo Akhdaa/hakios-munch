@@ -293,7 +293,8 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	if (camera_level == 5) {
 		camera_dev_make();
 	}
-	camera_select_sensor(camera_level == 5 ? darwin_board()->cameras.darwin_sensor : darwin_board()->cameras.test_sensor);
+	camera_select_sensor(darwin_board_has(DARWIN_HAS_CAMERA_SM8250) ? 1 :
+	    camera_level == 5 ? darwin_board()->cameras.darwin_sensor : darwin_board()->cameras.test_sensor);
 	if (PE_parse_boot_arg_str("cam_sensor", which, sizeof(which))) {
 		for (unsigned i = 0; i < camera_sensor_count; i++) {
 			if (strncmp(which, camera_sensors[i].name, strlen(which)) == 0 &&
@@ -306,6 +307,13 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	if (camera_fake) {
 		say("camera: cam=5 cam_fake=1: the %s camera's frames for Darwin are a chart made here; nothing of the phone is touched\n",
 		    camera_hw->name);
+		camera_serve_darwin();
+		say("camera: done\n");
+		thread_terminate(current_thread());
+	}
+	if (camera_munch_live) {
+		wait_ms(secs * 1000);
+		say("camera: cam=5: serving SM8250 Titan 480 camera (%s)\n", camera_hw->name);
 		camera_serve_darwin();
 		say("camera: done\n");
 		thread_terminate(current_thread());
@@ -361,36 +369,52 @@ darwin_camera_init(void)
 	if (!PE_parse_boot_argn("cam", &camera_level, sizeof(camera_level)) || camera_level == 0) {
 		return;
 	}
-	if (!darwin_board_has(DARWIN_HAS_CAMERA_SM7325)) {
-		/* the camera blocks are an SM7325's, the sensors' supplies a PM8008's: not on a board that does not say so */
-		say("camera: disabled: this board's board.dts lists no \"camera-sm7325\"\n");
-		camera_level = 0;
-		return;
-	}
-	if (!camera_sensors_from_board()) {
-		camera_level = 0;
-		return;
-	}
-	camera_pmic_bus.pins.sda = darwin_board()->cameras.pmic_sda;
-	camera_pmic_bus.pins.scl = darwin_board()->cameras.pmic_scl;
-	if (darwin_board()->spmi.core == 0 || darwin_board()->spmi.channels == 0) {
-		say("camera: disabled: the SoC file's spmi { } does not say where the arbiter and its channels are\n");
-		camera_level = 0;
-		return;
-	}
-	if (darwin_board()->pins.tlmm == 0 || darwin_board()->clocks.gcc == 0 || darwin_board()->rpmh.cmd_db == 0 ||
-	    darwin_board()->smmu.apps == 0 || darwin_board()->camera.camcc == 0 || darwin_board()->camera.ife == 0 ||
-	    darwin_board()->camera.csid == 0 || darwin_board()->camera.csiphy == 0) {
-		say("camera: disabled: the SoC file does not say where the pins, the clock controller, RPMh, the SMMU and the "
-		    "camera subsystem's blocks are (pins { }, clocks { }, rpmh { }, smmu { }, camera { })\n");
+	bool is_munch = darwin_board_has(DARWIN_HAS_CAMERA_SM8250);
+	if (!darwin_board_has(DARWIN_HAS_CAMERA_SM7325) && !is_munch) {
+		/* the camera blocks are an SM7325's or SM8250's: not on a board that does not say so */
+		say("camera: disabled: this board's board.dts lists no \"camera-sm7325\" or \"camera-sm8250\"\n");
 		camera_level = 0;
 		return;
 	}
 	camera_level = camera_level > 5 ? 5 : camera_level;
-	uint32_t fake_n = 0;
+	uint32_t fake_n = 0, imx582_n = 0;
 
 	/* boot-arg cam_fake=1 (with cam=5; for QEMU): /dev/darwin-camera without the phone's camera (camera_darwin.c) */
 	camera_fake = camera_level == 5 && PE_parse_boot_argn("cam_fake", &fake_n, sizeof(fake_n)) && fake_n != 0;
+	if (is_munch) {
+		if (camera_level != 5) {
+			say("camera: SM8250 camera backend supports cam=5 only (got cam=%u)\n", camera_level);
+			camera_level = 0;
+			return;
+		}
+		camera_munch_imx582 = PE_parse_boot_argn("cam_imx582", &imx582_n, sizeof(imx582_n)) && imx582_n != 0;
+		camera_munch_live = !camera_fake;
+		if (!camera_sensors_from_board()) {
+			camera_level = 0;
+			camera_munch_live = false;
+			return;
+		}
+	} else {
+		if (!camera_sensors_from_board()) {
+			camera_level = 0;
+			return;
+		}
+		camera_pmic_bus.pins.sda = darwin_board()->cameras.pmic_sda;
+		camera_pmic_bus.pins.scl = darwin_board()->cameras.pmic_scl;
+		if (darwin_board()->spmi.core == 0 || darwin_board()->spmi.channels == 0) {
+			say("camera: disabled: the SoC file's spmi { } does not say where the arbiter and its channels are\n");
+			camera_level = 0;
+			return;
+		}
+		if (darwin_board()->pins.tlmm == 0 || darwin_board()->clocks.gcc == 0 || darwin_board()->rpmh.cmd_db == 0 ||
+		    darwin_board()->smmu.apps == 0 || darwin_board()->camera.camcc == 0 || darwin_board()->camera.ife == 0 ||
+		    darwin_board()->camera.csid == 0 || darwin_board()->camera.csiphy == 0) {
+			say("camera: disabled: the SoC file does not say where the pins, the clock controller, RPMh, the SMMU and the "
+			    "camera subsystem's blocks are (pins { }, clocks { }, rpmh { }, smmu { }, camera { })\n");
+			camera_level = 0;
+			return;
+		}
+	}
 	if (camera_level >= 3) {
 		/*
 		 * Memory in one piece for the host (cam_keep_mb, default 24: a 12-megapixel NV12 picture of cam=5,
@@ -418,6 +442,11 @@ darwin_camera_init(void)
 void
 darwin_camera_quiesce(void)
 {
+	if (darwin_board_has(DARWIN_HAS_CAMERA_SM8250)) {
+		camera_leaving = true;
+		camera_munch_quiesce();
+		return;
+	}
 	if (camera_level < 2 || camera_tlmm == 0) {
 		return;
 	}
@@ -428,3 +457,9 @@ darwin_camera_quiesce(void)
 	camera_af_down();                      /* (the lens motor's supply vote too: it stayed on after the kernel had left) */
 	camera_power_down();
 }
+
+bool camera_munch_live;
+bool camera_munch_imx582;
+
+#include "camera_munch.inc"
+
