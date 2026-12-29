@@ -119,6 +119,10 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-locationd.dylib -framework CoreFoundation -o "$O/libdarwin-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# VideoToolbox software fallback for @apps (printlndarling/hakios-thyme 54c5dce5)
+$DYN -Os -Wl,-dead_strip -Wl,-x -dynamiclib -install_name /darwin/lib/libdarwin-vtfix.dylib \
+	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+	-o "$O/libdarwin-vtfix.dylib" "$RN/userland/inject_vtfix.c"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

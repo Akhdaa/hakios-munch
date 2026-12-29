@@ -171,6 +171,86 @@ diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
 +	*shared_mb = (uint32_t)(used[1] >> 20);
 +	*of_mb = (uint32_t)(kmem_range_id_size(KMEM_RANGE_ID_DATA_PRIVATE) >> 20);
 +}
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -150,6 +150,11 @@
+ #include <os/log.h>
+ 
+ #include <libkern/section_keywords.h>
++
++#if defined(__arm64__)
++#include <arm/thread.h>
++#include <mach/machine/thread_status.h>
++#endif
+ #include <libkern/coreanalytics/coreanalytics.h>
+ 
+ #include <os/hash.h>
+@@ -5828,6 +5833,64 @@ vm_map_protect(
+ 		return kr;
+ 	}
+ 
++#if defined(__arm64__)
++	/*
++	 * Guard against premature __DATA_CONST rebinding during dyld dlopen
++	 * (printlndarling/hakios-thyme 62ac8b8c): dyld invokes notifyDebuggerLoad
++	 * before applying chained fixups. SDKs hooking that notifier call
++	 * mprotect(RW) on an untouched COW page already RW, severing the fixup
++	 * chain. Return KERN_PROTECTION_FAILURE when called from inside dyld so
++	 * dyld completes chained fixups intact.
++	 */
++	if (new_prot == (VM_PROT_READ | VM_PROT_WRITE) &&
++	    !set_max &&
++	    original_map != kernel_map &&
++	    current_task() != TASK_NULL &&
++	    current_task()->map == original_map) {
++		bool premature_cow_rw = false;
++		vm_map_ilk_lock(original_map);
++		if (start < original_map->max_offset) {
++			entry = vm_map_lookup(original_map, start);
++			if (entry != VM_MAP_ENTRY_NULL &&
++			    entry->protection == (VM_PROT_READ | VM_PROT_WRITE) &&
++			    entry->needs_copy &&
++			    !entry->is_sub_map) {
++				premature_cow_rw = true;
++			}
++		}
++		vm_map_ilk_unlock(original_map);
++		if (premature_cow_rw) {
++			const arm_saved_state_t *st = get_user_regs(current_thread());
++			mach_vm_address_t all_img = task_get_all_image_info_addr(current_task());
++			uint64_t dyld_base = 0;
++			if (st != NULL && is_saved_state64(st) && all_img != 0 &&
++			    copyin((user_addr_t)(all_img + 32), &dyld_base, sizeof(dyld_base)) == 0 &&
++			    dyld_base != 0) {
++				uint64_t upc = (uint64_t)get_saved_state_pc(st);
++				if (upc < dyld_base || upc >= dyld_base + 0x100000ULL) {
++					uint64_t ufp = (uint64_t)get_saved_state_fp(st);
++					uint64_t fr[2];
++					for (int d = 0; d < 8 &&
++					    ufp >= 0x100000000ULL && ufp < MACH_VM_MAX_ADDRESS &&
++					    (ufp & 7) == 0; d++) {
++						if (copyin((user_addr_t)ufp, fr, sizeof(fr)) != 0) {
++							break;
++						}
++						if (fr[1] >= dyld_base && fr[1] < dyld_base + 0x100000ULL) {
++							vmlp_api_end(VM_MAP_PROTECT, KERN_PROTECTION_FAILURE);
++							return KERN_PROTECTION_FAILURE;
++						}
++						if (fr[0] <= ufp) {
++							break;
++						}
++						ufp = fr[0];
++					}
++				}
++			}
++		}
++	}
++#endif
++
+ 	if (new_prot & VM_PROT_COPY) {
+ 		vm_map_offset_t         new_start;
+ 		vm_prot_t               cur_prot, max_prot;
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c

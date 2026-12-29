@@ -460,6 +460,9 @@ echo "/darwin/lib/libdarwin-island.dylib SpringBoard" >> $T/etc/inject.conf
 if [ -f "$OBJ/libdarwin-appgl.dylib" ] && [ -f "$OBJ/libOSMesa.8.dylib" ]; then
 	echo "/darwin/lib/libdarwin-appgl.dylib SystemCheck" >> $T/etc/inject.conf
 fi
+if [ -f "$OBJ/libdarwin-vtfix.dylib" ]; then
+	echo "/darwin/lib/libdarwin-vtfix.dylib @apps" >> "$T/etc/inject.conf"
+fi
 # SpringBoard: display mode changes that complete, there being no display driver to say so (src:
 # components/brightness/inject_backlight.c)
 echo "/darwin/lib/libdarwin-backlight.dylib SpringBoard" >> $T/etc/inject.conf
