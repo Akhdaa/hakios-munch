@@ -23,6 +23,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	_device = [device retain];
 	_kernel = kernel;
+	_pastTheEdge = arcturus_engine_kernel_name(kernel) != NULL && strcmp(arcturus_engine_kernel_name(kernel), "rgb_to_420f") == 0;
 	_label = [[descriptor label] copy];
 	return self;
 }
@@ -38,6 +39,7 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (arcturus_engine_kernel *)darwinKernel { return _kernel; }
+- (BOOL)darwinPastTheEdge { return _pastTheEdge; }
 
 /* the three numbers the base class answers with nothing: they come from whoever compiled the kernel */
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return arcturus_engine_kernel_max_threads(_kernel); }

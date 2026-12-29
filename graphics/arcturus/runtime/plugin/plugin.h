@@ -515,10 +515,12 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 @interface ArcturusComputePipelineState : _MTLComputePipelineState {
 	ArcturusDevice *_device;
 	arcturus_engine_kernel *_kernel;
+	BOOL _pastTheEdge;                       /* QuartzCore's rgb_to_420f (lopro104/hakios_kernel_google_sunfish 381be8fa) */
 	NSString *_label;
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device kernel:(arcturus_engine_kernel *)kernel descriptor:(id)descriptor;
 - (arcturus_engine_kernel *)darwinKernel;
+- (BOOL)darwinPastTheEdge;
 @end
 
 /* A render pipeline state: a vertex and a fragment function compiled and linked by arcturus-engine for one colour

@@ -276,7 +276,7 @@
 	uint64_t offsets[HM_MAX_BUFFERS];
 	arcturus_engine_texture *textures[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *samplers[HM_MAX_SAMPLERS];
-	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
+	unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 
 	if (_pipeline == nil) {
@@ -312,6 +312,15 @@
 		hm_print("refused: an indirect dispatch whose argument buffer is not this device's; the command buffer is failed\n");
 		arcturus_engine_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
 		return;
+	}
+	/* rgb_to_420f writes 2x2 luma + 1 chroma per thread; skip groups wholly past the chroma plane edges
+	 * (lopro104/hakios_kernel_google_sunfish 381be8fa). */
+	if ([_pipeline darwinPastTheEdge] && args == nil && t[0] != 0 && t[1] != 0 && _highestTexture > 3 && textures[3] != NULL) {
+		const unsigned w = (arcturus_engine_texture_width(textures[3]) + t[0] - 1) / t[0];
+		const unsigned h = (arcturus_engine_texture_height(textures[3]) + t[1] - 1) / t[1];
+
+		g[0] = g[0] > w ? w : g[0];
+		g[1] = g[1] > h ? h : g[1];
 	}
 	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline darwinKernel], [(ArcturusBuffer *)args darwinBuffer], (uint64_t)offset, t,
 							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0

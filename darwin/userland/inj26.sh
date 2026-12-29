@@ -130,6 +130,16 @@ if [ -f "$O/libOSMesa.8.dylib" ] && [ -f "$O/eagl_app_gen.h" ]; then
 		-framework IOKit -framework IOSurface -lobjc "$O/libOSMesa.8.dylib" \
 		-o "$O/libdarwin-appgl.dylib" "$O/src/eagl_app.c" "$O/src/gl_osmesa_app.c"
 fi
+# AirPods proximity card for sharingd / HeadphoneProxService / SharingViewService (melvincarroz/ios-hyper 79d6dc4e)
+if [ -d "$SDK/System/Library/PrivateFrameworks/CoreUtils.framework" ]; then
+	$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-airpods.dylib \
+		-F"$SDK/System/Library/PrivateFrameworks" -framework Foundation -framework CoreUtils -lobjc \
+		-o "$O/libdarwin-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
+else
+	$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-airpods.dylib \
+		-framework Foundation -lobjc -Wl,-undefined,dynamic_lookup \
+		-o "$O/libdarwin-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
+fi
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
