@@ -917,6 +917,77 @@ static BOOL nabu_is_icloud_host(NSString *host) {
            [host hasSuffix:@".apple.com"] || [host hasSuffix:@".apple.com.cn"];
 }
 
+/* Ported from GIT-LINCC/nx789j-hakios-ios26 64426ec1: strict HTTPS-only password-free
+ * RFC 3986 userinfo@*.icloud.com matcher for CoreDAV daemons (dataaccessd / calaccessd).
+ */
+static BOOL rw_proc_is_dav_daemon(const char *proc) {
+    if (!proc || !proc[0]) return NO;
+    return strcmp(proc, "dataaccessd") == 0 || strcmp(proc, "calaccessd") == 0;
+}
+
+static unsigned char rw_aa_ascii_tolower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static BOOL rw_url_is_icloud_dav_host(const char *url) {
+    if (!url || !url[0]) return NO;
+    static const char k_https[] = "https://";
+    const size_t slen = sizeof(k_https) - 1u;
+    for (size_t i = 0u; i < slen; i++) {
+        if (url[i] == '\0' || rw_aa_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_https[i]) {
+            return NO;
+        }
+    }
+    const char *p = url + slen;
+    const char *at = NULL;
+    size_t auth_len = 0u;
+    while (p[auth_len] != '\0' && p[auth_len] != '/' && p[auth_len] != '?') {
+        unsigned char c = (unsigned char)p[auth_len];
+        if (auth_len >= 384u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') return NO;
+        if (c == '@') {
+            if (at != NULL) return NO;
+            at = p + auth_len;
+        }
+        auth_len++;
+    }
+    const char *host_start = p;
+    if (at != NULL) {
+        size_t ulen = (size_t)(at - p);
+        if (ulen == 0u || ulen > 256u) return NO;
+        for (size_t i = 0u; i < ulen; i++) {
+            unsigned char c = (unsigned char)p[i];
+            BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                      c == '_' || c == '~' || c == '%' || c == '+' ||
+                      c == '!' || c == '$' || c == '&' || c == '\'' ||
+                      c == '(' || c == ')' || c == '*' || c == ',' ||
+                      c == ';' || c == '=';
+            if (!ok) return NO; /* rejects ':' password or invalid chars */
+        }
+        host_start = at + 1;
+    }
+    const char *host_end = host_start;
+    while (*host_end && *host_end != ':' && *host_end != '/' && *host_end != '?') host_end++;
+    if (*host_end == ':' && strncmp(host_end, ":443", 4) != 0) return NO;
+    size_t hlen = (size_t)(host_end - host_start);
+    if (hlen == 0u || hlen > 253u) return NO;
+    char hbuf[256];
+    for (size_t i = 0u; i < hlen; i++) hbuf[i] = (char)rw_aa_ascii_tolower((unsigned char)host_start[i]);
+    hbuf[hlen] = '\0';
+    NSString *hstr = [NSString stringWithUTF8String:hbuf];
+    return [hstr isEqual:@"setup.icloud.com"] || [hstr isEqual:@"setup.icloud.com.cn"] ||
+           [hstr hasSuffix:@".icloud.com"] || [hstr hasSuffix:@".icloud.com.cn"];
+}
+
+static BOOL nabu_url_is_icloud_for_proc(NSURL *url) {
+    if (!url) return NO;
+    if (rw_proc_is_dav_daemon(getprogname())) {
+        const char *u = url.absoluteString.UTF8String;
+        return u != NULL && rw_url_is_icloud_dav_host(u);
+    }
+    return nabu_is_icloud_host(url.host);
+}
+
 static void nabu_dict_set_ci(NSMutableDictionary *d, NSString *name, NSString *val) {
     if (!d || !name.length || ![val isKindOfClass:NSString.class] || !val.length) return;
     for (NSString *k in [d.allKeys copy]) {
@@ -936,7 +1007,7 @@ static BOOL nabu_want_mac_client_info(void) {
 }
 
 static void nabu_align_icloud_mreq(NSMutableURLRequest *mreq, const char *tag) {
-    if (!mreq || !nabu_is_icloud_host(mreq.URL.host)) return;
+    if (!mreq || !nabu_url_is_icloud_for_proc(mreq.URL)) return;
     NSError *err = nil;
     NSDictionary *h = local_headers(&err);
     NSString *ci = h[@"X-Munch-GSA-Client-Info"] ?: h[@"X-MMe-Client-Info"];
@@ -947,7 +1018,12 @@ static void nabu_align_icloud_mreq(NSMutableURLRequest *mreq, const char *tag) {
     NSString *mdm = h[@"X-Apple-I-MD-M"];
     if (![did isKindOfClass:NSString.class] || !did.length) return;
     BOOL useMacCi = nabu_want_mac_client_info() && [ci isKindOfClass:NSString.class] && ci.length > 0;
-    if (useMacCi) [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+    if (useMacCi) {
+        [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+        if ([mreq valueForHTTPHeaderField:@"X-Apple-Client-Info"]) {
+            [mreq setValue:ci forHTTPHeaderField:@"X-Apple-Client-Info"];
+        }
+    }
     [mreq setValue:did forHTTPHeaderField:@"X-Mme-Device-Id"];
     [mreq setValue:did forHTTPHeaderField:@"Device-UDID"];
     [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
@@ -968,7 +1044,7 @@ static id aa_base_request(id self, SEL cmd) {
     id reqObj = original_aa_base_request ? original_aa_base_request(self, cmd) : nil;
     if (![reqObj isKindOfClass:NSURLRequest.class]) return reqObj;
     NSURLRequest *req = (NSURLRequest *)reqObj;
-    if (!nabu_is_icloud_host(req.URL.host)) return reqObj;
+    if (!nabu_url_is_icloud_for_proc(req.URL)) return reqObj;
     NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
         ? (NSMutableURLRequest *)req
         : [req mutableCopy];
@@ -1015,7 +1091,7 @@ static id login_request(id self,SEL cmd){
 static void (*original_get_appleid_hdrs)(id,SEL,id,id,id,void(^)(BOOL,NSDictionary *));
 static void hook_get_appleid_hdrs(id self,SEL cmd,id session,NSURLSessionTask *task,id response,void(^completion)(BOOL,NSDictionary *)){
     NSURLRequest *req=task.currentRequest?:task.originalRequest;
-    BOOL isApple = nabu_is_icloud_host(req.URL.host);
+    BOOL isApple = nabu_url_is_icloud_for_proc(req.URL);
     BOOL isLogin = ([req.URL.host isEqual:@"setup.icloud.com"] || [req.URL.host isEqual:@"setup.icloud.com.cn"]) &&
                    [req.URL.path isEqual:@"/setup/signin/v2/login"];
     if(!isApple || !completion){
@@ -1038,7 +1114,12 @@ static void hook_get_appleid_hdrs(id self,SEL cmd,id session,NSURLSessionTask *t
                 NSMutableDictionary *m = [hdrs isKindOfClass:NSDictionary.class]
                     ? [hdrs mutableCopy]
                     : [NSMutableDictionary dictionaryWithCapacity:10];
-                if (useMacCi) nabu_dict_set_ci(m, @"X-MMe-Client-Info", ci);
+                if (useMacCi) {
+                    nabu_dict_set_ci(m, @"X-MMe-Client-Info", ci);
+                    if ([req valueForHTTPHeaderField:@"X-Apple-Client-Info"] != nil) {
+                        nabu_dict_set_ci(m, @"X-Apple-Client-Info", ci);
+                    }
+                }
                 nabu_dict_set_ci(m, @"X-Mme-Device-Id", did);
                 nabu_dict_set_ci(m, @"Device-UDID", did);
                 nabu_dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", did);
@@ -1202,13 +1283,14 @@ int nabu_appleaccount16_install(void){
 #ifndef NABU_AA_TEST
     nabu_install_signout_hooks();
 #endif
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=21 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=22 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){
     return p && (!strcmp(p,"Preferences") || !strcmp(p,"accountsd") || !strcmp(p,"appleaccountd") ||
                  !strcmp(p,"AAUIFollowUpExtension") || !strcmp(p,"AppleIDSettings") ||
-                 !strcmp(p,"AppleAccountUIService") || !strcmp(p,"AppleIDSetupUIService"));
+                 !strcmp(p,"AppleAccountUIService") || !strcmp(p,"AppleIDSetupUIService") ||
+                 !strcmp(p,"dataaccessd") || !strcmp(p,"calaccessd") || !strcmp(p,"mstreamd"));
 }
 __attribute__((constructor)) static void initialize(void){if(wants_aa_hooks(getprogname())){nabu_appleaccount16_install();_dyld_register_func_for_add_image(nabu_on_image_added);}}
 #else
