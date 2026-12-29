@@ -123,6 +123,13 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-locationd.dylib -framework 
 $DYN -Os -Wl,-dead_strip -Wl,-x -dynamiclib -install_name /darwin/lib/libdarwin-vtfix.dylib \
 	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
 	-o "$O/libdarwin-vtfix.dylib" "$RN/userland/inject_vtfix.c"
+# App OpenGL ES (OSMesa ES 1/2/3, userland/userland/src/eagl_app.c + gl_osmesa_app.c) for SystemCheck
+if [ -f "$O/libOSMesa.8.dylib" ] && [ -f "$O/eagl_app_gen.h" ]; then
+	$DYN -O2 -dynamiclib -install_name /darwin/lib/libdarwin-appgl.dylib \
+		-I"$O" -I"$O/src" -framework CoreFoundation -framework CoreGraphics \
+		-framework IOKit -framework IOSurface -lobjc "$O/libOSMesa.8.dylib" \
+		-o "$O/libdarwin-appgl.dylib" "$O/src/eagl_app.c" "$O/src/gl_osmesa_app.c"
+fi
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

@@ -75,6 +75,7 @@
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -7314,10 +7315,15 @@ install(bool application)
 	size_t size = sizeof(arguments) - 1;
 	const char *argument;
 
-	Ivar private = class != Nil ? class_getInstanceVariable(class, "_private") : NULL;
+	if (class == Nil) {
+		return false;
+	}
+	Ivar private = class_getInstanceVariable(class, "_private");
 	if (private == NULL || ivar_getOffset(private) != sizeof(void *) ||
 	    class_getInstanceMethod(class, sel_registerName("initWithAPI:")) == NULL ||
 	    class_getInstanceMethod(class, sel_registerName("getMacroContextPrivate")) == NULL) {
+		say("darwin-appgl: EAGLContext check failed (private=%p offset=%td)\n",
+		    (void *)private, private ? ivar_getOffset(private) : -1);
 		return false;
 	}
 	app_role = application;
@@ -7571,10 +7577,50 @@ install(bool application)
 	return true;
 }
 
+static pthread_mutex_t appgl_install_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool appgl_installed;
+
 __attribute__((visibility("default"))) bool
 darwin_appgl_install(void)
 {
 	const char *program = getprogname();
+	bool ok;
 
-	return (program == NULL || strcmp(program, "backboardd") != 0) && install(true);
+	if (program != NULL && strcmp(program, "backboardd") == 0) {
+		return false;
+	}
+	pthread_mutex_lock(&appgl_install_lock);
+	if (appgl_installed) {
+		pthread_mutex_unlock(&appgl_install_lock);
+		return true;
+	}
+	ok = install(true);
+	if (ok) {
+		appgl_installed = true;
+	}
+	pthread_mutex_unlock(&appgl_install_lock);
+	return ok;
+}
+
+static void
+appgl_image_added(const struct mach_header *header, intptr_t slide)
+{
+	(void)header;
+	(void)slide;
+	if (!appgl_installed && objc_getClass("EAGLContext") != Nil) {
+		(void)darwin_appgl_install();
+	}
+}
+
+__attribute__((constructor)) static void
+appgl_auto_install(void)
+{
+	const char *program = getprogname();
+
+	if (program != NULL && strcmp(program, "backboardd") == 0) {
+		return;
+	}
+	if (!darwin_appgl_install()) {
+		_dyld_register_func_for_add_image(appgl_image_added);
+	}
 }
