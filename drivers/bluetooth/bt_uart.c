@@ -107,7 +107,8 @@ static bool
 engine_clocked(void)
 {
 	for (unsigned i = 0; i < 3; i++) {
-		if (rd(gcc + W->clocks[i]) & (1u << 31)) {
+		uint32_t v = rd(gcc + W->clocks[i]);
+		if ((v & (1u << 31)) && !(v & 2u)) {
 			return false;
 		}
 	}
@@ -279,6 +280,21 @@ wait_clear(vm_offset_t address, uint32_t mask, unsigned tries)
 	return false;
 }
 
+/* A branch clock is running when CLK_OFF (bit 31) is clear, or HW_CTL (bit 1) hardware gating is enabled. */
+static bool
+branch_on(vm_offset_t cbcr, unsigned tries)
+{
+	for (unsigned i = 0; i < tries; i++) {
+		uint32_t v = rd(cbcr);
+
+		if (!(v & (1u << 31)) || (v & 2u)) {
+			return true;
+		}
+		bt_wait_us(10);
+	}
+	return false;
+}
+
 static uint32_t
 sm8250_dfs_rate(unsigned level)
 {
@@ -311,7 +327,7 @@ clocks_on(void)
 	gcc_cc.base = gcc;
 	(void)darwin_cc_votes_on(&gcc_votes, &gcc_cc, W->vote_register, mask, "qup");
 	for (unsigned i = 0; i < 3; i++) {
-		if (!wait_clear(gcc + W->clocks[i], 1u << 31, 1000)) {
+		if (!branch_on(gcc + W->clocks[i], 1000)) {
 			darwin_say("bt-uart: GCC clock %u stays off\n", i);
 			return false;
 		}

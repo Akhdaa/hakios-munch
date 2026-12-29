@@ -150,7 +150,11 @@ slpi_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	darwin_mdt_release_files(&slpi_image);
-	if (!our_words_ready(&(struct smp2p_word){ OUR_WORD_STOP, 0 }, 1)) {
+	static const struct smp2p_word slpi_words[2] = {
+		{ OUR_WORD_STOP, 0 },
+		{ "sleepstate", 1 },
+	};
+	if (!our_words_ready(slpi_words, 2)) {
 		slpi_tell("slpi: SMP2P item %u unavailable\n", ITEM_SMP2P_OURS);
 		goto out;
 	}
@@ -170,6 +174,14 @@ slpi_thread(__unused void *parameter, __unused wait_result_t result)
 		slpi_tell("slpi: SLPI did not announce up within 10 s\n");
 		lck_mtx_lock(&slpi_dsp_lock);
 		(void)slpi_shutdown("did not announce up");
+		lck_mtx_unlock(&slpi_dsp_lock);
+		goto out;
+	}
+	if (!step_queues()) {
+		slpi_tell("slpi: GLINK queues unavailable (desc %#x ours %#x/%u theirs %#x/%u)\n",
+		    glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
+		lck_mtx_lock(&slpi_dsp_lock);
+		(void)slpi_shutdown("queues unavailable");
 		lck_mtx_unlock(&slpi_dsp_lock);
 		goto out;
 	}

@@ -662,7 +662,7 @@ secrets=
 [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ] && secrets="$secrets /etc/ssh/dropbear_ed25519_host_key (a private key)"
 (
 	if [ -n "$secrets" ]; then umask 077; fi
-	python3 "$IOS_REPO/tools/apfs/mkapfs.py" -z "${PLAIN[@]}" -o "$IOS/root26-darwin.apfs" darwin="$T" | tail -1
+	python3 "$IOS_REPO/tools/apfs/mkapfs.py" -z --slack 32 "${PLAIN[@]}" -o "$IOS/root26-darwin.apfs" darwin="$T" | tail -1
 )
 if [ -n "$secrets" ]; then
 	chmod 600 "$IOS/root26-darwin.apfs"

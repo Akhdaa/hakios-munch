@@ -182,12 +182,28 @@ link_end(void)
 	return ran;
 }
 
+#ifndef GLINK_OUR_QUEUE_SIZE
+#define GLINK_OUR_QUEUE_SIZE    0x4000u
+#endif
+
 /* A step: the link's descriptor and queues found, and what the DSP has put into its own shown; nothing is taken out. */
 static bool __attribute__((unused))
 step_queues(void)
 {
 	announce("find GLINK's descriptor and the two queues in the shared memory, and read what " REMOTE " has put into its own (nothing is "
 	    "taken out)");
+	if (!darwin_glink_find(&glink) && glink.descriptor != 0 && glink.ours == 0 && glink.theirs != 0) {
+		uint32_t cacheline = 0, psize = 0;
+		uint32_t partition = darwin_soc_smem_partition(SMEM_US, REMOTE_HOST, &cacheline, &psize);
+
+		if (partition != 0) {
+			step_say("our queue (item %u) is not there: making %u bytes in partition\n",
+			    GLINK_ITEM_OUR_QUEUE, GLINK_OUR_QUEUE_SIZE);
+			if (our_item_make(partition, GLINK_ITEM_OUR_QUEUE, GLINK_OUR_QUEUE_SIZE)) {
+				(void)darwin_glink_find(&glink);
+			}
+		}
+	}
 	if (!darwin_glink_find(&glink)) {
 		step_say("GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
 		    "the DSP's %#x of %u)\n", glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
