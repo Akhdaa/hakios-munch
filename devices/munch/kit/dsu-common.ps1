@@ -81,6 +81,9 @@ function Assert-DsuAndroid {
 }
 
 function Assert-DsuInstalled($State, [switch]$AllowEnabled) {
+    if ($State.Normal) {
+        throw 'DSU is not installed yet. Run Menu 4 (DSU: install) first, or use Menu 1 to boot in RAM.'
+    }
     if ($State.Running -or !$State.Installed -or !$State.Single -or
         (!$State.Disabled -and !($AllowEnabled -and $State.Enabled))) {
         throw 'Expected a single installed dsu slot containing system_gsi and userdata_gsi, with Android boot disabled.'

@@ -622,16 +622,104 @@ static NSData *hook_public_aps_token(id self, SEL cmd) {
     return nil;
 }
 
+#define MUNCH_SELF_2FA_DISABLE_PATH "/private/var/hakios_sapd/disable_self_2fa"
+
+static BOOL self_2fa_enabled(void) {
+    return access(MUNCH_SELF_2FA_DISABLE_PATH, F_OK) != 0;
+}
+
+/* Clean-room self-2FA login code fetch from loopback munch_anisetted (/login_code).
+ * Adapted from GIT-LINCC/nx789j-hakios-ios26 f153b34b using raw loopback TCP to avoid
+ * NSURLSession re-entrancy inside akd. Never logs the live 6-digit code value.
+ */
+static BOOL local_login_code(uint32_t *out_code) {
+    if (out_code) *out_code = 0u;
+    if (!out_code) return NO;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NO;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
+    struct timeval tv = {8, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in addr = {
+        .sin_len = sizeof addr,
+        .sin_family = AF_INET,
+        .sin_port = htons(6969),
+        .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}
+    };
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return NO;
+    }
+    const char *req = "GET /login_code HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
+    size_t req_len = strlen(req), sent = 0;
+    while (sent < req_len) {
+        ssize_t n = send(fd, req + sent, req_len - sent, 0);
+        if (n <= 0) { close(fd); return NO; }
+        sent += (size_t)n;
+    }
+    char resp[4096];
+    size_t used = 0;
+    ssize_t n;
+    while (used < sizeof(resp) - 1 && (n = recv(fd, resp + used, sizeof(resp) - 1 - used, 0)) > 0) {
+        used += (size_t)n;
+    }
+    close(fd);
+    resp[used] = '\0';
+    int status = 0;
+    sscanf(resp, "HTTP/%*s %d", &status);
+    char *body = strstr(resp, "\r\n\r\n");
+    if (status != 200 || !body) return NO;
+    body += 4;
+    NSData *json = [NSData dataWithBytes:body length:used - (size_t)(body - resp)];
+    id obj = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+    if (![obj isKindOfClass:NSDictionary.class]) return NO;
+    id val = ((NSDictionary *)obj)[@"code"];
+    if (![val isKindOfClass:NSNumber.class]) return NO;
+    long long raw = [(NSNumber *)val longLongValue];
+    if (raw < 0LL || raw > 999999LL) return NO;
+    *out_code = (uint32_t)raw;
+    return YES;
+}
+
+static id (*orig_ak_generate_login_code)(id, SEL, NSError **);
+static id hook_ak_generate_login_code(id self, SEL cmd, NSError **errorOut) {
+    if (self_2fa_enabled()) {
+        uint32_t code = 0u;
+        if (local_login_code(&code)) {
+            if (errorOut) *errorOut = nil;
+            os_log(OS_LOG_DEFAULT, "NABU AKD16 login-code local-adi=1");
+            return [NSNumber numberWithUnsignedInt:code];
+        }
+        os_log(OS_LOG_DEFAULT, "NABU AKD16 login-code local-adi=0 fallback=orig");
+    }
+    return orig_ak_generate_login_code ? orig_ak_generate_login_code(self, cmd, errorOut) : nil;
+}
+
 static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
 static BOOL hook_ak_should_process_push(id self, SEL cmd, id message, id account) {
     if (message && [message respondsToSelector:sel_registerName("command")]) {
         NSUInteger pcmd = ((NSUInteger(*)(id, SEL))objc_msgSend)(message, sel_registerName("command"));
         if (pcmd == 100) {
-            os_log(OS_LOG_DEFAULT, "NABU AKD16 suppress-2fa-push cmd=100");
-            return NO;
+            if (!self_2fa_enabled()) {
+                os_log(OS_LOG_DEFAULT, "NABU AKD16 suppress-2fa-push cmd=100 self_2fa=0");
+                return NO;
+            }
+            os_log(OS_LOG_DEFAULT, "NABU AKD16 allow-2fa-push cmd=100 self_2fa=1");
         }
     }
     return orig_ak_should_process_push ? orig_ak_should_process_push(self, cmd, message, account) : NO;
+}
+
+static unsigned replace_class_method(const char *cls_name, const char *sel_name, IMP imp, IMP *orig_out) {
+    Class cls = objc_getClass(cls_name);
+    if (!cls) return 0;
+    Method m = class_getClassMethod(cls, sel_registerName(sel_name));
+    if (!m) return 0;
+    IMP prev = method_setImplementation(m, imp);
+    if (orig_out) *orig_out = prev;
+    return 1;
 }
 
 static unsigned replace_method(const char *cls_name, const char *sel_name, IMP imp, IMP *orig_out) {
@@ -700,10 +788,11 @@ static void install_akd_hooks(void) {
     n += replace_method("AIASSession",
         "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
         (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url);
-    /* AKAppleIDPushHelperService (2) */
+    /* AKAppleIDCodeGenerator + AKAppleIDPushHelperService (3) */
+    n += replace_class_method("AKAppleIDCodeGenerator", "generateLoginCode:", (IMP)hook_ak_generate_login_code, (IMP *)&orig_ak_generate_login_code);
     n += replace_method("AKAppleIDPushHelperService", "_publicAPSToken", (IMP)hook_public_aps_token, (IMP *)&orig_public_aps_token);
     n += replace_method("AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:", (IMP)hook_ak_should_process_push, (IMP *)&orig_ak_should_process_push);
-    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=9 aias=%{public}d aias_on=%{public}d mac_ci=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_aias_hook() ? 1 : 0, ak_want_mac_client_info() ? 1 : 0);
+    os_log(OS_LOG_DEFAULT, "NABU AKD16 installed=%{public}u revision=10 aias=%{public}d aias_on=%{public}d mac_ci=%{public}d self_2fa=%{public}d", n, orig_aias_req_with_url != NULL, ak_want_aias_hook() ? 1 : 0, ak_want_mac_client_info() ? 1 : 0, self_2fa_enabled() ? 1 : 0);
 }
 
 static void install_aias_late(void) {

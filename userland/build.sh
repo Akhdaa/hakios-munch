@@ -247,8 +247,8 @@ fi
 if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.anisette16.dylib akd
-/redwood/lib/libhakios.keychain16.dylib akd accountsd appleaccountd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored cdpd cloudd com.apple.sbd ProtectedCloudKeySyncing bird cloudphotod ckdiscretionaryd
-/redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService
+/redwood/lib/libhakios.keychain16.dylib akd accountsd appleaccountd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored cdpd cloudd com.apple.sbd ProtectedCloudKeySyncing bird cloudphotod ckdiscretionaryd dataaccessd calaccessd mstreamd
+/redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService dataaccessd calaccessd mstreamd
 /redwood/lib/libhakios.store16.dylib accountsd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored
 /redwood/lib/libhakios.compat16.dylib AppStore appstored amsaccountsd installd
 /redwood/lib/libhakios.icloud16.dylib cdpd cloudd findmydeviced
@@ -639,6 +639,7 @@ fi
 if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	mkdir -p root/lib
 	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework IOKit -o root/bin/munch_keybag_boot src/munch_keybag_boot.c
+	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework CoreFoundation -framework IOKit -o root/bin/keybag_load src/keybag_load.c
 	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -fblocks -dynamiclib -framework CoreFoundation -lobjc \
 	    -install_name /redwood/lib/libhakios.munch-passcode.dylib \
 	    -o root/lib/libhakios.munch-passcode.dylib src/munch_passcode_relock.c
