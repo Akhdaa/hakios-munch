@@ -66,17 +66,21 @@ extern char **environ;
 #include <unordered_map>
 #include <vector>
 
-#define RW_ANI_DEFAULT_PORT      6969u
-#define RW_ANI_DEFAULT_STATE_DIR "/private/var/hakios_sapd/adi"
-#define RW_ANI_PROFILE_NAME      "adi.pb"
-#define RW_ANI_STORE_PROF_NAME   "adi.pb"
-#define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-#define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
-#define RW_ANI_PROV_APP_NAME     "Setup"
-#define RW_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
-#define RW_ANI_MESCAL_USER_AGENT "MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)"
-#define RW_ANI_STORE_FINISH_URL  "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
-#define RW_ANI_DEFAULT_RINFO     "17106176"
+#define RW_ANI_DEFAULT_PORT       6969u
+#define RW_ANI_DEFAULT_STATE_DIR  "/private/var/hakios_sapd/adi"
+#define RW_ANI_PLATFORM_PATH      "/private/var/hakios_sapd/adi_platform.txt"
+#define RW_ANI_CLIENT_INFO_PATH   "/private/var/hakios_sapd/gsa_client_info.txt"
+#define RW_ANI_PROFILE_NAME       "adi.pb"
+#define RW_ANI_STORE_PROF_NAME    "adi.pb"
+#define RW_ANI_PROV_CLIENT_INFO_MAC "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define RW_ANI_PROV_CLIENT_INFO_IOS "<iPhone10,3> <iPhone OS;16.5;20F66> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define RW_ANI_PROV_CLIENT_INFO   RW_ANI_PROV_CLIENT_INFO_IOS
+#define RW_ANI_PROV_USER_AGENT    "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+#define RW_ANI_PROV_APP_NAME      "Setup"
+#define RW_ANI_STORE_USER_AGENT   "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
+#define RW_ANI_MESCAL_USER_AGENT  "MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)"
+#define RW_ANI_STORE_FINISH_URL   "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
+#define RW_ANI_DEFAULT_RINFO      "17106176"
 
 /* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */
 #define RW_ANI_MAX_HDR_BYTES        4096u
@@ -84,11 +88,70 @@ extern char **environ;
 #define RW_ANI_MAX_PROV_SESSIONS    16u
 #define RW_ANI_PROV_SESSION_TTL_SEC 120LL
 #define RW_ANI_MAX_MD_CACHE         16u
+#define RW_ANI_PLATFORM_MAX_BYTES   64LL
+#define RW_ANI_CI_MAX_BYTES         160LL
+
+typedef enum {
+	RW_ANI_PLAT_MAC    = 1,
+	RW_ANI_PLAT_IPHONE = 3,
+} rw_ani_platform_t;
 
 static inline int
 rw_ani_ascii_tolower(int c)
 {
 	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static inline bool
+rw_ani_eq_ci(const char *s, size_t slen, const char *lit)
+{
+	size_t llen = strlen(lit);
+	if (slen != llen) return false;
+	for (size_t i = 0u; i < llen; i++) {
+		if (rw_ani_ascii_tolower((unsigned char)s[i]) != rw_ani_ascii_tolower((unsigned char)lit[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline rw_ani_platform_t
+rw_ani_parse_platform_flag(const char *raw, size_t len)
+{
+	if (raw == NULL || len == 0u) {
+		return RW_ANI_PLAT_IPHONE;
+	}
+	size_t s = 0u;
+	while (s < len && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) {
+		s++;
+	}
+	if (s >= len || raw[s] == '#') {
+		return RW_ANI_PLAT_IPHONE;
+	}
+	size_t e = s;
+	while (e < len && raw[e] != '\r' && raw[e] != '\n' && raw[e] != ' ' && raw[e] != '\t') {
+		e++;
+	}
+	size_t tlen = e - s;
+	if (rw_ani_eq_ci(raw + s, tlen, "mac") || rw_ani_eq_ci(raw + s, tlen, "macos")) {
+		return RW_ANI_PLAT_MAC;
+	}
+	if (rw_ani_eq_ci(raw + s, tlen, "iphone") || rw_ani_eq_ci(raw + s, tlen, "ios")) {
+		return RW_ANI_PLAT_IPHONE;
+	}
+	return RW_ANI_PLAT_IPHONE;
+}
+
+static inline const char *
+rw_ani_client_info_for_platform(rw_ani_platform_t plat)
+{
+	return (plat == RW_ANI_PLAT_IPHONE) ? RW_ANI_PROV_CLIENT_INFO_IOS : RW_ANI_PROV_CLIENT_INFO_MAC;
+}
+
+static inline const char *
+rw_ani_platform_name(rw_ani_platform_t plat)
+{
+	return (plat == RW_ANI_PLAT_IPHONE) ? "iphone" : "mac";
 }
 
 static inline bool
@@ -1480,6 +1543,73 @@ struct AnisetteState {
 		return state_dir + std::string(buf);
 	}
 
+	static rw_ani_platform_t configured_platform(void) {
+		int fd = open(RW_ANI_PLATFORM_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0) {
+			return RW_ANI_PLAT_IPHONE;
+		}
+		rw_ani_platform_t plat = RW_ANI_PLAT_IPHONE;
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+		    st.st_size >= 0 && st.st_size <= RW_ANI_PLATFORM_MAX_BYTES) {
+			char raw[RW_ANI_PLATFORM_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_ANI_PLATFORM_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				plat = rw_ani_parse_platform_flag(raw, (size_t)n);
+			}
+		}
+		close(fd);
+		return plat;
+	}
+
+	static std::string configured_client_info_override(void) {
+		int fd = open(RW_ANI_CLIENT_INFO_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0) {
+			return std::string();
+		}
+		std::string out;
+		struct stat st;
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+		    st.st_size > 0 && st.st_size <= RW_ANI_CI_MAX_BYTES) {
+			char raw[RW_ANI_CI_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)RW_ANI_CI_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				size_t s = 0u;
+				size_t e = (size_t)n;
+				while (s < e && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\r' || raw[s] == '\n')) s++;
+				while (e > s && (raw[e - 1u] == ' ' || raw[e - 1u] == '\t' || raw[e - 1u] == '\r' || raw[e - 1u] == '\n')) e--;
+				if (e > s && raw[s] == '<' && (e - s) <= (size_t)RW_ANI_CI_MAX_BYTES) {
+					bool clean = true;
+					for (size_t i = s; i < e; i++) {
+						unsigned char c = (unsigned char)raw[i];
+						if (c < 0x20u || c >= 0x7fu) { clean = false; break; }
+					}
+					if (clean) {
+						out.assign(raw + s, e - s);
+					}
+				}
+			}
+		}
+		close(fd);
+		return out;
+	}
+
+	static rw_ani_platform_t platform_of_profile(const apple_auth::Profile &p) {
+		return (p.platform() == apple_auth::ProfilePlatform::iphone)
+		    ? RW_ANI_PLAT_IPHONE
+		    : RW_ANI_PLAT_MAC;
+	}
+
 	void sweep_prov_locked(int64_t now) {
 		for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {
 			if (rw_prov_slot_is_expired(&prov_meta[i], now)) {
@@ -1605,9 +1735,18 @@ struct AnisetteState {
 			try {
 				auto p = apple_auth::Profile::import_file(
 				    apple_auth::ByteView(pb.data(), pb.size()), hw, RW_ANI_PROFILE_NAME);
-				profile = std::make_unique<apple_auth::Profile>(std::move(p));
-				fprintf(stderr, "[redwood_anisetted] loaded persisted ADI profile (%zu B, rinfo=%s)\n",
-				    pb.size(), routing_info.c_str());
+				rw_ani_platform_t loaded_plat = platform_of_profile(p);
+				rw_ani_platform_t want_plat = configured_platform();
+				if (loaded_plat != want_plat) {
+					fprintf(stderr, "[redwood_anisetted] dropping persisted %s ADI profile (want=%s), will re-provision on demand\n",
+					    rw_ani_platform_name(loaded_plat), rw_ani_platform_name(want_plat));
+					unlink(prof_path().c_str());
+					profile.reset();
+				} else {
+					profile = std::make_unique<apple_auth::Profile>(std::move(p));
+					fprintf(stderr, "[redwood_anisetted] loaded persisted ADI profile (%zu B, plat=%s, rinfo=%s)\n",
+					    pb.size(), rw_ani_platform_name(loaded_plat), routing_info.c_str());
+				}
 			} catch (const std::exception &e) {
 				fprintf(stderr, "[redwood_anisetted] persisted profile invalid (%s), will re-provision on demand\n", e.what());
 				profile.reset();
@@ -1628,7 +1767,7 @@ struct AnisetteState {
 		}
 	}
 
-	bool provision_locked(bool force_reset) {
+	bool provision_locked(bool force_reset, int plat_override = 0) {
 		if (force_reset) {
 			profile.reset();
 			unlink(prof_path().c_str());
@@ -1645,17 +1784,36 @@ struct AnisetteState {
 		(void)chmod(state_dir.c_str(), 0700);
 		ensure_identity_locked();
 
+		rw_ani_platform_t target_plat = configured_platform();
+		if (plat_override == RW_ANI_PLAT_MAC || plat_override == RW_ANI_PLAT_IPHONE) {
+			target_plat = (rw_ani_platform_t)plat_override;
+		}
+		std::string ci_override = configured_client_info_override();
+		const char *ci_str = !ci_override.empty()
+		    ? ci_override.c_str()
+		    : rw_ani_client_info_for_platform(target_plat);
+		apple_auth::ProfilePlatform aa_plat = (target_plat == RW_ANI_PLAT_IPHONE)
+		    ? apple_auth::ProfilePlatform::iphone
+		    : apple_auth::ProfilePlatform::mac;
+
 		NSMutableDictionary *hdrs = [@{
-			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
+			@"User-Agent": (target_plat == RW_ANI_PLAT_IPHONE) ? @"akd/1.0" : @RW_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
 			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
-			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
-			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
+			@"X-MMe-Client-Info": rw_safe_nsstr(ci_str, @RW_ANI_PROV_CLIENT_INFO_IOS),
+			@"X-Apple-Client-App-Name": (target_plat == RW_ANI_PLAT_IPHONE) ? @"akd" : @RW_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
 			@"X-Apple-I-TimeZone": @"UTC",
-			@"X-Apple-Locale": @"en_US",
 		} mutableCopy];
+		if (target_plat == RW_ANI_PLAT_IPHONE) {
+			hdrs[@"X-Apple-I-Locale"] = @"en_US";
+			if (!hw_sn.empty()) {
+				hdrs[@"X-Apple-I-SRL-NO"] = rw_safe_nsstr(hw_sn.c_str(), @"");
+			}
+		} else {
+			hdrs[@"X-Apple-Locale"] = @"en_US";
+		}
 
 		long st = 0;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
@@ -1698,7 +1856,7 @@ struct AnisetteState {
 		try {
 			apple_auth::ProvisioningSession ps(
 			    apple_auth::ByteView((const uint8_t *)spim.bytes, spim.length),
-			    hw, (uint32_t)time(NULL), apple_auth::ProfilePlatform::mac);
+			    hw, (uint32_t)time(NULL), aa_plat);
 			std::string cpimB64 = apple_auth::base64(ps.request());
 
 			hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
@@ -1752,8 +1910,8 @@ struct AnisetteState {
 			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
 			rw_ani_backoff_on_success(&gsa_backoff);
-			fprintf(stderr, "[redwood_anisetted] provisioned OK (blob=%zu B, rinfo_hex=0x%llx)\n",
-			    blob.size(), strtoull(routing_info.c_str(), NULL, 10));
+			fprintf(stderr, "[redwood_anisetted] provisioned OK (plat=%s, blob=%zu B, rinfo_hex=0x%llx)\n",
+			    rw_ani_platform_name(target_plat), blob.size(), strtoull(routing_info.c_str(), NULL, 10));
 			return true;
 		} catch (const std::exception &e) {
 			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
@@ -1762,19 +1920,25 @@ struct AnisetteState {
 		}
 	}
 
-	std::string build_headers_json(bool force_reprovision) {
+	std::string build_headers_json(bool force_reprovision, int plat_override = 0) {
 		pthread_mutex_lock(&mu);
-		bool ok = provision_locked(force_reprovision);
+		bool ok = provision_locked(force_reprovision, plat_override);
 		std::string out;
 		if (ok && profile) {
 			try {
+				rw_ani_platform_t active_plat = platform_of_profile(*profile);
+				std::string ci_override = configured_client_info_override();
+				const char *ci_str = !ci_override.empty()
+				    ? ci_override.c_str()
+				    : rw_ani_client_info_for_platform(active_plat);
 				std::string mid = profile->machine_id_header();
 				std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
 				std::string now = iso_utc_now();
-				NSDictionary *d = @{
+				NSMutableDictionary *d = [@{
 					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
 					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
-					@"X-Munch-GSA-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+					@"X-Munch-GSA-Client-Info": rw_safe_nsstr(ci_str, @RW_ANI_PROV_CLIENT_INFO_IOS),
+					@"X-Munch-ADI-Platform": rw_safe_nsstr(rw_ani_platform_name(active_plat), @"iphone"),
 					@"X-Munch-Store-GUID": rw_safe_nsstr(store_guid.c_str(), @""),
 					@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 					@"X-Apple-I-SRL-NO": rw_safe_nsstr(hw_sn.c_str(), @""),
@@ -1783,7 +1947,10 @@ struct AnisetteState {
 					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
 					@"X-Apple-I-TimeZone": @"UTC",
 					@"X-Apple-Locale": @"en_US",
-				};
+				} mutableCopy];
+				if (active_plat == RW_ANI_PLAT_IPHONE) {
+					d[@"X-Apple-I-Locale"] = @"en_US";
+				}
 				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 				if (json.length) {
 					out.assign((const char *)json.bytes, json.length);
@@ -1818,7 +1985,7 @@ struct AnisetteState {
 			@"Content-Type": @"application/x-www-form-urlencoded",
 			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
 			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
-			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO_MAC,
 			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
 			@"X-Apple-I-TimeZone": @"UTC",
@@ -2363,15 +2530,16 @@ struct AnisetteState {
 		bool prov = (profile != nullptr);
 		bool sprov = (store_profile != nullptr);
 		size_t md_cnt = md_profiles.size();
+		const char *aplat = prov ? rw_ani_platform_name(platform_of_profile(*profile)) : "none";
 		std::string ri = rw_json_escape(routing_info);
 		pthread_mutex_unlock(&mu);
 		std::string ver = rw_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
 		std::string out;
-		out.reserve(256u + ri.size() + ver.size());
-		char head[160];
+		out.reserve(288u + ri.size() + ver.size());
+		char head[192];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"mescal\":true,\"rinfo\":\"",
-		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt);
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"mescal\":true,\"rinfo\":\"",
+		    prov ? "true" : "false", aplat, sprov ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
 		out += "\",\"version\":\"";
@@ -3454,7 +3622,15 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		bool reprov = (strcmp(path, "/reprovision") == 0 || strstr(path, "reprovision=1") != NULL);
+		bool reprov = (path_is_endpoint(path, "/reprovision") || strstr(path, "reprovision=1") != NULL);
+		int plat_override = 0;
+		if (reprov) {
+			if (strstr(path, "platform=mac") != NULL) {
+				plat_override = RW_ANI_PLAT_MAC;
+			} else if (strstr(path, "platform=iphone") != NULL || strstr(path, "platform=ios") != NULL) {
+				plat_override = RW_ANI_PLAT_IPHONE;
+			}
+		}
 		if (path_is_endpoint(path, "/store")) {
 			std::string body = g_state.build_store_headers_json(reprov);
 			if (!body.empty()) {
@@ -3466,7 +3642,7 @@ handle_client(int cfd)
 			return;
 		}
 		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
-			std::string body = g_state.build_headers_json(reprov);
+			std::string body = g_state.build_headers_json(reprov, plat_override);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);
 			} else {
