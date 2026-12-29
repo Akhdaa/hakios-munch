@@ -425,7 +425,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
-| `munch_passcode` | KLU | `MiniAppleKeyStore.cpp`, `init.c`, `inject_sb.c`, `loader.c` | `CONFIG_MUNCH_PASSCODE` |  | Enable the session-only keybag on the Munch RAM loader |
+| `munch_passcode` | KLU | `GenericARMPE.cpp`, `MiniAppleKeyStore.cpp`, `init.c`, `inject_sb.c`, `loader.c` | `CONFIG_MUNCH_PASSCODE` |  | Enable the session-only keybag on the Munch RAM loader |
 | `privs` | K | `kern_minimac.c` | `CONFIG_PRIVS` |  |  |
 | `sbx` | K | `kern_minimac.c` | `CONFIG_SBX` |  |  |
 

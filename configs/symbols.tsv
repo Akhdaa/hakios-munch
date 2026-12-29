@@ -639,7 +639,7 @@ MUNCH_MODEM_WATCH	arg	munch_modem_watch	User space	k	hakios.munch_modem.c
 MUNCH_MODEM_XTRA	arg	munch_modem_xtra	User space	k	hakios.munch_x55.c	Skips predicted orbit upload when assistance is enabled
 MUNCH_MODEM_XTRA_MSG	arg	munch_modem_xtra_msg	User space	k	hakios.munch_x55.c	Forces LOC orbit message 0x35 (0xa7 also supported)
 MUNCH_MODEM_XTRA_PART	arg	munch_modem_xtra_part	User space	k	hakios.munch_x55.c	Sets the size of each orbit part (64–1024 bytes)
-MUNCH_PASSCODE	arg	munch_passcode	Security stand-ins	klu	MiniAppleKeyStore.cpp,init.c,inject_sb.c,loader.c	Enable the session-only keybag on the Munch RAM loader
+MUNCH_PASSCODE	arg	munch_passcode	Security stand-ins	klu	GenericARMPE.cpp,MiniAppleKeyStore.cpp,init.c,inject_sb.c,loader.c	Enable the session-only keybag on the Munch RAM loader
 MUNCH_TORCH	arg	munch_torch	Loader	kl	hakios.munch_torch.c,loader.c	a look: the module's type, subtype and status, its channel at the arbiter and whether it is ours
 MUNCH_TORCH_MA	arg	munch_torch_ma	User space	k	hakios.munch_torch.c	
 MUNCH_TORCH_SECS	arg	munch_torch_secs	User space	k	hakios.munch_torch.c	

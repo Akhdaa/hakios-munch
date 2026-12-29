@@ -639,6 +639,7 @@ fi
 if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	mkdir -p root/lib
 	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework IOKit -o root/bin/munch_keybag_boot src/munch_keybag_boot.c
+	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework CoreFoundation -framework IOKit -o root/bin/keybag_load src/keybag_load.c
 	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -fblocks -dynamiclib -framework CoreFoundation -lobjc \
 	    -install_name /redwood/lib/libhakios.munch-passcode.dylib \
 	    -o root/lib/libhakios.munch-passcode.dylib src/munch_passcode_relock.c
