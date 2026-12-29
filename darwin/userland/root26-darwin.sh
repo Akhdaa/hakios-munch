@@ -569,6 +569,67 @@ fi
 if [ -n "${SIGNIN:-}" ]; then
 	echo "/darwin/lib/libdarwin-kc.dylib akd accountsd" >> $T/etc/inject.conf
 fi
+# Tier 3 opt-in: APPLE_AUTH=1 (iCloud / Apple ID sync via external/redwood/build.sh: apple-auth v0.1.6 + nx789j 64426ec).
+# OFF by default; requires running external/redwood/build.sh first to produce libdarwin-icloud.dylib / redwood_anisetted.
+APPLE_AUTH_RC=""
+if [ "${APPLE_AUTH:-0}" = "1" ]; then
+	[ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
+	[ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
+	[ -f "$OBJ/redwood_nacd" ] && cp "$OBJ/redwood_nacd" "$T/bin/redwood_nacd" && chmod 755 "$T/bin/redwood_nacd"
+	if [ -f "$OBJ/libdarwin-icloud.dylib" ]; then
+		echo "/darwin/lib/libdarwin-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> "$T/etc/inject.conf"
+	fi
+	if [ -z "${SIGNIN:-}" ] && [ -f "$OBJ/libdarwin-kc.dylib" ]; then
+		echo "/darwin/lib/libdarwin-kc.dylib akd accountsd" >> "$T/etc/inject.conf"
+	fi
+	cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 3
+tries=0
+while [ $tries -lt 10 ]; do
+	/darwin/bin/redwood_anisetted >> /var/anisetted.log 2>&1
+	tries=$((tries + 1))
+	sleep 5
+done
+ANISH
+	chmod 755 "$T/bin/anisetted-keepalive.sh"
+	cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 4
+tries=0
+while [ $tries -lt 10 ]; do
+	echo "[nacd] starting (try $tries)" > /dev/console 2>/dev/null || true
+	/darwin/bin/redwood_nacd >> /var/nacd.log 2>&1
+	rc=$?
+	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
+	tries=$((tries + 1))
+	sleep 8
+done
+NACDSH
+	chmod 755 "$T/bin/nacd-keepalive.sh"
+	cat > "$T/bin/nac-bridge-init.sh" <<'NACSH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+SEED=/private/var/darwin/nac_signer.seed
+CONF=/private/var/darwin/nac_signer.conf
+if [ -f "$SEED" ]; then
+	cp "$SEED" "$CONF" 2>/dev/null || true
+	chmod 0644 "$CONF" 2>/dev/null || true
+	echo "darwin: nac-bridge-init: armed temporary LAN NAC bridge for initial iCloud login" > /dev/console 2>/dev/null || true
+elif [ -f "$CONF" ]; then
+	if grep -q "managed-by: redwood_nacd" "$CONF" 2>/dev/null; then
+		echo "darwin: nac-bridge-init: keeping redwood_nacd managed nac_signer.conf" > /dev/console 2>/dev/null || true
+	else
+		rm -f "$CONF"
+		echo "darwin: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	fi
+fi
+NACSH
+	chmod 755 "$T/bin/nac-bridge-init.sh"
+	APPLE_AUTH_RC=1
+fi
 # The kernel matches executable names, not the build template's @apps token.
 python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'
 import pathlib, plistlib, sys
@@ -681,7 +742,7 @@ check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBund
 exit 0
 SIRIPL
 chmod 755 "$T/bin/siri-plugin-list.sh"
-{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && echo "/var/jb/bin/sh /darwin/bin/nac-bridge-init.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /darwin/bin/anisetted-keepalive.sh &"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /darwin/bin/nacd-keepalive.sh &"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
