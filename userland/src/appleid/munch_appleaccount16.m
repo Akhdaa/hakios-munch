@@ -478,6 +478,11 @@ static BOOL nabu_acd_can_remove(id self, SEL cmd, id account, id store, NSError 
     return ok;
 }
 
+static BOOL nabu_dead_plugin_can_remove(id self, SEL cmd, id account, id store, NSError **error) {
+    (void)self; (void)cmd; (void)account; (void)store;
+    if (error) *error = nil;
+    return YES;
+}
 static BOOL nabu_br_will_change(id self, SEL cmd, id account, int type, id store, id oldAccount) {
     (void)self; (void)cmd; (void)account; (void)type; (void)store; (void)oldAccount;
     return NO;
@@ -698,7 +703,7 @@ static void nabu_install_signout_hooks(void) {
         }
     }
     if (is_accountsd) {
-        static int h_acd_rm, h_acd_renew, h_br_will, h_br_did;
+        static int h_acd_rm, h_acd_renew;
         if (!h_acd_rm) {
             Method m = class_getInstanceMethod(objc_getClass("ACDAccountNotifier"), sel_registerName("canRemoveAccount:inStore:error:"));
             if (m) { orig_acd_can_remove = (void *)method_setImplementation(m, (IMP)nabu_acd_can_remove); h_acd_rm = 1; added++; }
@@ -707,13 +712,30 @@ static void nabu_install_signout_hooks(void) {
             Method m = class_getInstanceMethod(objc_getClass("ACDAccountStore"), sel_registerName("renewCredentialsForAccount:options:completion:"));
             if (m) { orig_acd_renew = (void *)method_setImplementation(m, (IMP)nabu_acd_renew); h_acd_renew = 1; added++; }
         }
-        if (!h_br_will) {
-            Method m = class_getInstanceMethod(objc_getClass("BRAccountNotificationPlugin"), sel_registerName("account:willChangeWithType:inStore:oldAccount:"));
-            if (m) { method_setImplementation(m, (IMP)nabu_br_will_change); h_br_will = 1; added++; }
-        }
-        if (!h_br_did) {
-            Method m = class_getInstanceMethod(objc_getClass("BRAccountNotificationPlugin"), sel_registerName("account:didChangeWithType:inStore:oldAccount:"));
-            if (m) { method_setImplementation(m, (IMP)nabu_br_did_change); h_br_did = 1; added++; }
+        /* Short-circuit AccountNotificationPlugins whose target daemons (homed, bird, passd,
+         * NPKCompanionAgent, backupd, identityservicesd, searchpartyd) are not running on HakiOS,
+         * preventing 40+ XPC retries that stall "Removing iCloud Data..." during sign-out. */
+        static const char *const kDeadPlugins[] = {
+            "BRAccountNotificationPlugin",
+            "HomeKitNotificationPlugin",
+            "PassbookAccountChangeObserver",
+            "NPKAccountChangeObserver",
+            "ACDatabaseBackupNotificationPlugin",
+            "IDSAccountNotificationDelegate",
+            "FindMyDeviceAccountNotificationPlugin",
+        };
+        static uint8_t h_dead[7];
+        for (size_t i = 0; i < sizeof(kDeadPlugins) / sizeof(kDeadPlugins[0]); i++) {
+            if (h_dead[i]) continue;
+            Class cls = objc_getClass(kDeadPlugins[i]);
+            if (!cls) continue;
+            h_dead[i] = 1;
+            Method mc = class_getInstanceMethod(cls, sel_registerName("canRemoveAccount:inStore:error:"));
+            if (mc) { method_setImplementation(mc, (IMP)nabu_dead_plugin_can_remove); added++; }
+            Method mw = class_getInstanceMethod(cls, sel_registerName("account:willChangeWithType:inStore:oldAccount:"));
+            if (mw) { method_setImplementation(mw, (IMP)nabu_br_will_change); added++; }
+            Method md = class_getInstanceMethod(cls, sel_registerName("account:didChangeWithType:inStore:oldAccount:"));
+            if (md) { method_setImplementation(md, (IMP)nabu_br_did_change); added++; }
         }
     }
     if (added > 0) {
@@ -1283,7 +1305,7 @@ int nabu_appleaccount16_install(void){
 #ifndef NABU_AA_TEST
     nabu_install_signout_hooks();
 #endif
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=22 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=23 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){

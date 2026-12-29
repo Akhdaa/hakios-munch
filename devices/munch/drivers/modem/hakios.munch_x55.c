@@ -4377,6 +4377,21 @@ x55_mission_m0(struct hk_mhi *h)
 	return h->failed || (device_state(h) == HK_MHI_STATE_M0 && device_ee(h) == HK_MHI_EE_AMSS);
 }
 
+/*
+ * A saved /private/var turns the modem features off, except on the DSU keep-data
+ * boot: there the loader adds var_hfs=ufs_darwin_data beside dsu_data=1.
+ */
+static bool
+munch_var_hfs_blocks(void)
+{
+	char volume[32];
+	uint32_t dsu = 0;
+
+	if (!PE_parse_boot_arg_str("var_hfs", volume, sizeof(volume))) return false;
+	PE_parse_boot_argn("dsu_data", &dsu, sizeof(dsu));
+	return dsu != 1 || strcmp(volume, "ufs_darwin_data") != 0;
+}
+
 static int
 x55_mission_handoff(vm_offset_t (*cycle)(bool))
 {
@@ -4760,7 +4775,7 @@ munch_call_qrtr_mode(void)
 	PE_parse_boot_argn("var_store", &saved, sizeof(saved));
 	unsigned mode = full ? 2 : registry ? 1 : 0;
 	if (mode && (saved || PE_parse_boot_arg_str("root_apfs", root, sizeof(root)) ||
-	    PE_parse_boot_arg_str("var_hfs", root, sizeof(root)))) mode = 0;
+	    munch_var_hfs_blocks())) mode = 0;
 	__atomic_store_n(&cached, mode + 1, __ATOMIC_RELEASE);
 	return mode;
 }
@@ -4778,7 +4793,7 @@ munch_call_codec_enabled(void)
 	uint32_t saved = 0;
 	PE_parse_boot_argn("var_store", &saved, sizeof(saved));
 	return enabled == 1 && !saved && !PE_parse_boot_arg_str("root_apfs", root, sizeof(root)) &&
-	    !PE_parse_boot_arg_str("var_hfs", root, sizeof(root));
+	    !munch_var_hfs_blocks();
 }
 
 
@@ -8378,7 +8393,7 @@ mca_ram_only(void)
 {
 	char root[32];
 	return !mca_arg("var_store", 0) && !PE_parse_boot_arg_str("root_apfs", root, sizeof(root)) &&
-	    !PE_parse_boot_arg_str("var_hfs", root, sizeof(root));
+	    !munch_var_hfs_blocks();
 }
 
 unsigned
@@ -10042,7 +10057,7 @@ munch_alt_clients_native(void)
 	PE_parse_boot_argn("munch_commcenter", &cc, sizeof(cc));
 	PE_parse_boot_argn("var_store", &saved_var, sizeof(saved_var));
 	if (saved_var || PE_parse_boot_arg_str("root_apfs", flash, sizeof(flash)) ||
-	    PE_parse_boot_arg_str("var_hfs", flash, sizeof(flash))) return false;
+	    munch_var_hfs_blocks()) return false;
 
 	hakios_munch_x55_sim_init();
 	alt_clients.native = cc == 1 && bb == 1 && x55_sim_profile && munch_commcenter_configured();
@@ -10439,7 +10454,7 @@ x55_mission(void)
 	uint32_t saved_var = 0;
 	PE_parse_boot_argn("var_store", &saved_var, sizeof(saved_var));
 	if (saved_var != 0 || PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root)) ||
-	    PE_parse_boot_arg_str("var_hfs", flash_root, sizeof(flash_root))) {
+	    munch_var_hfs_blocks()) {
 		x55_data_enabled = 0;
 		sms = voice = voice_audio = ipv6 = cc = 0;
 	}

@@ -21,7 +21,7 @@
 #include <time.h>
 #include <os/log.h>
 
-static NSData *loopback_http(const char *method, const char *path, const char *content_type, NSData *body, long *status_out) {
+static NSData *loopback_http_port(uint16_t port, const char *method, const char *path, const char *content_type, NSData *body, long *status_out) {
     if (status_out) *status_out = 0;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
@@ -33,7 +33,7 @@ static NSData *loopback_http(const char *method, const char *path, const char *c
     struct sockaddr_in addr = {
         .sin_len = sizeof addr,
         .sin_family = AF_INET,
-        .sin_port = htons(6969),
+        .sin_port = htons(port),
         .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}
     };
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
@@ -42,8 +42,8 @@ static NSData *loopback_http(const char *method, const char *path, const char *c
     }
     NSMutableData *req = [NSMutableData data];
     NSString *hdr = [NSString stringWithFormat:
-        @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\nContent-Length: %lu\r\n%s%s%s\r\n",
-        method, path, (unsigned long)body.length,
+        @"%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\nContent-Length: %lu\r\n%s%s%s\r\n",
+        method, path, (unsigned)port, (unsigned long)body.length,
         content_type ? "Content-Type: " : "",
         content_type ? content_type : "",
         content_type ? "\r\n" : ""];
@@ -74,6 +74,10 @@ static NSData *loopback_http(const char *method, const char *path, const char *c
     size_t body_off = (size_t)((end + 4) - rb);
     if (body_off >= resp.length) return [NSData data];
     return [NSData dataWithBytes:rb + body_off length:resp.length - body_off];
+}
+
+static NSData *loopback_http(const char *method, const char *path, const char *content_type, NSData *body, long *status_out) {
+    return loopback_http_port(6969, method, path, content_type, body, status_out);
 }
 
 static uint64_t extract_dsid(id account) {
@@ -277,7 +281,7 @@ static BOOL hook_prov_finish(id self, SEL cmd, id result, uint32_t sessionID, NS
 static pthread_mutex_t g_token_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_token_cv = PTHREAD_COND_INITIALIZER;
 static char g_api_token[1536] = "";
-static NSString *g_default_storefront = @"143465-19,29";
+static NSString *g_default_storefront = @"143441-1,29";
 
 static void capture_api_token(NSData *data) {
     if (![data isKindOfClass:NSData.class] || data.length < 40 || data.length > 65536) return;
@@ -343,7 +347,15 @@ static id make_media_token(void) {
 static NSData *sapd_sign(NSData *data) {
     if (![data isKindOfClass:NSData.class] || data.length == 0 || data.length > 65536) return nil;
     long st = 0;
-    NSData *sig = loopback_http("POST", "/v1/mescal-sign", "application/octet-stream", data, &st);
+    NSData *sig = loopback_http_port(6969, "POST", "/v1/mescal-sign", "application/octet-stream", data, &st);
+    if (st != 200 || sig.length == 0) {
+        long st2 = 0;
+        NSData *sig2 = loopback_http_port(8099, "POST", "/sign", "application/octet-stream", data, &st2);
+        if (st2 == 200 && sig2.length > 0) {
+            sig = sig2;
+            st = st2;
+        }
+    }
     if (st != 200 || sig.length == 0) {
         os_log(OS_LOG_DEFAULT, "NABU STORE16 mescal-sign failed st=%{public}ld in=%{public}lu", st, (unsigned long)data.length);
         return nil;

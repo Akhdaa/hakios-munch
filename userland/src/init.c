@@ -177,7 +177,7 @@ select_ram_commcenter_jobs(int passcode)
 	if (value == NULL || strcmp(value, "1") != 0) return;
 	value = boot_arg("var_store");
 	if (value != NULL && strcmp(value, "0") != 0) return;
-	/* A kept volume is allowed only for the DSU keep-data boot. */
+	/* A kept volume is allowed only for the DSU keep-data boot (SunuWijaya/hakios-xiaomi-munch 516d4747). */
 	const char *dsu = boot_arg("dsu_data");
 	if (boot_arg("var_hfs") != NULL && (dsu == NULL || strcmp(dsu, "1") != 0)) return;
 

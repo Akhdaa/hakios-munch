@@ -1420,8 +1420,9 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	NSURL *u = [NSURL URLWithString:urlStr];
 	NSString *host = u.host;
 	if (!host.length) return nil;
-	/* Strict Apple-only endpoint guard */
-	if (![host.lowercaseString hasSuffix:@".apple.com"]) {
+	/* Strict Apple-only endpoint guard (includes *.mzstatic.com for SAP setupCert.plist). */
+	NSString *lowHost = host.lowercaseString;
+	if (![lowHost hasSuffix:@".apple.com"] && ![lowHost hasSuffix:@".mzstatic.com"]) {
 		fprintf(stderr, "[redwood_anisetted] REFUSE non-apple host: %s\n", host.UTF8String);
 		return nil;
 	}
@@ -1499,8 +1500,13 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	}
 
 	NSMutableString *req = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: close\r\n", method, path, host];
+	bool hasAcceptEnc = false;
 	for (NSString *k in hdrs) {
+		if ([k caseInsensitiveCompare:@"Accept-Encoding"] == NSOrderedSame) hasAcceptEnc = true;
 		[req appendFormat:@"%@: %@\r\n", k, hdrs[k]];
+	}
+	if (!hasAcceptEnc) {
+		[req appendString:@"Accept-Encoding: identity\r\n"];
 	}
 	if (body) {
 		[req appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
@@ -2248,21 +2254,25 @@ struct AnisetteState {
 		}
 		NSDictionary *hdrs = @{ @"User-Agent": @RW_ANI_MESCAL_USER_AGENT };
 		long st = 0;
+		NSString *certUrl = nil;
+		NSString *setupUrl = nil;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://init.itunes.apple.com/bag.xml?ix=6", hdrs, nil, &st);
-		if (st != 200 || !bagData.length) {
-			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
-			fprintf(stderr, "[redwood_anisetted] SAP bag fetch failed http=%ld\n", st);
-			return false;
+		if (st == 200 && bagData.length > 0) {
+			NSDictionary *bag = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
+			if ([bag isKindOfClass:[NSDictionary class]] && [bag[@"bag"] isKindOfClass:[NSData class]]) {
+				NSDictionary *inner = [NSPropertyListSerialization propertyListWithData:(NSData *)bag[@"bag"] options:0 format:NULL error:nil];
+				if ([inner isKindOfClass:[NSDictionary class]]) bag = inner;
+			}
+			if ([bag isKindOfClass:[NSDictionary class]]) {
+				if ([bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]]) certUrl = bag[@"sign-sap-setup-cert"];
+				if ([bag[@"sign-sap-setup"] isKindOfClass:[NSString class]]) setupUrl = bag[@"sign-sap-setup"];
+			}
 		}
-		NSDictionary *bag = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
-		NSString *certUrl = ([bag isKindOfClass:[NSDictionary class]] && [bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]])
-		    ? bag[@"sign-sap-setup-cert"] : nil;
-		NSString *setupUrl = ([bag isKindOfClass:[NSDictionary class]] && [bag[@"sign-sap-setup"] isKindOfClass:[NSString class]])
-		    ? bag[@"sign-sap-setup"] : nil;
 		if (!certUrl.length || !setupUrl.length) {
-			(void)rw_ani_backoff_on_failure(&sap_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
-			fprintf(stderr, "[redwood_anisetted] SAP bag missing URLs\n");
-			return false;
+			fprintf(stderr, "[redwood_anisetted] SAP bag fallback (http=%ld bytes=%lu)\n",
+			    st, (unsigned long)bagData.length);
+			certUrl = @"https://s.mzstatic.com/sap/setupCert.plist";
+			setupUrl = @"https://fpinit.itunes.apple.com/v1/signSapSetup/legacy";
 		}
 		NSData *certResp = https_apple_ipv4(@"GET", certUrl, hdrs, nil, &st);
 		if (st != 200 || !certResp.length) {
