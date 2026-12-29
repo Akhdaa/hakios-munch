@@ -298,11 +298,17 @@ bus_give_back(struct bus *b)
 	mc_wr(GPIO_IO(b->scl), b->io[1] & 2);
 	mc_wr(GPIO_CFG(b->sda), b->cfg[0]);
 	mc_wr(GPIO_CFG(b->scl), b->cfg[1]);
+	if (b == &pmic_bus) {
+		darwin_sm8250_pmic_i2c_unlock();
+	}
 }
 
 static bool
 bus_take(struct bus *b)
 {
+	if (b == &pmic_bus) {
+		darwin_sm8250_pmic_i2c_lock();
+	}
 	b->cfg[0] = mc_rd(GPIO_CFG(b->sda));
 	b->cfg[1] = mc_rd(GPIO_CFG(b->scl));
 	b->io[0] = mc_rd(GPIO_IO(b->sda));

@@ -508,6 +508,22 @@ static vm_offset_t bq_tlmm;
 #include "tlmm.h"
 #include "i2c_gpio.h"
 
+/* Serialize shared SM8250 GPIO 48/49 bit-bang I2C between bq27z561 fuel gauge and PM8008 camera PMIC. */
+static LCK_GRP_DECLARE(sm8250_pmic_i2c_grp, "darwin-sm8250-pmic-i2c");
+static LCK_MTX_DECLARE(sm8250_pmic_i2c_mtx, &sm8250_pmic_i2c_grp);
+
+void
+darwin_sm8250_pmic_i2c_lock(void)
+{
+	lck_mtx_lock(&sm8250_pmic_i2c_mtx);
+}
+
+void
+darwin_sm8250_pmic_i2c_unlock(void)
+{
+	lck_mtx_unlock(&sm8250_pmic_i2c_mtx);
+}
+
 #define BQ_REG_TEMPERATURE      0x06
 #define BQ_REG_VOLTAGE          0x08
 #define BQ_REG_STATUS           0x0a
@@ -570,6 +586,10 @@ bq27z561_sample(struct i2c_gpio *bus, uint8_t addr, uint16_t values[9])
 	unsigned count = (slow.left > 0 && slow.full != 0 && slow.design != 0) ? 6u : 9u;
 	bool ok = true;
 
+	const bool shared_pmic_i2c = (bus->sda == 48 && bus->scl == 49);
+	if (shared_pmic_i2c) {
+		darwin_sm8250_pmic_i2c_lock();
+	}
 	i2c_gpio_take(bus);
 	if (!i2c_gpio_level(bus->sda) || !i2c_gpio_level(bus->scl)) {
 		i2c_gpio_line(bus->sda, true);
@@ -589,6 +609,9 @@ bq27z561_sample(struct i2c_gpio *bus, uint8_t addr, uint16_t values[9])
 		}
 	}
 	i2c_gpio_give_back(bus);
+	if (shared_pmic_i2c) {
+		darwin_sm8250_pmic_i2c_unlock();
+	}
 	if (ok) {
 		if (count == 6u) {
 			slow.left--;

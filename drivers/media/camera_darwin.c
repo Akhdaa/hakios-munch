@@ -209,8 +209,14 @@ ring_alloc(uint32_t frame_bytes)
 	ring_frame_bytes = frame_bytes;
 	ring_place_bytes = round_page(frame_bytes) + PLACE_SPARE;
 	ring_bytes = RING * ring_place_bytes;
-	if (kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		say("camera: no memory for %u frames (%llu KB)\n", RING, ring_bytes >> 10);
+	/* Use KMA_NOPAGEWAIT so opening Camera under RAM-only memory pressure fails cleanly instead of wedging vm_pageout. */
+	kern_return_t kr = kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
+	if (kr != KERN_SUCCESS) {
+		delay_for_interval(50, NSEC_PER_MSEC);
+		kr = kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
+	}
+	if (kr != KERN_SUCCESS) {
+		say("camera: no memory for %u frames (%llu KB, kr=%d)\n", RING, ring_bytes >> 10, (int)kr);
 		ring = 0;
 		return false;
 	}
@@ -314,6 +320,8 @@ darwin_start(void)
 
 	darwin_frames_done = darwin_given = darwin_writes_late = 0;
 	darwin_odd_frames = 0;
+	say("camera: darwin_start: mode %u (%ux%u, ring %llu KB)\n", darwin_mode_n, darwin_mode->width, darwin_mode->height,
+	    (unsigned long long)((RING * (round_page(RAW10_STRIDE(darwin_mode->width) * darwin_mode->height) + PLACE_SPARE)) >> 10));
 	if (!ring_alloc(RAW10_STRIDE(darwin_mode->width) * darwin_mode->height)) {
 		return false;
 	}

@@ -110,6 +110,8 @@ void darwin_virtio_net_quiesce(void);
 void darwin_virtio_input_quiesce(void);
 void darwin_virtio_sound_quiesce(void);
 void darwin_virtio_blk_quiesce(void);
+void darwin_sm8250_pmic_i2c_lock(void);
+void darwin_sm8250_pmic_i2c_unlock(void);
 __END_DECLS
 
 #endif /* _SYS_BOARD_DRIVERS_H_ */
