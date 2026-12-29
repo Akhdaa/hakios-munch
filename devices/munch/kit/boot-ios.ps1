@@ -65,7 +65,7 @@ try {
             $mode = if ($Archive) { 'archive slots at offsets 8 GiB and 10 GiB' } else { 'HFS+ from offset 1 MiB' }
             Write-Host "PLAN: load and verify system_gsi, then list userdata_gsi claim marker and $mode before confirming KEEP."
         } else {
-            Write-Host 'PLAN: load and verify system_gsi into RAM, then boot with RAM-backed /private/var.'
+            Write-Host 'PLAN: load and verify system_gsi into RAM, and automatically keep /private/var on userdata_gsi when a DSU data area is installed (otherwise RAM-backed).'
             if ($DryRun -and $kitApps -and (Test-Path -LiteralPath $source -PathType Leaf)) {
                 $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -AppsToken $kitApps.Token -BootSettings $kitSettings
                 Write-Host ('  [dry run] ' + (Hide-KitBootSecrets $preview.CommandLine))
@@ -77,20 +77,30 @@ try {
     $size = Get-DsuLocalSize
     $loader = Join-Path $PSScriptRoot 'xnu-usb.img'
     if (!(Test-Path -LiteralPath $loader -PathType Leaf)) { throw 'xnu-usb.img is missing.' }
-    $mode = if (!$Persist) { 0 } elseif ($Archive) { 2 } else { 1 }
-    if ($mode -and !(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'dsu-data-ready.txt') -PathType Leaf)) {
+    $hasDataReady = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'dsu-data-ready.txt') -PathType Leaf
+    if ($Persist -and !$hasDataReady) {
         throw 'This package needs a DSU-enabled kernel and userland prebuilts for keep-data.'
+    }
+
+    Assert-DsuAndroid
+    Assert-DsuInstalled (Get-DsuStatus)
+    $sizes = Get-DsuImageSizes
+    $hasDataArea = ($sizes.userdata_gsi -ge $DsuMinimumData)
+    if ($Persist) {
+        $mode = if ($Archive) { 2 } else { 1 }
+        if (!$hasDataArea) { throw 'This DSU has no iOS data area.' }
+    } elseif ($Dsu -and $hasDataArea -and $hasDataReady) {
+        $mode = 1
+        Write-Host ("DSU data area detected (" + [Math]::Round($sizes.userdata_gsi / 1GB, 1) + " GiB): booting with keep-data (HFS+).")
+    } else {
+        $mode = 0
+        if ($Dsu) { Write-Host 'DSU system-only: booting with RAM-backed /private/var.' }
     }
     if (!$UpdateDsu) {
         $payload = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -DataMode $mode -AppsToken $kitApps.Token -BootSettings $kitSettings
         $temp = [IO.Path]::GetTempFileName()
         [IO.File]::WriteAllBytes($temp, $payload.Bytes)
     }
-
-    Assert-DsuAndroid
-    Assert-DsuInstalled (Get-DsuStatus)
-    $sizes = Get-DsuImageSizes
-    if ($mode -and $sizes.userdata_gsi -lt $DsuMinimumData) { throw 'This DSU has no iOS data area.' }
     if ((Get-DsuFastbootDevice)) { throw 'Disconnect other fastboot devices before rebooting Munch.' }
     $binding = Get-DsuBinding
     try { $null = Invoke-DsuAdb @('reboot', 'bootloader') 15 } catch { }
@@ -115,8 +125,8 @@ try {
         $hex = $size.ToString('x')
         $null = Invoke-DsuFastboot $target @('oem', 'dsu', 'load', $hex) 120
         Assert-DsuVerify $target
-        if ($Persist) {
-            $plan = if ($Archive) { 'archive' } else { 'hfs' }
+        if ($mode -ne 0) {
+            $plan = if ($mode -eq 2) { 'archive' } else { 'hfs' }
             Write-Host (Invoke-DsuFastboot $target @('oem', 'dsu', 'plan', $plan) 120)
             Write-Host 'The kernel may write in these userdata_gsi ranges for the session.'
             Confirm-Dsu 'KEEP'
