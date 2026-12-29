@@ -123,7 +123,11 @@ try {
             Assert-DsuInstalled $state -AllowEnabled
             $sizes = Get-DsuImageSizes
             Write-Host "system_gsi: $($sizes.system_gsi) bytes; userdata_gsi: $($sizes.userdata_gsi) bytes."
-            if ($state.Disabled) { Write-Host 'DSU is disabled for Android boot.' }
+            if ($state.Disabled) {
+                Write-Host 'DSU is disabled for Android boot.'
+                Save-DsuBindingCache (Get-DsuBinding) $sizes
+                Write-Host 'Saved DSU cold-boot binding (dsu-binding.json).'
+            }
         }
         'install' {
             if (!$state.Normal) { throw 'Install requires an empty Android DSU slot.' }
@@ -132,6 +136,8 @@ try {
             Write-Host "system_gsi offset 0 length $DsuSystemBytes; userdata_gsi offset 0 length $dataSize."
             Write-Host 'Android allocates both DSU files and writes their metadata. The images are plaintext on storage.'
             Install-Dsu $size $dataSize
+            Save-DsuBindingCache (Get-DsuBinding) (Get-DsuImageSizes)
+            Write-Host 'Saved DSU cold-boot binding (dsu-binding.json).'
         }
         'remove' {
             Assert-DsuInstalled $state -AllowEnabled
@@ -144,6 +150,7 @@ try {
             if (Compare-Object $binding (Get-DsuBinding)) { throw 'DSU map changed; remove stopped.' }
             $null = Invoke-DsuAndroid 'gsi_tool wipe' 300
             if (!(Get-DsuStatus).Normal) { throw 'Check Android DSU status before rebooting.' }
+            Remove-DsuBindingCache
             Write-Host 'DSU removed.'
         }
         'reset-data' {

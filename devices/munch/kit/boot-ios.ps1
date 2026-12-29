@@ -82,9 +82,29 @@ try {
         throw 'This package needs a DSU-enabled kernel and userland prebuilts for keep-data.'
     }
 
-    Assert-DsuAndroid
-    Assert-DsuInstalled (Get-DsuStatus)
-    $sizes = Get-DsuImageSizes
+    $stock = ''
+    $coldBoot = $false
+    if (!$UpdateDsu) {
+        $stock = Get-DsuFastbootDevice
+    }
+    if ($stock) {
+        $cached = Read-DsuBindingCache
+        if (!$cached) {
+            throw 'Phone is in fastboot, but no saved DSU binding (dsu-binding.json) was found. Boot into Android once and run Menu 3 (DSU: status) or Menu 2 from Android to cache it.'
+        }
+        $sizes = $cached.Sizes
+        $binding = $cached.Binding
+        $coldBoot = $true
+        Write-Host 'Cold boot from fastboot using cached DSU binding (dsu-binding.json).'
+    } else {
+        Assert-DsuAndroid
+        Assert-DsuInstalled (Get-DsuStatus)
+        $sizes = Get-DsuImageSizes
+        if ((Get-DsuFastbootDevice)) { throw 'Disconnect other fastboot devices before rebooting Munch.' }
+        $binding = Get-DsuBinding
+        Save-DsuBindingCache $binding $sizes
+    }
+
     $hasDataArea = ($sizes.userdata_gsi -ge $DsuMinimumData)
     if ($Persist) {
         $mode = if ($Archive) { 2 } else { 1 }
@@ -101,10 +121,17 @@ try {
         $temp = [IO.Path]::GetTempFileName()
         [IO.File]::WriteAllBytes($temp, $payload.Bytes)
     }
-    if ((Get-DsuFastbootDevice)) { throw 'Disconnect other fastboot devices before rebooting Munch.' }
-    $binding = Get-DsuBinding
-    try { $null = Invoke-DsuAdb @('reboot', 'bootloader') 15 } catch { }
-    $stock = Wait-DsuFastboot 'munch' 75
+
+    if (!$coldBoot) {
+        try { $null = Invoke-DsuAdb @('reboot', 'bootloader') 15 } catch { }
+        $stock = Wait-DsuFastboot 'munch' 75
+    } else {
+        $productReply = ''
+        try { $productReply = Invoke-DsuFastboot $stock @('getvar', 'product') 5 } catch { }
+        if ($productReply -notmatch '(?m)\bproduct:\s*munch\s*$') {
+            throw 'The connected fastboot device is not the POCO F4 (munch).'
+        }
+    }
     try { $null = Invoke-DsuFastboot $stock @('boot', $loader) 20 } catch { }
     $target = Wait-DsuFastboot 'xnuloader' 45
     $null = Invoke-DsuFastboot $target (@('oem', 'dsu', 'bind') + $binding) 120

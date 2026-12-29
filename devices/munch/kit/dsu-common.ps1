@@ -9,6 +9,7 @@ $DsuAdb = Join-Path $PSScriptRoot 'bin\adb.exe'
 $DsuFastboot = Join-Path $PSScriptRoot 'bin\fastboot.exe'
 $DsuDataDir = '/data/gsi/dsu/dsu'
 $DsuMapFile = '/metadata/gsi/dsu/dsu/lp_metadata'
+$DsuCacheFile = Join-Path $PSScriptRoot 'dsu-binding.json'
 
 function Invoke-DsuTool([string]$Tool, [string[]]$Arguments, [int]$Timeout = 30) {
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -114,12 +115,13 @@ function Assert-DsuInstalled($State, [switch]$AllowEnabled) {
 
 function Get-DsuImageSizes {
     # Count the numbered payload pieces when libfiemap uses a split image header.
-    $cmd = "for n in system_gsi userdata_gsi; do b=$DsuDataDir/`$n.img; " +
-        'test -f "$b" || exit 1; set -- "$b".*; if [ ! -f "$1" ]; then set -- "$b"; fi; ' +
-        'for f in "$@"; do stat -c "%s %n" "$f" || exit 1; done; done'
+    # Support both Android 11+ slot dir (/data/gsi/dsu/dsu/) and flat (/data/gsi/dsu/).
+    $cmd = 'find /data/gsi/dsu -maxdepth 2 -type f -name "*_gsi.img*" -exec stat -c "%s %n" {} + 2>/dev/null; true'
     $sizes = @{ system_gsi = [int64]0; userdata_gsi = [int64]0 }
     foreach ($line in ((Invoke-DsuAndroid $cmd 60) -split "`r?`n")) {
-        if ($line -notmatch '^(\d+)\s+/data/gsi/dsu/dsu/(system_gsi|userdata_gsi)\.img(?:\.\d+)?$') {
+        $trimmed = $line.Trim()
+        if (!$trimmed) { continue }
+        if ($trimmed -notmatch '^(\d+)\s+/data/gsi/dsu/(?:dsu/)?(system_gsi|userdata_gsi)\.img(?:\.\d+)?$') {
             throw 'Could not read the sizes of both Android DSU images.'
         }
         $sizes[$Matches[2]] += [int64]$Matches[1]
@@ -135,11 +137,53 @@ function Get-DsuBinding {
     if ($device -cnotmatch '^(sd[a-z]\d{1,5}|userdata)$') {
         throw 'Android did not resolve userdata to an expected UFS partition.'
     }
-    $hashLine = Invoke-DsuAndroid "sha256sum $DsuMapFile"
-    if ($hashLine -cnotmatch ('^([a-f0-9]{64})\s+' + [regex]::Escape($DsuMapFile) + '$')) {
+    $hashCmd = 'if test -f /metadata/gsi/dsu/dsu/lp_metadata; then sha256sum /metadata/gsi/dsu/dsu/lp_metadata; ' +
+        'elif test -f /metadata/gsi/dsu/lp_metadata; then sha256sum /metadata/gsi/dsu/lp_metadata; else exit 1; fi'
+    $hashLine = Invoke-DsuAndroid $hashCmd
+    if ($hashLine -cnotmatch '^([a-f0-9]{64})\s+/metadata/gsi/dsu/(?:dsu/)?lp_metadata$') {
         throw 'Could not fingerprint the installed DSU mapping in Android.'
     }
     return @($Matches[1].Substring(0, 32), $device)
+}
+
+function Save-DsuBindingCache([string[]]$Binding, [hashtable]$Sizes) {
+    if (!$Binding -or $Binding.Count -ne 2 -or !$Sizes) { return }
+    $obj = [ordered]@{
+        hash = [string]$Binding[0]
+        device = [string]$Binding[1]
+        system_gsi = [int64]$Sizes.system_gsi
+        userdata_gsi = [int64]$Sizes.userdata_gsi
+    }
+    $json = $obj | ConvertTo-Json -Depth 2
+    [IO.File]::WriteAllText($DsuCacheFile, $json + "`n", [Text.Encoding]::ASCII)
+}
+
+function Read-DsuBindingCache {
+    if (!(Test-Path -LiteralPath $DsuCacheFile -PathType Leaf)) { return $null }
+    try {
+        $obj = Get-Content -LiteralPath $DsuCacheFile -Raw -Encoding ascii | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    if (!$obj -or ([string]$obj.hash) -cnotmatch '^[a-f0-9]{32}$' -or
+        ([string]$obj.device) -cnotmatch '^(sd[a-z]\d{1,5}|userdata)$') {
+        return $null
+    }
+    $sys = [int64]$obj.system_gsi
+    $ud = [int64]$obj.userdata_gsi
+    if ($sys -ne $DsuSystemBytes -or $ud -notin @(2GB, 16GB, 32GB, 48GB)) {
+        return $null
+    }
+    return @{
+        Binding = @([string]$obj.hash, [string]$obj.device)
+        Sizes = @{ system_gsi = $sys; userdata_gsi = $ud }
+    }
+}
+
+function Remove-DsuBindingCache {
+    if (Test-Path -LiteralPath $DsuCacheFile -PathType Leaf) {
+        Remove-Item -LiteralPath $DsuCacheFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Confirm-Dsu([string]$Word) {
