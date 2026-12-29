@@ -640,6 +640,12 @@ uart_stop_rx(void)
 static bool receive_byte(uint8_t *byte, uint64_t deadline);
 
 /* The engine's own loopback (TX to RX, RFR to CTS): whether sending and receiving work at all. */
+static uint32_t
+uart_rx_start_cmd(void)
+{
+	return strcmp(darwin_board()->soc, "sm8250") == 0 ? START_RFR : START;
+}
+
 static bool
 uart_loopback(void)
 {
@@ -649,6 +655,8 @@ uart_loopback(void)
 	unsigned got = 0;
 	bool same;
 
+	uart_stop_rx();
+	wr(SE(0x630), uart_rx_start_cmd());
 	wr(SE(0x22c), 3);
 	bt_wait_us(1000);
 	if (transmit(probe, sizeof(probe))) {
@@ -668,7 +676,7 @@ uart_loopback(void)
 		    same ? ", the same" : "");
 	}
 	uart_stop_rx();
-	wr(SE(0x630), START);
+	wr(SE(0x630), uart_rx_start_cmd());
 	return same;
 }
 
@@ -1107,6 +1115,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				if (!bt_en_raise()) {
 					goto failed;
 				}
+				/* Drain any boot-glitch break bytes (0x00/0xff) before EDL_PATCH_GETVER so CTS/RTS succeeds on way 0. */
+				uart_stop_rx();
+				wr(SE(0x630), START_RFR);
 				/* QCA6390 ROM bootloader expects EDL_PATCH_GETVER first (proven on origin/munch hakios.munch_bt.c). */
 				darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
 				answered = transmit(getver, sizeof(getver)) && wait_event(true);
@@ -1143,10 +1154,14 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 			darwin_say("bt-uart: not handed to Darwin (%d)\n", error);
 			goto failed;
 		}
+		board_bt_set_state(2);
 		darwin_say("bt-uart: the controller is Darwin's from here on\n");
+	} else if (mode == 1) {
+		board_bt_set_state(3);
 	}
 	goto done;
  failed:
+	board_bt_set_state(-1);
 	darwin_say("bt-uart: bring-up stopped; powering down\n");
 	bt_cleanup();
  done:
@@ -1177,7 +1192,12 @@ darwin_bt_uart_init(void)
 		darwin_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;
 	}
+	if (mode >= 1) {
+		board_bt_set_state(1);
+	}
 	if (kernel_thread_start(bt_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else if (mode >= 1) {
+		board_bt_set_state(-1);
 	}
 }

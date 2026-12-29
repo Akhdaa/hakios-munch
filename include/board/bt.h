@@ -24,5 +24,7 @@ struct board_bt_controller {
 
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
+void board_bt_set_state(int state);
+int board_bt_get_state(void);
 
 #endif /* _SYS_BOARD_BT_H */

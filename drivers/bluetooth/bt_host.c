@@ -77,6 +77,26 @@ trace_sysctl SYSCTL_HANDLER_ARGS
 	return error;
 }
 SYSCTL_DECL(_kern_darwin);
+
+/*
+ * sysctl kern.darwin.bt_state, shared by bt_uart.c and bt_wcn6750.c: 0 none, 1 bringing up,
+ * 2 handed to Darwin (bluetoothd may open it), 3 identified only (bt=1), -1 failed.
+ */
+static int bt_state;
+SYSCTL_INT(_kern_darwin, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &bt_state, 0,
+    "Bluetooth controller state: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
+
+void
+board_bt_set_state(int state)
+{
+	__atomic_store_n(&bt_state, state, __ATOMIC_RELEASE);
+}
+
+int
+board_bt_get_state(void)
+{
+	return __atomic_load_n(&bt_state, __ATOMIC_ACQUIRE);
+}
 SYSCTL_PROC(_kern_darwin, OID_AUTO, bt_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, trace_sysctl, "I",
     "Bluetooth: the next N packets between bluetoothd and the controller said in the log (advertising reports left out)");
 
