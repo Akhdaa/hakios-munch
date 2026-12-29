@@ -29,7 +29,7 @@
 #include "qcom_cc.h"
 
 static vm_offset_t se, gcc, tlmm, wrapper, enable_read, enable_write;
-static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed;
+static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed, bt_byte_rx;
 static uint32_t rail[8];                /* each supply's RPMh address while a vote of ours for it may be in force */
 static uint32_t saved_rcg[5], saved_pins[5];
 static uint32_t saved_enable_cfg, saved_enable_io;
@@ -362,11 +362,11 @@ clocks_on(void)
 	}
 	rcg_changed = true;
 	if (is_sm8250) {
-		/* 19.2 MHz XO * 48/125 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
-		wr(RCG(8), 48);
-		wr(RCG(12), (~(125u - 48u)) & 0xffff);
-		wr(RCG(16), (~125u) & 0xffff);
-		wr(RCG(4), (saved_rcg[1] & ~0x371fu) | 0x2001);
+		/* P_GPLL0_OUT_EVEN 300 MHz * 384/15625 = 7,372,800 Hz, HID=1, dual-edge MND, HW_CLK_CTRL clear. */
+		wr(RCG(8), 384);
+		wr(RCG(12), (~(15625u - 384u)) & 0xffff);
+		wr(RCG(16), (~15625u) & 0xffff);
+		wr(RCG(4), 1 | (6 << 8) | (2 << 12));
 	} else {
 		/* 300 MHz * 384/15625 = 7,372,800 Hz, HID=1 (undivided), dual-edge MND. */
 		wr(RCG(8), 384);
@@ -435,11 +435,20 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	/* Linux packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
-	wr(SE(0x260), 0x0007b8ee);
-	wr(SE(0x264), 0x000fbeee);
-	wr(SE(0x284), 0x0007b8ee);
-	wr(SE(0x288), 0x000fbeee);
+	bt_byte_rx = false;
+	if (strcmp(darwin_board()->soc, "sm8250") == 0) {
+		/* e404 se_get_packing_config(8, 4, false): LSB-to-MSB 4x8 packing. */
+		wr(SE(0x260), 0x0004380e);
+		wr(SE(0x264), 0x000c3e0e);
+		wr(SE(0x284), 0x0004380e);
+		wr(SE(0x288), 0x000c3e0e);
+	} else {
+		/* Legacy packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
+		wr(SE(0x260), 0x0007b8ee);
+		wr(SE(0x264), 0x000fbeee);
+		wr(SE(0x284), 0x0007b8ee);
+		wr(SE(0x288), 0x000fbeee);
+	}
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), clock_level);
 	wr(SE(0x48), (div << 4) | 1);
@@ -553,6 +562,10 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 			uint32_t status = rd(SE(0x804)), words = status & 0x1ffffff;
 
 			if (words) {
+				if (bt_byte_rx) {
+					*byte = (uint8_t)rd(SE(0x780));
+					return true;
+				}
 				rx_left = 4;
 				if (words == 1 && (status & (1u << 31))) {
 					unsigned valid = (status >> 28) & 7;
@@ -608,13 +621,14 @@ uart_stop_rx(void)
 static bool receive_byte(uint8_t *byte, uint64_t deadline);
 
 /* The engine's own loopback (TX to RX, RFR to CTS): whether sending and receiving work at all. */
-static void
+static bool
 uart_loopback(void)
 {
 	static const uint8_t probe[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
 	uint8_t back[sizeof(probe)];
 	uint64_t deadline;
 	unsigned got = 0;
+	bool same;
 
 	wr(SE(0x22c), 3);
 	bt_wait_us(1000);
@@ -625,11 +639,18 @@ uart_loopback(void)
 		}
 	}
 	wr(SE(0x22c), 0);
+	same = got == sizeof(probe) && !memcmp(back, probe, sizeof(probe));
 	/* (said, and nothing more: the controller may answer whatever the engine's own loop gave back) */
-	darwin_say("bt-uart: loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
-	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "");
+	if (got == sizeof(probe) && !same) {
+		darwin_say("bt-uart: loopback: %u of %u bytes back (got %02x %02x %02x %02x %02x)\n", got,
+		    (unsigned)sizeof(probe), back[0], back[1], back[2], back[3], back[4]);
+	} else {
+		darwin_say("bt-uart: loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
+		    same ? ", the same" : "");
+	}
 	uart_stop_rx();
 	wr(SE(0x630), START);
+	return same;
 }
 
 static uint32_t
@@ -1050,13 +1071,20 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				goto failed;
 			}
 			uart_state("after setup");
-			uart_loopback();
-			if (is_sm8250) {
+			bool loop_ok = uart_loopback();
+			if (is_sm8250 && loop_ok) {
+				/* Byte-wide RX avoids stale timeouts on 7/15/21-byte QCA6390 ROM replies (xiongnemo/hakios-alioth27 4dbafe69). */
+				uart_stop_rx();
+				wr(SE(0x284), 0xf);
+				wr(SE(0x288), 0);
+				bt_byte_rx = true;
+				wr(SE(0x630), START);
+			}
+			darwin_say("bt-uart: sending HCI_Reset\n");
+			answered = transmit(reset, sizeof(reset)) && wait_event(false);
+			if (answered && is_sm8250) {
 				darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
 				answered = transmit(getver, sizeof(getver)) && wait_event(true);
-			} else {
-				darwin_say("bt-uart: sending HCI_Reset\n");
-				answered = transmit(reset, sizeof(reset)) && wait_event(false);
 			}
 			uart_state(answered ? "answered" : "no answer");
 		}
