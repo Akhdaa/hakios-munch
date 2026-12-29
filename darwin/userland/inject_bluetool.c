@@ -97,10 +97,18 @@ booted(const char *script)
 		usleep(100000);
 		state = bt_state();
 	}
-	say("darwin: BlueTool: \"%s\": the kernel's controller is %s (kern.darwin.bt_state %d)\n", script,
-	    state == 2 ? "Darwin's: done" : state == 1 ? "still coming up after a minute" : state == 3 ? "identified only (bt=1)" :
-	    state == -1 ? "powered down after a failed bring-up" : "not there", state);
-	return state == 2 ? 0 : 1;
+	static unsigned fail_logged;
+	if (state == 2 || fail_logged < 5 || (fail_logged % 50) == 0) {
+		say("darwin: BlueTool: \"%s\": the kernel's controller is %s (kern.darwin.bt_state %d)\n", script,
+		    state == 2 ? "Darwin's: done" : state == 1 ? "still coming up after a minute" : state == 3 ? "identified only (bt=1)" :
+		    state == -1 ? "powered down after a failed bring-up" : "not there", state);
+	}
+	if (state != 2) {
+		fail_logged++;
+		usleep(500000);
+		return 1;
+	}
+	return 0;
 }
 
 /*
