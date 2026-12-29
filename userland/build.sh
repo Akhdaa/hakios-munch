@@ -232,7 +232,8 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.at.dylib assistivetouchd${BT_INJECT:-}"}
 if [ -z "$INJECT_SET" ] && is_munch; then
 	INJECT="$INJECT
-/redwood/lib/libhakios.notify.dylib *.app *.appex"
+/redwood/lib/libhakios.notify.dylib *.app *.appex
+/redwood/lib/libhakios.vtfix.dylib *.app"
 fi
 if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 	INJECT="$INJECT
@@ -818,6 +819,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# The notification hooks from Alioth's UI injector and AssistiveTouch's Home fallback.
 		$DYN -fblocks -dynamiclib -install_name /redwood/lib/libhakios.notify.dylib -lobjc \
 			-o obj/libhakios.notify.dylib src/inject_notify.c
+		# Ported from printlndarling/hakios-thyme 54c5dce5: VideoToolbox software fallback for broken YUV codecs.
+		$DYN -Os -Wl,-dead_strip -Wl,-x -dynamiclib -install_name /redwood/lib/libhakios.vtfix.dylib \
+			-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+			-o obj/libhakios.vtfix.dylib src/inject_vtfix.c
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.at.dylib -lobjc \
 			-o obj/libhakios.at.dylib src/inject_at.c
 		if [ -z "$FLASHBOOT" ]; then
@@ -1041,6 +1046,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.motion.dylib ] && cp obj/libhakios.motion.dylib root/lib/
 	[ -f obj/libhakios.notify.dylib ] && cp obj/libhakios.notify.dylib root/lib/
+	[ -f obj/libhakios.vtfix.dylib ] && cp obj/libhakios.vtfix.dylib root/lib/
 	[ -f obj/libhakios.at.dylib ] && cp obj/libhakios.at.dylib root/lib/
 	if [ -z "$FLASHBOOT" ]; then
 		for dylib in libhakios.pb.dylib libhakios.search.dylib libhakios.lsd.dylib; do

@@ -126,6 +126,7 @@ public:
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; HakiosGPU.cpp) */
 	bool                            gpu_written;    /* CPU cache lines may be stale after that submission */
+	uint32_t                        display_readers;/* display threads currently copying this surface (hakios.gpu.cpp) */
 	/* (11-19) its maker's GPU user said only GPUs touch the pixels (the value "HakiosGPUOnly": a CAMetalLayer drawable,
 	 * libhakios.metal): hakios.gpu.cpp's cache pass need not push it on the gpu_push_ms interval (gpu_push_gpuonly=1) */
 	bool                            gpu_only;
@@ -153,6 +154,7 @@ public:
 	{
 		drawn = 0;
 		gpu_written = false;
+		display_readers = 0;
 		gpu_only = false;
 		drawn_moves = 0;
 		scanPhys = 0;
@@ -209,6 +211,8 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+bool            MiniIOSurfaceBeginRead(MiniIOSurface * surface, uint64_t milliseconds);
+void            MiniIOSurfaceEndRead(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 /*
  * Surfaces of this size with 4-byte pixels get their pixels in one of `slots` pieces of `slotBytes` from
@@ -221,6 +225,8 @@ void            MiniIOSurfaceAddScanoutSlot(uint64_t phys);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* The display's own use of a surface (+1 while it is on the panel or about to be, -1 after): what IOSurfaceIsInUse() reads. */
 void            MiniIOSurfaceUse(MiniIOSurface * surface, int delta);
+void            MiniIOSurfaceHoldUse(MiniIOSurface * surface);
+void            MiniIOSurfaceDropUse(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 

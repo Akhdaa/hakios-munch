@@ -1016,6 +1016,18 @@ MiniIOSurfaceUse(MiniIOSurface * s, int delta)
 	IOLockUnlock(gSurfaceLock);
 }
 
+void
+MiniIOSurfaceHoldUse(MiniIOSurface * s)
+{
+	MiniIOSurfaceUse(s, 1);
+}
+
+void
+MiniIOSurfaceDropUse(MiniIOSurface * s)
+{
+	MiniIOSurfaceUse(s, -1);
+}
+
 MiniIOSurface *
 MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 {
