@@ -813,6 +813,7 @@ a file of Apple's (`bsd/kern/`, `osfmk/`, `iokit/`, `pexpert/`) by its path in t
 | `early_boot` | early_boot=0: skip in-kernel root/var/cryptex/vnode/inject early setup |
 | `edgeback` | edgeback=1: enable `/dev/redwood-edgeback` and Edge Back + Quick Ball UI overlays when built with `EDGEBACK=1` (default `0`, OFF) |
 | `passcode` | passcode=1: enable persistent HKS2 keybag, RFC 3394 AES-256 keychain wrapping, and `/defaults/no-effaceable-storage`; pair with `PASSCODE=1` at build time for `keybag_load` (default `0`, OFF) |
+| `var_dsu` | var_dsu=1: strictly opt-in native UFS LUN 0 DSU `/private/var` APFS backing (requires `ufs_write=1`, validated LUN 0 GPT CRC32, and `DARWIN-VAR-INIT0`/`HAKIOS-VAR-INIT0`/`NXSB` magic on `userdata_gsi`/`darwin_var`/`hakios_var`; default `0`, OFF) |
 | `epoch` | epoch=SECONDS: set initial kernel calendar timestamp before launchd starts |
 | `inject_conf` | inject_conf=PATH: override path of DYLD injection table loaded before PID 1 |
 | `root_apfs` | root_apfs=DEV: wait for /dev/DEV and switch root onto that APFS volume before launchd |

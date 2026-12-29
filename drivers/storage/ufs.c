@@ -795,15 +795,30 @@ SYSCTL_QUAD(_kern_darwin, OID_AUTO, ufs_var_flushes, CTLFLAG_RD | CTLFLAG_LOCKED
 SYSCTL_QUAD(_kern_darwin, OID_AUTO, ufs_var_loader_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_loader_writes,
     "writes of the data volume that went through the loader (this kernel's own driver not in)");
 
+/*
+ * Tier 3 opt-in (var_dsu=1 + ufs_write=1): native LUN 0 DSU /private/var APFS backing.
+ * STRICTLY OFF by default: never reads LUN 0 or registers any write window unless both
+ * var_dsu=1 and ufs_write=1 are passed. Ownership magic guard prevents ever touching
+ * Android userdata. Any native write/flush I/O error latches ufs_var_ro_latched to EROFS.
+ */
+#define UFS_DSU_VAR_MAGIC_DARWIN "DARWIN-VAR-INIT0"
+#define UFS_DSU_VAR_MAGIC_HAKIOS "HAKIOS-VAR-INIT0"
+static bool ufs_var_dsu_on;
+static volatile bool ufs_var_ro_latched;
+static uint64_t ufs_var_dsu_bytes;
+
 static bool
 ufs_is_var(dev_t dev)
 {
-	return ufs_ready && ufs_var_part >= 0 && (uint32_t)minor(dev) == UFS_VAR_MINOR;
+	return ufs_ready && (ufs_var_part >= 0 || ufs_var_dsu_on) && (uint32_t)minor(dev) == UFS_VAR_MINOR;
 }
 
 static uint64_t
 ufs_var_bytes(void)
 {
+	if (ufs_var_dsu_on) {
+		return ufs_var_dsu_bytes;
+	}
 	uint64_t total = ufs_part_bytes((uint32_t)ufs_var_part);
 
 	return total > ufs_var_part_off ? total - ufs_var_part_off : 0;
@@ -815,6 +830,24 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 {
 	int error = ENXIO;
 
+	if (ufs_var_ro_latched) {
+		return EROFS;
+	}
+	if (ufs_var_dsu_on) {
+		if (!ufs_var_native || !ufs_native_on || !ufshc_can_write()) {
+			return EROFS;
+		}
+		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
+		if (error != 0) {
+			ufs_var_ro_latched = true;
+			printf("ufs: var_dsu: write error %d at +%llu (%llu B), latching read-only\n",
+			    error, offset, len);
+			return error;
+		}
+		os_atomic_inc(&ufs_var_writes, relaxed);
+		os_atomic_add(&ufs_var_write_bytes, len, relaxed);
+		return 0;
+	}
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
 	}
@@ -835,6 +868,19 @@ ufs_var_flush(void)
 {
 	int error = 0;
 
+	if (ufs_var_dsu_on) {
+		if (!ufs_var_native || !ufs_native_on || !ufshc_can_write()) {
+			return ufs_var_ro_latched ? EROFS : 0;
+		}
+		error = ufshc_flush(ufs_var_lun);
+		if (error != 0) {
+			ufs_var_ro_latched = true;
+			printf("ufs: var_dsu: flush error %d, latching read-only\n", error);
+			return error;
+		}
+		os_atomic_inc(&ufs_var_flushes, relaxed);
+		return 0;
+	}
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_flush(ufs_var_lun);
 	}
@@ -866,7 +912,7 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 		if (ufs_var_native && ufs_native_on) {
 			error = ufshc_read_spin(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len, 2000);
 		}
-		if (error == ENXIO) {
+		if (error == ENXIO && !ufs_var_dsu_on) {
 			error = ufs_read((uint32_t)ufs_var_part, ufs_var_part_off + offset, p, len);
 		}
 		if (error == 0) {
@@ -874,6 +920,9 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 			os_atomic_add(&ufs_var_read_bytes, len, relaxed);
 		}
 		return error;
+	}
+	if (ufs_var_ro_latched) {
+		return EROFS;
 	}
 	if (offset % 4096 == 0 && len % 4096 == 0) {
 		return ufs_var_write_blocks(offset, p, len);
@@ -896,7 +945,7 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 		} else {
 			error = ENXIO;
 		}
-		if (error == ENXIO) {
+		if (error == ENXIO && !ufs_var_dsu_on) {
 			error = ufs_read((uint32_t)ufs_var_part, ufs_var_part_off + first, bounce, span);
 		}
 		if (error == 0) {
@@ -2290,6 +2339,87 @@ ufs_publish_nodes(void)
 	return made;
 }
 
+
+static void
+ufs_dsu_var_setup(void)
+{
+	uint32_t dsu_on = 0, wr_on = 0;
+	int found = -1;
+	uint8_t *blk0;
+	uint64_t first, blocks;
+	bool magic_ok;
+
+	if (!PE_parse_boot_argn("var_dsu", &dsu_on, sizeof(dsu_on)) || dsu_on == 0) {
+		return;
+	}
+	if (!PE_parse_boot_argn("ufs_write", &wr_on, sizeof(wr_on)) || wr_on == 0) {
+		printf("ufs: var_dsu=1 requires explicit ufs_write=1: refusing\n");
+		return;
+	}
+	if (ufs_write_part >= 0 || ufs_var_part >= 0 || ufs_var_dsu_on) {
+		return;
+	}
+	if (!ufs_native_on) {
+		printf("ufs: var_dsu=1 requires native UFS driver (ufs_native_on): refusing\n");
+		return;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		const struct ufs_part_desc *pd = &ufs_parts_tbl[i];
+		if (ufs_lun[i] != 0 || pd->block_size != 4096 || pd->blocks < 4096 || (ufs_lun_offset[i] % 4096) != 0) {
+			continue;
+		}
+		if (strcmp(pd->name, "userdata_gsi") == 0 ||
+		    strcmp(pd->name, "darwin_var") == 0 ||
+		    strcmp(pd->name, "hakios_var") == 0) {
+			found = (int)i;
+			break;
+		}
+	}
+	if (found < 0) {
+		printf("ufs: var_dsu=1: no LUN 0 userdata_gsi/darwin_var/hakios_var partition in validated GPT: refusing\n");
+		return;
+	}
+	blk0 = kalloc_data(4096, Z_WAITOK);
+	if (blk0 == NULL) {
+		return;
+	}
+	if (ufshc_read(0, ufs_lun_offset[found], blk0, 4096) != 0) {
+		printf("ufs: var_dsu=1: failed to read block 0 of %s: refusing\n", ufs_parts_tbl[found].name);
+		kfree_data(blk0, 4096);
+		return;
+	}
+	magic_ok = memcmp(blk0, UFS_DSU_VAR_MAGIC_DARWIN, 16) == 0 ||
+	           memcmp(blk0, UFS_DSU_VAR_MAGIC_HAKIOS, 16) == 0 ||
+	           memcmp(blk0 + 32, "NXSB", 4) == 0;
+	kfree_data(blk0, 4096);
+	if (!magic_ok) {
+		printf("ufs: var_dsu=1: %s block 0 failed ownership magic guard (not DARWIN-VAR-INIT0/HAKIOS-VAR-INIT0/NXSB): refusing\n",
+		    ufs_parts_tbl[found].name);
+		return;
+	}
+	first = ufs_lun_offset[found] / 4096;
+	blocks = ufs_parts_tbl[found].blocks;
+	/* Publish devfs nodes BEFORE sealing write window (fail-closed on publish error). */
+	if (devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var") == NULL ||
+	    devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var") == NULL) {
+		printf("ufs: var_dsu=1: failed to publish /dev/ufs_darwin_var: refusing writes\n");
+		return;
+	}
+	if (ufshc_set_write_window(0, first, first + blocks) != 0) {
+		printf("ufs: var_dsu=1: failed to seal native LUN 0 write window [%llu..%llu): refusing\n",
+		    first, first + blocks);
+		ufs_var_ro_latched = true;
+		return;
+	}
+	ufs_var_lun = 0;
+	ufs_var_lba = first;
+	ufs_var_dsu_bytes = blocks * 4096;
+	ufs_var_native = true;
+	ufs_var_dsu_on = true;
+	printf("ufs: /dev/ufs_darwin_var: LUN 0 DSU %s [%llu..%llu] (%llu MB), native write window sealed\n",
+	    ufs_parts_tbl[found].name, first, first + blocks - 1, ufs_var_dsu_bytes >> 20);
+}
+
 static bool
 ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 {
@@ -2393,6 +2523,7 @@ ufs_init_standalone(uint64_t hc_pa, uint32_t hc_irq)
 			}
 		}
 	}
+	ufs_dsu_var_setup();
 	if (PE_parse_boot_argn("ufs_check", &check, sizeof(check)) && check == 2) {
 		ufs_check((void *)1, THREAD_AWAKENED);
 		darwin_ufs_report("after the check");
@@ -2639,6 +2770,8 @@ darwin_ufs_init(void)
 		    UFS_VAR_FIRST, (uint64_t)ufs_parts_tbl[ufs_write_part].blocks - 1, ufs_var_bytes() >> 20,
 		    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
 	}
+
+	ufs_dsu_var_setup();
 
 	if (PE_parse_boot_argn("ufs_bench", &check, sizeof(check)) && check != 0) {
 		/* right here, in bsd_init's thread, and then back to the loader: nothing else is wanted */
