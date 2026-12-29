@@ -176,7 +176,10 @@ select_ram_commcenter_jobs(int passcode)
 	value = boot_arg("baseband");
 	if (value == NULL || strcmp(value, "1") != 0) return;
 	value = boot_arg("var_store");
-	if ((value != NULL && strcmp(value, "0") != 0) || boot_arg("var_hfs") != NULL) return;
+	if (value != NULL && strcmp(value, "0") != 0) return;
+	/* A kept volume is allowed only for the DSU keep-data boot. */
+	const char *dsu = boot_arg("dsu_data");
+	if (boot_arg("var_hfs") != NULL && (dsu == NULL || strcmp(dsu, "1") != 0)) return;
 
 	struct stat st;
 	char source[256];
