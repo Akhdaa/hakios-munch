@@ -13,7 +13,7 @@ echo.
 echo  iOS 16.5 on the POCO F4 (munch)
 echo.
 echo    1  Boot iOS in RAM (default; nothing is written to the phone)
-echo    2  Boot iOS from the phone's DSU (faster; auto keep-data if installed with data)
+echo    2  Boot iOS from the phone's DSU (start from Android; auto keep-data if installed with data)
 echo    3  DSU: status
 echo    4  DSU: install (Magisk root, Android running; asks INSTALL)
 echo    5  DSU: update it with this package's system image (asks UPDATE)
