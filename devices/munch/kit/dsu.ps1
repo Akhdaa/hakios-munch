@@ -117,7 +117,7 @@ try {
     $state = Get-DsuStatus
     switch ($Command) {
         'status' {
-            if ($state.Normal) { Write-Host 'No DSU is installed.'; break }
+            if ($state.Normal) { Remove-DsuBindingCache; Write-Host 'No DSU is installed.'; break }
             if ($state.Running) { Write-Host 'Android is running a DSU. Reboot into regular Android before using the kit.'; break }
             if ($state.Enabled) { Write-Host 'DSU is enabled for an Android boot. Disable it before rebooting.' }
             Assert-DsuInstalled $state -AllowEnabled
@@ -148,10 +148,33 @@ try {
             Confirm-Dsu 'REMOVE'
             Assert-DsuInstalled (Get-DsuStatus) -AllowEnabled
             if (Compare-Object $binding (Get-DsuBinding)) { throw 'DSU map changed; remove stopped.' }
-            $null = Invoke-DsuAndroid 'gsi_tool wipe' 300
+            $wipeWarn = $false
+            try {
+                $null = Invoke-DsuAndroid 'gsi_tool wipe' 300
+            } catch {
+                $wipeErr = $_
+                # Decrypted ROMs (e.g. with gsid-fix-magisk) have no /metadata/vold/metadata_encryption;
+                # gsid deletes both DSU images and lp_metadata, then exits 70 (EX_SOFTWARE) trying to
+                # clean metadata_encryption_dir. Accept the wipe when gsi_tool status is already normal
+                # and no system_gsi/userdata_gsi files remain under /data/gsi/dsu.
+                $after = $null
+                try { $after = Get-DsuStatus } catch { }
+                $leftover = ''
+                if ($after -and $after.Normal) {
+                    try {
+                        $leftover = Invoke-DsuAndroid 'for d in /data/gsi/dsu/dsu /data/gsi/dsu; do for n in system_gsi userdata_gsi; do for f in "$d/$n.img" "$d/$n.img".*; do if [ -e "$f" ]; then echo "$f"; fi; done; done; done' 30
+                    } catch { $leftover = 'check-failed' }
+                }
+                if (!$after -or !$after.Normal -or $leftover) { throw $wipeErr }
+                $wipeWarn = $true
+            }
             if (!(Get-DsuStatus).Normal) { throw 'Check Android DSU status before rebooting.' }
             Remove-DsuBindingCache
-            Write-Host 'DSU removed.'
+            if ($wipeWarn) {
+                Write-Host 'DSU removed (gsid returned a post-wipe metadata cleanup error on this ROM, but gsi_tool status is normal and both DSU images are gone).'
+            } else {
+                Write-Host 'DSU removed.'
+            }
         }
         'reset-data' {
             Assert-DsuInstalled $state
