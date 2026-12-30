@@ -195,10 +195,10 @@ ring_free(void)
 		(void)msleep(&darwin_readers, &darwin_lock, PZERO, "darwin-camera-readers", NULL);
 	}
 	lck_mtx_unlock(&darwin_lock);
-	if (ring != 0) {
+	if (ring != 0 && ring != camera_ring_pool) {
 		kmem_free(kernel_map, ring, ring_bytes);
-		ring = 0;
 	}
+	ring = 0;
 	camera_frames = 0;
 	camera_frames_bytes = 0;
 }
@@ -209,16 +209,15 @@ ring_alloc(uint32_t frame_bytes)
 	ring_frame_bytes = frame_bytes;
 	ring_place_bytes = round_page(frame_bytes) + PLACE_SPARE;
 	ring_bytes = RING * ring_place_bytes;
-	/* Use KMA_NOPAGEWAIT so opening Camera under RAM-only memory pressure fails cleanly instead of wedging vm_pageout. */
-	kern_return_t kr = kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-	if (kr != KERN_SUCCESS) {
-		delay_for_interval(50, NSEC_PER_MSEC);
-		kr = kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-	}
-	if (kr != KERN_SUCCESS) {
-		say("camera: no memory for %u frames (%llu KB, kr=%d)\n", RING, ring_bytes >> 10, (int)kr);
-		ring = 0;
-		return false;
+	if (camera_ring_pool != 0 && ring_bytes <= camera_ring_pool_bytes) {
+		ring = camera_ring_pool;
+	} else {
+		kern_return_t kr = kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+		if (kr != KERN_SUCCESS) {
+			say("camera: no memory for %u frames (%llu KB, kr=%d)\n", RING, ring_bytes >> 10, (int)kr);
+			ring = 0;
+			return false;
+		}
 	}
 	darwin_cache_flush(ring, ring + ring_bytes);
 	camera_frames = ring;                  /* (what smmu_up() maps) */
@@ -1116,6 +1115,8 @@ camera_serve_darwin(void)
 		say("camera: /dev/darwin-camera: no frames in this run\n");
 		return;
 	}
+	unsigned start_fails = 0;
+
 	while (!camera_broken) {
 		lck_mtx_lock(&darwin_lock);
 		while (!camera_broken && !(darwin_open && darwin_wanted) && darwin_switch_to == 0) {
@@ -1155,7 +1156,7 @@ camera_serve_darwin(void)
 		} else if (!darwin_session()) {
 			/*
 			 * It did not start, with no fault, and everything is down again: back to the sensor and mode that
-			 * last started, if that was another. Else (the first session, or that one itself) given up as before.
+			 * last started, if that was another. Allow brief transient retries before permanently faulting.
 			 */
 			unsigned was_sensor = camera_hw_index;
 			uint32_t was_mode = darwin_mode_n;
@@ -1164,11 +1165,19 @@ camera_serve_darwin(void)
 				say("camera: sensor %u, mode %u did not start: back to sensor %u, mode %u\n", was_sensor, was_mode,
 				    darwin_started_sensor, darwin_started_mode);
 				if (darwin_select(darwin_started_sensor, darwin_started_mode)) {
+					start_fails = 0;
 					continue;
 				}
 			}
+			if (++start_fails < 3) {
+				say("camera: start failed (%u/3), waiting before retry\n", start_fails);
+				wait_ms(250);
+				continue;
+			}
 			camera_give_up("the camera did not start");
 			break;
+		} else {
+			start_fails = 0;
 		}
 	}
 	say("camera: /dev/darwin-camera: no more frames in this run\n");

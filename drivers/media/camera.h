@@ -169,6 +169,8 @@ extern vm_offset_t camera_frames;               /* the memory the IFE writes: a 
 extern uint64_t camera_frames_bytes;
 extern vm_offset_t camera_keep;                 /* memory in one piece, taken at boot */
 extern uint64_t camera_keep_bytes;
+extern vm_offset_t camera_ring_pool;            /* persistent SM8250 cam=5 ring buffer, pre-allocated at boot */
+extern uint64_t camera_ring_pool_bytes;
 bool camera_frames_alloc(uint32_t width, uint32_t height, uint32_t stride, uint32_t source);
 bool camera_smmu_up(void);
 bool camera_smmu_faults(void);                  /* true: none */

@@ -1902,7 +1902,9 @@ stream_begin(CMBaseObjectRef o, bool graph)
 			say("stream: the kernel's camera has had a fault: no frames for the rest of the run");
 		}
 		pthread_mutex_unlock(&run_lock);
-		return ERR_NOT_AVAILABLE;
+		/* Returning ERR_NOT_AVAILABLE on graph start drives iOS 27 Camera.app into a tight rebuild loop
+		 * allocating IOSurfaces until Jetsam kills backboardd/SpringBoard; keep the stream idle instead. */
+		return graph ? 0 : ERR_NOT_AVAILABLE;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
 	for (int i = 0; i < 2; i++) {

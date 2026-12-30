@@ -421,7 +421,8 @@ darwin_camera_init(void)
 		 * or two frames of cam=3 and cam=4 up to 12 MB each), taken now, while the system's memory still
 		 * is in large pieces.
 		 */
-		uint32_t keep_mb = 24;
+		/* On SM8250 live cam=5, skip the unused 24 MB host-capture buffer unless cam_keep_mb= is explicit. */
+		uint32_t keep_mb = camera_munch_live ? 0 : 24;
 
 		(void)PE_parse_boot_argn("cam_keep_mb", &keep_mb, sizeof(keep_mb));
 		camera_keep_bytes = (uint64_t)(keep_mb > 64 ? 64 : keep_mb) << 20;
@@ -431,6 +432,19 @@ darwin_camera_init(void)
 			printf("camera: no memory in one piece for a picture for the host (%u MB)\n", keep_mb);
 			camera_keep = 0;
 			camera_keep_bytes = 0;
+		}
+	}
+	if (camera_munch_live) {
+		/* Pre-allocate one 47 MB non-contiguous capture ring at boot (covers OV64B40 4624x2608, IMX582 4000x3000,
+		 * and IMX596 2592x1952) so runtime Camera opens never fail or stall vm_pageout under RAM-disk pressure. */
+		uint64_t pool_bytes = 47ull << 20;
+		if (kmem_alloc(kernel_map, &camera_ring_pool, pool_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+			camera_ring_pool_bytes = pool_bytes;
+		} else {
+			printf("camera: no early memory for persistent %llu MB ring pool\n", pool_bytes >> 20);
+			camera_ring_pool = 0;
+			camera_ring_pool_bytes = 0;
 		}
 	}
 	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
@@ -460,6 +474,8 @@ darwin_camera_quiesce(void)
 
 bool camera_munch_live;
 bool camera_munch_imx582;
+vm_offset_t camera_ring_pool;
+uint64_t camera_ring_pool_bytes;
 
 #include "camera_munch.inc"
 

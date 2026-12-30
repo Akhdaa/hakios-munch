@@ -298,7 +298,7 @@ bus_give_back(struct bus *b)
 	mc_wr(GPIO_IO(b->scl), b->io[1] & 2);
 	mc_wr(GPIO_CFG(b->sda), b->cfg[0]);
 	mc_wr(GPIO_CFG(b->scl), b->cfg[1]);
-	if (b == &pmic_bus) {
+	if (b == &pmic_bus && !camera_leaving) {
 		darwin_sm8250_pmic_i2c_unlock();
 	}
 }
@@ -306,7 +306,7 @@ bus_give_back(struct bus *b)
 static bool
 bus_take(struct bus *b)
 {
-	if (b == &pmic_bus) {
+	if (b == &pmic_bus && !camera_leaving) {
 		darwin_sm8250_pmic_i2c_lock();
 	}
 	b->cfg[0] = mc_rd(GPIO_CFG(b->sda));
@@ -1448,14 +1448,26 @@ smmu_up(void)
 		lck_mtx_unlock(&darwin_smmu_lock);
 		return false;
 	}
+	static uint32_t page_tables_cap;
 	page_table_pages = 2 + thirds;
-	if (kmem_alloc(kernel_map, &page_tables, page_table_pages * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-	    KERN_SUCCESS) {
-		lck_mtx_unlock(&darwin_smmu_lock);
-		smmu_matches = 0;
+	if (page_tables != 0 && page_table_pages > page_tables_cap) {
+		kmem_free(kernel_map, page_tables, (vm_size_t)page_tables_cap * 4096);
 		page_tables = 0;
-		say("camera: munch: no memory for page tables\n");
-		return false;
+		page_tables_cap = 0;
+	}
+	if (page_tables == 0) {
+		uint32_t alloc_pages = page_table_pages < 32 ? 32 : page_table_pages;
+		if (kmem_alloc(kernel_map, &page_tables, (vm_size_t)alloc_pages * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			lck_mtx_unlock(&darwin_smmu_lock);
+			smmu_matches = 0;
+			page_tables = 0;
+			say("camera: munch: no memory for page tables\n");
+			return false;
+		}
+		page_tables_cap = alloc_pages;
+	} else {
+		bzero((void *)page_tables, (size_t)page_table_pages * 4096);
 	}
 	root = (uint64_t *)page_tables;
 	second = (uint64_t *)(page_tables + 4096);
@@ -2191,10 +2203,8 @@ wide_stream_stop(struct bus *bus)
 	smmu_down();
 	titan_clocks_down();
 	pll0_down();
-	if (page_tables != 0 && !leaving) {
-		kmem_free(kernel_map, page_tables, page_table_pages * 4096);
-		page_tables = 0;
-	}
+	/* Keep the 128 KB SMMU page-table pool allocated across sessions so reopening Camera needs zero kmem_alloc. */
+	page_table_pages = 0;
 }
 
 static void
