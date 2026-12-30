@@ -454,14 +454,16 @@ static NSString *hook_ak_absinthe_sig_req(id self, SEL cmd, NSURLRequest *req) {
 }
 
 static void hook_ak_absinthe_sig_req_comp(id self, SEL cmd, NSURLRequest *req, void (^completion)(NSString *, NSError *)) {
-    (void)self; (void)cmd;
+    (void)cmd;
     if (!completion) return;
+    id keptSelf = self;
     void (^cb)(NSString *, NSError *) = [completion copy];
     NSData *bodyCopy = ([req isKindOfClass:NSURLRequest.class] && req.HTTPBody) ? [req.HTTPBody copy] : [NSData data];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSData *sig = ak_fetch_nac_sig(bodyCopy);
             cb(sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+            (void)keptSelf;
         }
     });
 }

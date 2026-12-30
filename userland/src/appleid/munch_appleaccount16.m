@@ -59,9 +59,12 @@ static void data_completion(id self,SEL cmd,void(^completion)(id,NSError *)){
 static void request_completion(id self,SEL cmd,id request,void(^completion)(id,NSError *)){(void)request;data_completion(self,cmd,completion);}
 static void fetch_completion(id self,SEL cmd,BOOL provision,void(^completion)(id,NSError *)){(void)provision;data_completion(self,cmd,completion);}
 static void provision_completion(id self,SEL cmd,void(^completion)(BOOL,NSError *)){
-    (void)self;(void)cmd;
+    (void)cmd;
+    if(!completion)return;
+    id keptSelf=self;
+    void(^cb)(BOOL,NSError *)=[completion copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{
-        NSError *error=nil;BOOL ok=local_headers(&error)!=nil;completion(ok,error);
+        NSError *error=nil;BOOL ok=local_headers(&error)!=nil;cb(ok,error);(void)keptSelf;
     }});
 }
 static void sync_completion(id self,SEL cmd,id sim,void(^completion)(BOOL,NSError *)){(void)sim;provision_completion(self,cmd,completion);}
@@ -277,6 +280,7 @@ static void (*original_absinthe_sign)(id, SEL, NSData *, void (^)(NSData *, NSEr
 static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
     nabu_nac_conf_t conf;
     if (nabu_read_nac_conf(&conf) && completion && [data isKindOfClass:NSData.class] && data.length > 0) {
+        id keptSelf = self;
         void (^cb)(NSData *, NSError *) = [completion copy];
         NSData *bodyCopy = [data copy];
         nabu_nac_conf_t confCopy = conf;
@@ -285,10 +289,12 @@ static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion
             os_log(OS_LOG_DEFAULT, "NABU AA16 nac-bridge ok=%{public}d in=%{public}lu out=%{public}lu",
                    sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
             cb(sig, nil);
+            (void)keptSelf;
         });
         return;
     }
     if (completion && [data isKindOfClass:NSData.class] && data.length > 0 && munch_nacd_available()) {
+        id keptSelf = self;
         void (^cb)(NSData *, NSError *) = [completion copy];
         NSData *bodyCopy = [data copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -296,6 +302,7 @@ static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion
             os_log(OS_LOG_DEFAULT, "NABU AA16 munch-nacd ok=%{public}d in=%{public}lu out=%{public}lu",
                    sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
             cb(sig, nil);
+            (void)keptSelf;
         });
         return;
     }
@@ -314,7 +321,10 @@ static void absinthe_headers(id self,SEL cmd,id data,void(^completion)(id,NSErro
         return;
     }
     os_log(OS_LOG_DEFAULT,"NABU AA16 hardware-signing omitted=1");
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{completion(nil,nil);});
+    if(!completion)return;
+    id keptSelf=self;
+    void(^cb)(id,NSError *)=[completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{cb(nil,nil);(void)keptSelf;});
 }
 
 /* Ported from SunuWijaya/hakios-xiaomi-munch 8ee511be and 7561c780:
@@ -344,8 +354,9 @@ static NSData *munch_nac_sign_any(NSData *bodyCopy) {
 }
 
 static void absinthe_headers_flow(id self, SEL cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *)) {
-    (void)self; (void)cmd; (void)flowID;
+    (void)cmd; (void)flowID;
     if (!completion) return;
+    id keptSelf = self;
     void (^cb)(NSDictionary *, NSError *) = [completion copy];
     NSData *bodyCopy = [data isKindOfClass:NSData.class] ? [data copy] : [NSData data];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -355,12 +366,13 @@ static void absinthe_headers_flow(id self, SEL cmd, id data, id flowID, void (^c
             os_log(OS_LOG_DEFAULT, "NABU AA16 hdrflow ok=%{public}d in=%{public}lu out=%{public}lu",
                    b64 != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
             cb(b64 ? @{@"X-MMe-Nas-Qualify": b64} : nil, nil);
+            (void)keptSelf;
         }
     });
 }
 
 static void absinthe_headers_request(id self, SEL cmd, id arg, void (^completion)(id, NSError *)) {
-    (void)self; (void)cmd;
+    (void)cmd;
     NSData *body = [NSData data];
     if ([arg isKindOfClass:NSURLRequest.class]) {
         NSURLRequest *req = (NSURLRequest *)arg;
@@ -369,6 +381,7 @@ static void absinthe_headers_request(id self, SEL cmd, id arg, void (^completion
         body = [(NSData *)arg copy];
     }
     if (!completion) return;
+    id keptSelf = self;
     void (^cb)(id, NSError *) = [completion copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
@@ -377,6 +390,7 @@ static void absinthe_headers_request(id self, SEL cmd, id arg, void (^completion
             os_log(OS_LOG_DEFAULT, "NABU AA16 hdrreq ok=%{public}d in=%{public}lu out=%{public}lu",
                    b64 != nil, (unsigned long)body.length, (unsigned long)sig.length);
             cb(b64 ? @{@"X-MMe-Nas-Qualify": b64} : nil, nil);
+            (void)keptSelf;
         }
     });
 }
@@ -416,14 +430,16 @@ static NSString *ak_absinthe_sig_req(id self, SEL cmd, NSURLRequest *request) {
 }
 
 static void ak_absinthe_sig_req_comp(id self, SEL cmd, NSURLRequest *request, void (^completion)(NSString *, NSError *)) {
-    (void)self; (void)cmd;
+    (void)cmd;
     if (!completion) return;
+    id keptSelf = self;
     void (^cb)(NSString *, NSError *) = [completion copy];
     NSData *bodyCopy = ([request isKindOfClass:NSURLRequest.class] && request.HTTPBody) ? [request.HTTPBody copy] : [NSData data];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             NSData *sig = munch_nac_sign_any(bodyCopy);
             cb(sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+            (void)keptSelf;
         }
     });
 }
@@ -1305,7 +1321,7 @@ int nabu_appleaccount16_install(void){
 #ifndef NABU_AA_TEST
     nabu_install_signout_hooks();
 #endif
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=23 proc=%{public}s",installed,getprogname());return installed;
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=24 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){
