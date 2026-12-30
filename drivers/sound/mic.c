@@ -1088,34 +1088,40 @@ datapath_on(void)
 	return true;
 }
 
-/* "MIC BIAS1" (wcd938x_micbias_control(MICB_ENABLE)), then ADC1's request (wcd938x_enable_req()) in "low power" mode */
+static uint32_t mic_dec = 1;            /* boot-arg mic_dec=0|1: TX decimator (0 on SM8250 main-mic; 1 otherwise) */
+
+/* "MIC BIAS1" (wcd938x_micbias_control(MICB_ENABLE)), then ADC1's request (wcd938x_enable_req()): NORMAL mode on
+ * SM8250 decimator 0 (mic_dec=0, gain 20, 0x03), "low power" mode (0x05) otherwise */
 static bool
 adc1_on(void)
 {
+	const uint8_t adc1_gain = mic_dec == 0 ? 20 : (mic_is_sm8250() ? 12 : 6);
+	const uint8_t adc1_mode = mic_dec == 0 ? 0x03 : 0x05;
+
 	return codec_bits(WCD_CDC_DIG_CLK_CTL, 0xf0, 0xf0) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       /* "ADC1 Volume" 12 on SM8250 for SNR before iOS AGC (origin/munch ddee75f5); 6 otherwise */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, mic_is_sm8250() ? 12 : 6) &&
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, adc1_gain) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
-	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, 0x05) &&
+	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, adc1_mode) &&
 	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10) && codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00);
 }
 
-/* ---- the TX macro's decimator 1 ------------------------------------------------------------------------- */
+/* ---- the TX macro's decimator (0 on SM8250 main-mic, 1 otherwise; boot-arg mic_dec=0|1) ----------------- */
 
 #define TX_TOP_CSR_SWR_CTRL             0x088
 #define TX_SWR_MIC0_CTL                 0x0d0
 #define TX_SWR_MIC1_CTL                 0x0d4
 #define TX_SWR_MIC2_CTL                 0x0c0
-#define TX_ADC_MUX1_CFG0                0x108
-#define TX_ADC_MUX1_CFG1                0x10c
-#define TX1_PATH_CTL                    0x480
-#define TX1_PATH_CFG0                   0x484
-#define TX1_VOL_CTL                     0x48c
-#define TX1_PATH_SEC2                   0x498
+#define TX_ADC_MUX1_CFG0                (0x100u + 8u * mic_dec)
+#define TX_ADC_MUX1_CFG1                (0x104u + 8u * mic_dec)
+#define TX1_PATH_CTL                    (0x400u + 0x80u * mic_dec)
+#define TX1_PATH_CFG0                   (0x404u + 0x80u * mic_dec)
+#define TX1_VOL_CTL                     (0x40cu + 0x80u * mic_dec)
+#define TX1_PATH_SEC2                   (0x418u + 0x80u * mic_dec)
+#define TX1_PATH_SEC7                   (0x42cu + 0x80u * mic_dec)
 
 #define VA_CORE_ID_0                    0x0c0
 #define VA_CORE_ID_1                    0x0c4
@@ -1123,20 +1129,17 @@ adc1_on(void)
 #define VA_SWR_MIC_CTL1                 0x0d4
 #define VA_SWR_MIC_CTL2                 0x0d8
 
-static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
+static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
 static bool dec_taken, va_mic_taken;
 static unsigned bolero_version;         /* 20 or 21: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
 
 /*
- * (CFG0 and SEC2 among them: a recording that ends before the filter has settled leaves it at 150 Hz,
- * which the next would otherwise find and keep as the decimator's own)
+ * (CFG0, SEC2, and SEC7 among them: a recording that ends before the filter has settled leaves it at 150 Hz,
+ * which the next would otherwise find and keep as the decimator's own; filled by dec1_on() for mic_dec)
  */
-static const uint32_t dec_regs[] = {
-	TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
-	TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CFG0, TX1_PATH_SEC2, TX1_PATH_CTL,
-};
-static uint32_t found_dec[sizeof(dec_regs) / sizeof(dec_regs[0])], found_va_mic[3];
+static uint32_t dec_regs[13];
+static uint32_t found_dec[13], found_va_mic[3];
 
 /*
  * Which bolero this is: its core ID, as bolero_soc_codec_probe() reads it (01 0F: 2.0, 02 0E: 2.1),
@@ -1171,13 +1174,20 @@ bolero_look(void)
 static bool
 dec1_on(void)
 {
+	const uint32_t regs[13] = {
+		TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
+		TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CTL, TX1_PATH_SEC7, TX1_PATH_CFG0, TX1_PATH_SEC2,
+	};
 	uint32_t cfg0;
 
+	memcpy(dec_regs, regs, sizeof(dec_regs));
 	for (size_t i = 0; i < sizeof(dec_regs) / sizeof(dec_regs[0]); i++) {
 		found_dec[i] = get(&tx_macro, "(as found)", dec_regs[i]);
 	}
 	dec_taken = true;
-	if (!put_bits(&tx_macro, "TX1_TX_PATH_CFG0: an analog mic", TX1_PATH_CFG0, 0x80, 0x00) ||
+	/* SM8250 decimator 0: tx_macro_component_probe() sets TX0_TX_PATH_SEC7 [5:0] to 0xa (origin/munch 3d70c34d) */
+	if ((mic_dec == 0 && !put_bits(&tx_macro, "TX0_TX_PATH_SEC7: 0xa (tx_macro_component_probe())", TX1_PATH_SEC7, 0x3f, 0x0a)) ||
+	    !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: an analog mic", TX1_PATH_CFG0, 0x80, 0x00) ||
 	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX1_CFG0: SWR_MIC0" : "ADC_MUX1_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX1_CFG0,
 	    0x0f, smic_input & 0x0f) ||
 	    !put_bits(&tx_macro, "ADC_MUX1_CFG1: SWR_MIC", TX_ADC_MUX1_CFG1, 0x03, 0x01) ||
@@ -1460,17 +1470,18 @@ dsp_path_on(void)
 	           NULL);
 }
 
-/* the codec DMA port: TX_CDC_DMA_TX_3, one channel of 16 bits at 48 kHz from decimator 1 */
+/* the codec DMA port: TX_CDC_DMA_TX_3, one channel of 16 bits at 48 kHz from decimator mic_dec */
 static bool
 dsp_port_on(void)
 {
 	struct {
 		uint32_t version, rate;
 		uint16_t bits, format, channels, mask;
-	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, 1u << 1 };
+	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, (uint16_t)(1u << mic_dec) };
 	uint16_t start[2] = { MIC_PORT, 0 };
 
 	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config),
+	    mic_dec == 0 ? "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 0" :
 	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 1")) {
 		return false;
 	}
@@ -1935,6 +1946,10 @@ darwin_mic_dsp_up(void)
 		return;
 	}
 	blocks_from_board();
+	mic_dec = mic_is_sm8250() ? 0 : 1;
+	if (PE_parse_boot_argn("mic_dec", &mic_dec, sizeof(mic_dec)) && mic_dec > 1) {
+		mic_dec = 1;
+	}
 	level = level > 4 ? 4 : level;
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
