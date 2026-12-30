@@ -39,7 +39,7 @@ needed. Then assembly
 
 Then run `start.bat` in `ios-munch/` with the phone in Android or fastboot and press Enter: it boots iOS in RAM (with
 Sileo in the package it asks first whether to boot with it). Its menu also boots with the system image from Android's
-DSU slot and installs, updates or removes that DSU (Magisk root; see `DSU.md`), fetches the phone's whole console log
+DSU slot and installs, updates or removes that DSU (Magisk root; see `DSU.md`; on decrypted Android ROMs with unencrypted `/data`, install the [gsid-fix-magisk](https://github.com/stelios333/gsid-fix-magisk/releases) Magisk/KernelSU module first so Android's `gsid` can allocate the DSU images), fetches the phone's whole console log
 over Wi-Fi (`fetch-phone-log.bat`) and opens `settings.txt` (`settings.bat`): boot arguments added at every start. A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi MAC address, serial number
 and app session token blanked out. The five-finger hold that ended a test run is off (`touch_exit=1` turns it on).
 

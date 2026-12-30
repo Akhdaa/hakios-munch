@@ -155,6 +155,9 @@ bootloader and USB debugging enabled. Full details: [devices/munch/kit/README.md
    - **Menu 2:** boot from Android DSU (auto-enables keep-data when installed with a data area; supports fastboot cold
      boot once `dsu-binding.json` is cached).
    - **Menus 3–6:** DSU status, install, update (run once from Android after rebuilding a newer kit), and remove.
+     On decrypted Android ROMs (unencrypted `/data`), install the
+     [gsid-fix-magisk](https://github.com/stelios333/gsid-fix-magisk/releases) Magisk/KernelSU module first so Android's
+     `gsid` allows DSU installation.
    - **Menus 7–9:** fetch console logs (`logsave_rotate=4` default), edit `settings.txt`, or reset local `identity.json`.
 3. To return to Android, hold the side button for two seconds, slide to power off, and start the phone again.
 
