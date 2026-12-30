@@ -7302,9 +7302,9 @@ alioth_metal_plugin_strict_once(void)
 	layout.metal_index = ~0u;      /* the application binds it where it likes */
 	layout.alignment = 8;
 	layout.member_count = (unsigned)count;
-	layout.encoded_length = 8 * (unsigned)count;
 
 	uint64_t seen = 0;
+	NSUInteger max_index = 0;
 	for (NSUInteger i = 0; i < count; i++) {
 		MTLArgumentDescriptor *d = [arguments objectAtIndex:i];
 		NSUInteger index = [d index];
@@ -7331,15 +7331,20 @@ alioth_metal_plugin_strict_once(void)
 			         (unsigned long)index, (unsigned long)array);
 			return nil;
 		}
-		if (index >= count || (seen & (1ull << index)) != 0) {
-			rw_print("this argument encoder has %lu members and one of "
-			         "them is index %lu: Metal's encodedLength is over the highest "
-			         "index, so this driver will not answer a length for indices "
-			         "with a gap or a repeat in them\n", (unsigned long)count,
+		if (index >= RWA_MAX_ARGBUF_MEMBERS) {
+			rw_print("member index %lu of this argument encoder exceeds the %u-slot limit\n",
+			         (unsigned long)index, RWA_MAX_ARGBUF_MEMBERS);
+			return nil;
+		}
+		if ((seen & (1ull << index)) != 0) {
+			rw_print("this argument encoder declares duplicate index %lu\n",
 			         (unsigned long)index);
 			return nil;
 		}
 		seen |= 1ull << index;
+		if (index > max_index) {
+			max_index = index;
+		}
 		layout.members[i].id = (unsigned)index;
 		layout.members[i].kind = kind;
 		/* The flat index is the SHADER's to allocate, and there is no shader here:
@@ -7347,6 +7352,7 @@ alioth_metal_plugin_strict_once(void)
 		 * is named by (set, id) exactly as the application named it. */
 		layout.members[i].index = ~0u;
 	}
+	layout.encoded_length = 8 * (unsigned)(max_index + 1);
 	return [[AliothMetalArgumentEncoder alloc] initWithAliothDevice:self layout:&layout
 							      fromModule:NO];
 }
@@ -18600,6 +18606,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	AliothMetalDevice *_owner;         /* not retained: the device owns everything here */
 	NSString *_label;
 	struct rwa_argbuf_layout _layout;
+	uint64_t _memberMask;               /* bit i set when [[id(i)]] is declared */
 	BOOL _fromModule;                   /* the layout came from a shader, not descriptors */
 	AliothMetalBuffer *_destination;   /* what -setArgumentBuffer:offset: named */
 	NSUInteger _offset;
@@ -18630,6 +18637,12 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	}
 	_owner = device;
 	_layout = *layout;
+	_memberMask = 0;
+	for (unsigned i = 0; i < _layout.member_count && i < RWA_MAX_ARGBUF_MEMBERS; i++) {
+		if (_layout.members[i].id < RWA_MAX_ARGBUF_MEMBERS) {
+			_memberMask |= 1ull << _layout.members[i].id;
+		}
+	}
 	_fromModule = fromModule;
 	return self;
 }
@@ -18746,15 +18759,10 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 		}
 		return NO;
 	}
-	if (index >= _layout.member_count) {
-		/* Which of the two layouts this is matters to whoever reads the line: a
-		 * shader's set is the shader's business and an application cannot change
-		 * it, while a set described with MTLArgumentDescriptors is the
-		 * application's own and the id it just used is one it did not describe. */
-		rw_print("%s was encoded at id %lu of %s that declares %u member%s\n", what,
-		         (unsigned long)index,
-		         _fromModule ? "a set a shader declares" : "an encoder this "
-		                       "application described",
+	if (index >= RWA_MAX_ARGBUF_MEMBERS || (_memberMask & (1ull << index)) == 0) {
+		rw_print("%s was encoded at id %lu which is not declared by %s (%u member%s)\n",
+		         what, (unsigned long)index,
+		         _fromModule ? "a set a shader declares" : "an encoder this application described",
 		         _layout.member_count, _layout.member_count == 1 ? "" : "s");
 		return NO;
 	}

@@ -7371,23 +7371,11 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
    for (unsigned k = 0; k < n; k++) {
       struct rwa_argbuf_layout *l = &out[k];
 
-      /* The ids have to be 0..member_count-1 with nothing missing and nothing twice,
-       * because that is what makes `8 x members` the length Metal would have answered.
-       * A set that is not dense is refused by name: the alternative is an application
-       * allocating its buffer too short and encoding one member over another.
-       */
+      /* Reject duplicate ids and compute Metal's encodedLength over the highest
+       * declared [[id(n)]], allowing sparse argument buffer indices. */
       uint64_t seen = 0;
+      unsigned max_id = 0;
       for (unsigned i = 0; i < l->member_count; i++) {
-         if (l->members[i].id >= l->member_count) {
-            say(why, why_size, "the argument buffer %s declares at Metal buffer index %u "
-                               "has %u members and one of them (`%s`) is id %u: Metal's "
-                               "encodedLength is over the highest id, so this library "
-                               "will not answer a length for a set whose ids have a gap "
-                               "in them", name, l->metal_index, l->member_count,
-                l->members[i].name, l->members[i].id);
-            ralloc_free(mem_ctx);
-            return -1;
-         }
          if (seen & (1ull << l->members[i].id)) {
             say(why, why_size, "two members of the argument buffer %s declares at Metal "
                                "buffer index %u are both id %u", name, l->metal_index,
@@ -7396,8 +7384,10 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
             return -1;
          }
          seen |= 1ull << l->members[i].id;
+         if (l->members[i].id > max_id)
+            max_id = l->members[i].id;
       }
-      l->encoded_length = 8 * l->member_count;
+      l->encoded_length = l->member_count ? 8 * (max_id + 1) : 0;
    }
 
    if (count)

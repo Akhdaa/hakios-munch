@@ -261,6 +261,9 @@ ret_member_is_number(const struct air_type *m)
 }
 
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
+static struct air_val *translate_cast_value(struct air_ctx *c, unsigned sub,
+                                            const struct air_type *dt,
+                                            const struct air_value *src);
 
 struct air_val *
 air_get(struct air_ctx *c, const struct air_value *v)
@@ -470,12 +473,12 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
    }
 
    case AIR_CONST_EXPR:
-      /* with opaque pointers the only constant expression left in the corpus
-       * is a pointer bitcast, which is the pointer itself
-       */
-      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_BITCAST &&
-          k->base.type->kind == AIR_TYPE_POINTER)
-         return air_get(c, k->operands[0]);
+      if (k->expr_op == AIR_OP_CAST) {
+         if (k->num_operands != 1)
+            return air_error(c, "instruction: constant cast with %u operands",
+                             k->num_operands), NULL;
+         return translate_cast_value(c, k->expr_sub, k->base.type, k->operands[0]);
+      }
       /* ... and a constant getelementptr, which the GL-on-Metal vertex shaders
        * use to name the first element of a module array
        * (`getelementptr inbounds ([2 x <4 x float>], ptr @g, i64 0, i64 0)`).
@@ -526,7 +529,8 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
             p = air_ptr_add(c, p, nir_imm_int(&c->b, off));
          return air_val_ptr(c, p);
       }
-      return air_error(c, "instruction: constant expression %u", k->expr_op), NULL;
+      return air_error(c, "instruction: constant expression %u (sub %u)",
+                       k->expr_op, k->expr_sub), NULL;
    }
    return air_error(c, "instruction: constant kind %u", k->ckind), NULL;
 }
@@ -3939,33 +3943,37 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
-static bool
-translate_cast(struct air_ctx *c, const struct air_inst *in)
+static struct air_val *
+translate_cast_value(struct air_ctx *c, unsigned sub, const struct air_type *dt,
+                     const struct air_value *src)
 {
-   const struct air_type *dt = in->base.type;
-   const struct air_type *st = in->operands[0]->type;
+   const struct air_type *st = src->type;
 
-   if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
-      struct air_val *v = air_get(c, in->operands[0]);
-      if (!v || v->kind != AIR_VAL_PTR)
-         return air_error(c, "instruction: a bitcast of something that is not a pointer");
+   if ((sub == AIR_CAST_BITCAST || sub == AIR_CAST_ADDRSPACECAST) &&
+       dt->kind == AIR_TYPE_POINTER) {
+      struct air_val *v = air_get(c, src);
+      if (!v)
+         return NULL;
+      if (v->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a pointer cast (%u) of something that is not a pointer",
+                          sub), NULL;
       struct air_ptr p = v->ptr;
-      p.pointee = dt->elem;
-      air_set(c, &in->base, air_val_ptr(c, p));
-      return true;
+      if (dt->elem)
+         p.pointee = dt->elem;
+      return air_val_ptr(c, p);
    }
 
-   nir_def *x = air_get_ssa(c, in->operands[0]);
+   nir_def *x = air_get_ssa(c, src);
    if (!x)
-      return false;
+      return NULL;
    unsigned bits = air_nir_bit_size(c, dt);
    nir_def *res;
    /* (the K40's) odd widths: a signed reading of one sign-extends it from its own top bit first,
     * and a result of one is wrapped to its width after (zero-extension needs neither) */
    unsigned src_odd = odd_width(st), dst_odd = odd_width(dt);
-   if (src_odd && x->bit_size > 1 && (in->sub == AIR_CAST_SEXT || in->sub == AIR_CAST_SITOFP))
+   if (src_odd && x->bit_size > 1 && (sub == AIR_CAST_SEXT || sub == AIR_CAST_SITOFP))
       x = odd_sext(c, x, src_odd);
-   switch (in->sub) {
+   switch (sub) {
    case AIR_CAST_TRUNC:
       res = bits == 1 ? nir_i2b(&c->b, nir_iand_imm(&c->b, x, 1)) : nir_u2uN(&c->b, x, bits);
       break;
@@ -4056,15 +4064,24 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
       else
          return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits, "
                              "which is a repacking this frontend does not do",
-                          sn, sb, dn, db);
+                          sn, sb, dn, db), NULL;
       break;
    }
    default:
-      return air_error(c, "instruction: cast %u", in->sub);
+      return air_error(c, "instruction: cast %u", sub), NULL;
    }
    if (dst_odd && res->bit_size > 1)
       res = odd_mask(c, res, dst_odd);
-   air_set(c, &in->base, air_val_ssa(c, res));
+   return air_val_ssa(c, res);
+}
+
+static bool
+translate_cast(struct air_ctx *c, const struct air_inst *in)
+{
+   struct air_val *res = translate_cast_value(c, in->sub, in->base.type, in->operands[0]);
+   if (!res)
+      return false;
+   air_set(c, &in->base, res);
    return true;
 }
 

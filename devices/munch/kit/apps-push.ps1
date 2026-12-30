@@ -202,6 +202,95 @@ function Send-AppsLine($Stream, [string]$Line) {
     $Stream.Write($bytes, 0, $bytes.Length)
 }
 
+function Get-LocalIPv4Subnets {
+    $defaultIf = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1).InterfaceIndex
+    $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.AddressState -eq 'Preferred' })
+    if (!$ips.Count) {
+        $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' })
+    }
+    $sorted = @($ips | Sort-Object @{ Expression = { if ($null -ne $defaultIf -and $_.InterfaceIndex -eq $defaultIf) { 0 } else { 1 } } }, InterfaceIndex)
+    $seen = @{}
+    $out = [Collections.Generic.List[object]]::new()
+    foreach ($entry in $sorted) {
+        $ip = [string]$entry.IPAddress
+        $dot = $ip.LastIndexOf('.')
+        if ($dot -le 0) { continue }
+        $prefix = $ip.Substring(0, $dot + 1)
+        if ($seen.ContainsKey($prefix)) { continue }
+        $seen[$prefix] = $true
+        $out.Add([pscustomobject]@{
+            IP        = $ip
+            Prefix    = $prefix
+            Broadcast = "${prefix}255"
+        })
+    }
+    return @($out)
+}
+
+function Find-AppsPhoneUdp([int]$TimeoutMs = 3500) {
+    $subnets = @(Get-LocalIPv4Subnets)
+    $localIps = @{}
+    foreach ($s in $subnets) { $localIps[$s.IP] = $true }
+    $found = [Collections.Generic.List[string]]::new()
+    $udp = $null
+    try {
+        $udp = [Net.Sockets.UdpClient]::new()
+        $udp.ExclusiveAddressUse = $false
+        $udp.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+        $udp.EnableBroadcast = $true
+        try {
+            $udp.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, 48620))
+        } catch {
+            $udp.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Any, 0))
+        }
+        $group = [Net.IPAddress]::Parse('239.255.72.75')
+        foreach ($s in $subnets) {
+            try {
+                $mreq = [Net.Sockets.MulticastOption]::new($group, [Net.IPAddress]::Parse($s.IP))
+                $udp.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]::AddMembership, $mreq)
+            } catch { }
+        }
+        $probe = [Text.Encoding]::ASCII.GetBytes("DISCOVER`n")
+        $targets = [Collections.Generic.List[Net.IPEndPoint]]::new()
+        $targets.Add([Net.IPEndPoint]::new($group, 48620))
+        foreach ($s in $subnets) {
+            $targets.Add([Net.IPEndPoint]::new([Net.IPAddress]::Parse($s.Broadcast), 48620))
+        }
+        $sendProbe = {
+            foreach ($ep in $targets) {
+                try { [void]$udp.Send($probe, $probe.Length, $ep) } catch { }
+            }
+        }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        & $sendProbe
+        $resent = $false
+        while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+            if (!$resent -and $sw.ElapsedMilliseconds -ge 1200) {
+                & $sendProbe
+                $resent = $true
+            }
+            if ($udp.Client.Poll(100000, [Net.Sockets.SelectMode]::SelectRead)) {
+                $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+                try {
+                    $data = $udp.Receive([ref]$remote)
+                    $msg = [Text.Encoding]::UTF8.GetString($data).Trim()
+                    $sender = $remote.Address.ToString()
+                    if ($msg -ceq 'hakios-apps 1' -and !$localIps.ContainsKey($sender) -and !$found.Contains($sender)) {
+                        $found.Add($sender)
+                        break
+                    }
+                } catch { }
+            }
+        }
+    } catch { } finally {
+        if ($udp) { $udp.Close() }
+    }
+    return @($found)
+}
+
 function Find-AppsPhone($Hosts, [string]$Token, [Diagnostics.Stopwatch]$Clock, [int]$TimeoutMs) {
     $tries = [Collections.Generic.List[object]]::new()
     $phone = $null
@@ -218,7 +307,7 @@ function Find-AppsPhone($Hosts, [string]$Token, [Diagnostics.Stopwatch]$Clock, [
         if (!$tries.Count -or $remaining -le 0) { return }
         try {
             $tasks = [Threading.Tasks.Task[]]@($tries | ForEach-Object { $_.Task })
-            [void][Threading.Tasks.Task]::WaitAll($tasks, [int][Math]::Min(1500, $remaining))
+            [void][Threading.Tasks.Task]::WaitAll($tasks, [int][Math]::Min(3000, $remaining))
         } catch { }
 
         foreach ($attempt in $tries) {
@@ -262,16 +351,17 @@ function Send-KitApps($Push, [int]$TimeoutSec = 600) {
         $timeoutMs = $TimeoutSec * 1000
         Write-Host "Waiting up to $TimeoutSec seconds for iOS to join Wi-Fi. Leave this window open."
         while (!$phone -and $clock.ElapsedMilliseconds -lt $timeoutMs) {
-            # Recheck the route so the PC can join Wi-Fi while the phone starts.
-            $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-                Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
-            if ($route) {
-                $addr = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                    Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1
-                if ($addr) {
-                    $prefix = $addr.IPAddress.Substring(0, $addr.IPAddress.LastIndexOf('.') + 1)
-                    $hosts = @(1..254 | ForEach-Object { "$prefix$_" } | Where-Object { $_ -ne $addr.IPAddress })
+            # Recheck active subnets so the PC can join Wi-Fi while the phone starts.
+            $udpHosts = @(Find-AppsPhoneUdp 3500)
+            if ($udpHosts.Count) {
+                $phone = Find-AppsPhone $udpHosts $Push.Token $clock $timeoutMs
+            }
+            if (!$phone) {
+                foreach ($subnet in @(Get-LocalIPv4Subnets)) {
+                    $prefix = $subnet.Prefix
+                    $hosts = @(1..254 | ForEach-Object { "$prefix$_" } | Where-Object { $_ -ne $subnet.IP })
                     $phone = Find-AppsPhone $hosts $Push.Token $clock $timeoutMs
+                    if ($phone) { break }
                 }
             }
             $remaining = $timeoutMs - $clock.ElapsedMilliseconds
