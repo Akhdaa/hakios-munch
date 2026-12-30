@@ -133,7 +133,7 @@
 - (NSUInteger)index { return _index; }
 - (BOOL)isUsed { return _used; }
 - (BOOL)isActive { return _used; }
-- (BOOL)isArgument { return NO; }
+- (BOOL)isArgument { return YES; }
 - (NSUInteger)arrayLength { return _arrayLength; }
 - (NSUInteger)bufferAlignment { return 0; }
 - (NSUInteger)bufferDataSize { return 0; }
