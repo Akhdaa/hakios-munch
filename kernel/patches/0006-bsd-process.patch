@@ -1016,7 +1016,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,155 @@ bad:
+@@ -6724,16 +7016,224 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1046,18 +1046,67 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +}
 +
++static TUNABLE(uint32_t, ios_auth_compat, "ios-auth-compat", 0);
++static TUNABLE(uint32_t, ios_store_compat, "ios-store-compat", 0);
++
++static bool
++exec_name_in_list(const char *name, size_t namelen, const char *const *list, size_t count)
++{
++	for (size_t i = 0; i < count; i++) {
++		if (strlen(list[i]) == namelen && strncmp(list[i], name, namelen) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++exec_lib_matches(const char *lib, size_t liblen, const char *target)
++{
++	return strlen(target) == liblen && strncmp(lib, target, liblen) == 0;
++}
++
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
 +{
++	static const char kUnixnuAuthLib[] = "/darwin/lib/libunixnu_apple_auth_store.dylib";
++	static const char *const kIosAuthNames[] = {
++		"mobileactivationd", "akd", "accountsd", "appleaccountd",
++		"Preferences", "Family", "Setup", "PurpleBuddy", "ind",
++		"familycircled", "cdpd", "cloudd", "bird", "cloudphotod",
++		"photolibraryd", "dataaccessd", "calaccessd", "com.apple.sbd",
++		"ProtectedCloudKeySyncing", "ckdiscretionaryd", "fileproviderd",
++		"identityservicesd", "apsd",
++	};
++	static const char *const kIosStoreNames[] = {
++		"AppStore", "appstored", "itunesstored", "amsaccountsd",
++		"amsengagementd", "storekitd", "jetpackassetd", "itunescloudd",
++		"MobileStore", "Music", "Podcasts", "Weather", "weatherd",
++		"WeatherWidget", "Stocks", "StocksWidget", "installd",
++		"installcoordinationd", "amsondevicestoraged", "adprivacyd",
++		"com.apple.MobileInstallationHelperService",
++		"promotedcontentd", "absd", "passd", "nehelper", "Passwords",
++	};
 +	const char *name, *p = exec_inject_conf;
 +	size_t namelen, used;
-+	bool any = false;
++	bool any = false, want_unixnu = false;
 +
-+	if (*p == 0 || imgp->ip_ndp == NULL) {
++	if (imgp->ip_ndp == NULL) {
++		return false;
++	}
++	if (*p == 0 && ios_auth_compat == 0 && ios_store_compat == 0) {
 +		return false;
 +	}
 +	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
 +	namelen = imgp->ip_ndp->ni_cnd.cn_namelen;
++	if (ios_auth_compat != 0 &&
++	    exec_name_in_list(name, namelen, kIosAuthNames, sizeof(kIosAuthNames) / sizeof(kIosAuthNames[0]))) {
++		want_unixnu = true;
++	}
++	if (!want_unixnu && ios_store_compat != 0 &&
++	    exec_name_in_list(name, namelen, kIosStoreNames, sizeof(kIosStoreNames) / sizeof(kIosStoreNames[0]))) {
++		want_unixnu = true;
++	}
 +	used = strlcpy(env, "DYLD_INSERT_LIBRARIES=", size);
 +	while (*p != 0) {
 +		const char *library;
@@ -1083,6 +1132,18 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
 +		}
++		if (matched && ios_auth_compat != 0 &&
++		    (exec_lib_matches(library, liblen, "/darwin/lib/libdarwin-icloud.dylib") ||
++		     exec_lib_matches(library, liblen, "/darwin/lib/libdarwin-appleaccount.dylib") ||
++		     exec_lib_matches(library, liblen, "/darwin/lib/libdarwin-kc.dylib"))) {
++			matched = false;
++		}
++		if (matched && ios_store_compat != 0 &&
++		    (exec_lib_matches(library, liblen, "/darwin/lib/libdarwin-store.dylib") ||
++		     exec_lib_matches(library, liblen, "/darwin/lib/libdarwin-mescal.dylib") ||
++		     exec_lib_matches(library, liblen, "/darwin/lib/libdarwin-storeget.dylib"))) {
++			matched = false;
++		}
 +		if (matched && liblen != 0 && used + 1 + liblen < size) {
 +			if (any) {
 +				env[used++] = ':';      /* dyld takes several libraries separated by ":" */
@@ -1092,6 +1153,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			env[used] = 0;
 +			any = true;
 +		}
++	}
++	if (want_unixnu && used + 1 + sizeof(kUnixnuAuthLib) < size) {
++		if (any) {
++			env[used++] = ':';
++		}
++		memcpy(env + used, kUnixnuAuthLib, sizeof(kUnixnuAuthLib));
++		used += sizeof(kUnixnuAuthLib) - 1;
++		any = true;
 +	}
 +	return any;
 +}
@@ -1172,7 +1241,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7328,113 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7397,113 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1286,7 +1355,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8327,33 @@ handle_mac_transition:
+@@ -7789,11 +8396,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1325,7 +1394,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8085,6 +8645,20 @@ load_init_program(proc_t p)
+@@ -8085,6 +8714,20 @@ load_init_program(proc_t p)
  	(void) memorystatus_init_at_boot_snapshot();
  #endif /* CONFIG_MEMORYSTATUS */
  
@@ -1346,7 +1415,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  #if DEBUG || DEVELOPMENT
  	/* Check for boot-arg suffix first */
  	char launchd_suffix[64];
-@@ -8767,6 +9341,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9410,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1535,6 +1604,162 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3693,6 +3693,85 @@ csops_copy_token(const void *start, size_t length, user_size_t usize, user_addr_
+ 	return copyout(start, uaddr, length);
+ }
+ 
++#ifndef CS_MAX_TEAMID_LEN
++#define CS_MAX_TEAMID_LEN 64
++#endif
++
++static bool
++csops_extract_xml_entitlement_string(const char *xml, size_t xml_len,
++    const char *key, char *out_buf, size_t out_cap)
++{
++	if (xml == NULL || xml_len < 16 || key == NULL || out_buf == NULL || out_cap < 2) {
++		return false;
++	}
++	size_t klen = strlen(key);
++	const char *end = xml + xml_len;
++	for (const char *p = xml; p + klen + 12 < end; p++) {
++		if (p[0] != '<' || p[1] != 'k' || p[2] != 'e' || p[3] != 'y' || p[4] != '>') {
++			continue;
++		}
++		const char *ks = p + 5;
++		if ((size_t)(end - ks) < klen + 6) {
++			break;
++		}
++		if (memcmp(ks, key, klen) != 0 || memcmp(ks + klen, "</key>", 6) != 0) {
++			continue;
++		}
++		const char *v = ks + klen + 6;
++		while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) {
++			v++;
++		}
++		if ((size_t)(end - v) < 17 || memcmp(v, "<string>", 8) != 0) {
++			return false;
++		}
++		v += 8;
++		const char *ve = v;
++		while (ve + 9 <= end && memcmp(ve, "</string>", 9) != 0) {
++			ve++;
++		}
++		if (ve + 9 > end || ve == v) {
++			return false;
++		}
++		size_t vlen = (size_t)(ve - v);
++		if (vlen >= out_cap) {
++			return false;
++		}
++		memcpy(out_buf, v, vlen);
++		out_buf[vlen] = '\0';
++		return true;
++	}
++	return false;
++}
++
++static bool
++csops_extract_teamid_from_blob(struct cs_blob *blob, char *out_buf, size_t out_cap)
++{
++	void *start = NULL;
++	size_t length = 0;
++	if (blob == NULL || csblob_get_entitlements(blob, &start, &length) != 0 ||
++	    start == NULL || length <= sizeof(CS_GenericBlob)) {
++		return false;
++	}
++	const char *xml = (const char *)start + sizeof(CS_GenericBlob);
++	size_t xml_len = length - sizeof(CS_GenericBlob);
++	if (csops_extract_xml_entitlement_string(xml, xml_len,
++	    "com.apple.developer.team-identifier", out_buf, out_cap)) {
++		return out_buf[0] != '\0';
++	}
++	char appid[128];
++	if (csops_extract_xml_entitlement_string(xml, xml_len,
++	    "application-identifier", appid, sizeof(appid))) {
++		const char *dot = strchr(appid, '.');
++		if (dot != NULL && dot > appid && (size_t)(dot - appid) < out_cap) {
++			size_t tlen = (size_t)(dot - appid);
++			memcpy(out_buf, appid, tlen);
++			out_buf[tlen] = '\0';
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int
+ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user_addr_t uaudittoken)
+ {
+@@ -3921,19 +4000,24 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		}
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+-		if (!osent) {
+-			goto out;
++		if (osent) {
++			CS_GenericBlob* xmlblob = NULL;
++			if (amfi && amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
++				start = (void*)xmlblob;
++				length = (size_t)ntohl(xmlblob->length);
++				error = csops_copy_token(start, length, usize, uaddr);
++				kfree_data(start, length);
++				goto out;
++			}
+ 		}
+-		CS_GenericBlob* xmlblob = NULL;
+-		if (amfi->OSEntitlements_get_xml(osent, &xmlblob)) {
+-			start = (void*)xmlblob;
+-			length = (size_t)ntohl(xmlblob->length);
+-		} else {
++
++		start = NULL;
++		length = 0;
++		error = csblob_get_entitlements(blob, &start, &length);
++		if (error || start == NULL || length == 0) {
+ 			goto out;
+ 		}
+-
+ 		error = csops_copy_token(start, length, usize, uaddr);
+-		kfree_data(start, length);
+ 		goto out;
+ 	}
+ 	case CS_OPS_DER_ENTITLEMENTS_BLOB: {
+@@ -4097,6 +4181,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		uint8_t fakeheader[8];
+ 		uint32_t idlen;
+ 		size_t length;
++		uint32_t csflags;
++		char synth_teamid[CS_MAX_TEAMID_LEN];
+ 
+ 		/*
+ 		 * Make identity have a blob header to make it
+@@ -4110,7 +4196,8 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		memset(fakeheader, 0, sizeof(fakeheader));
+ 
+ 		proc_lock(pt);
+-		if ((proc_getcsflags(pt) & (CS_VALID | CS_DEBUGGED)) == 0) {
++		csflags = proc_getcsflags(pt);
++		if ((csflags & (CS_VALID | CS_DEBUGGED)) == 0) {
+ 			proc_unlock(pt);
+ 			error = EINVAL;
+ 			break;
+@@ -4118,6 +4205,13 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		identity = ops == CS_OPS_TEAMID ? csproc_get_teamid(pt) : cs_identity_get(pt);
+ 		proc_unlock(pt);
+ 
++		if (ops == CS_OPS_TEAMID && identity == NULL && (csflags & CS_PLATFORM_BINARY) == 0) {
++			struct cs_blob *tblob = csproc_get_blob(pt);
++			if (tblob != NULL &&
++			    csops_extract_teamid_from_blob(tblob, synth_teamid, sizeof(synth_teamid))) {
++				identity = synth_teamid;
++			}
++		}
+ 		if (identity == NULL) {
+ 			error = ENOENT;
+ 			goto out;
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c
