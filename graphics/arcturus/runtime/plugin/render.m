@@ -303,6 +303,31 @@
 	}
 }
 
+/* Metal 3.1 dynamic attribute-stride vertex buffer setters: forward to the standard binding path. */
+- (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	(void)stride;
+	[self setVertexBuffer:buffer offset:offset atIndex:index];
+}
+
+- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	(void)stride;
+	[self setVertexBufferOffset:offset atIndex:index];
+}
+
+- (void)setVertexBuffers:(const id *)buffers offsets:(const NSUInteger *)offsets attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range
+{
+	(void)strides;
+	[self setVertexBuffers:buffers offsets:offsets withRange:range];
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	(void)stride;
+	[self setVertexBytes:bytes length:length atIndex:index];
+}
+
 /* --- textures and samplers in a render stage: the fragment stage's go to the draw calls (SB6_FS_TEX, the prefetch), the
  * vertex stage's to arcturus_engine_cb_set_vertex_textures before each draw (SB6_VS_TEX); one path for both --- */
 - (void)darwinSetTexture:(id)texture atIndex:(NSUInteger)index vertex:(BOOL)vertex

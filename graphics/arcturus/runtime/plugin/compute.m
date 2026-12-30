@@ -114,6 +114,31 @@
 	}
 }
 
+/* Metal 3.1 dynamic attribute-stride compute buffer setters: forward to the standard binding path. */
+- (void)setBuffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	(void)stride;
+	[self setBuffer:buffer offset:offset atIndex:index];
+}
+
+- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	(void)stride;
+	[self setBufferOffset:offset atIndex:index];
+}
+
+- (void)setBuffers:(const id *)buffers offsets:(const NSUInteger *)offsets attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range
+{
+	(void)strides;
+	[self setBuffers:buffers offsets:offsets withRange:range];
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	(void)stride;
+	[self setBytes:bytes length:length atIndex:index];
+}
+
 /* Metal's shorthand for small constant data: a buffer here, because that is what the kernel's binding is: a piece of the
  * command buffer's arena (hm_arena_*), or for more than an arena holds a buffer of its own, the encoder's until
  * -endEncoding; arcturus-engine keeps either alive past that until the GPU is done with it. */

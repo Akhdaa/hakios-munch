@@ -132,7 +132,19 @@
 - (MTLArgumentAccess)access { return _access; }
 - (NSUInteger)index { return _index; }
 - (BOOL)isUsed { return _used; }
+- (BOOL)isActive { return _used; }
 - (BOOL)isArgument { return NO; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (NSUInteger)bufferAlignment { return 0; }
+- (NSUInteger)bufferDataSize { return 0; }
+- (MTLDataType)bufferDataType { return MTLDataTypeNone; }
+- (MTLStructType *)bufferStructType { return nil; }
+- (MTLPointerType *)bufferPointerType { return nil; }
+- (NSUInteger)threadgroupMemoryAlignment { return 0; }
+- (NSUInteger)threadgroupMemoryDataSize { return 0; }
+- (MTLTextureType)textureType { return MTLTextureType2D; }
+- (MTLDataType)textureDataType { return MTLDataTypeNone; }
+- (BOOL)isDepthTexture { return NO; }
 - (NSString *)description
 {
 	return [NSString stringWithFormat:@"<%@ %@ type %ld at %lu%s>", [self class], _name, (long)_type, (unsigned long)_index,
@@ -225,7 +237,6 @@ hm_refl_descriptor(MTLDataType type)
 	MTLTextureType _textureType;
 	MTLDataType _textureDataType;
 	BOOL _depth;
-	NSUInteger _arrayLength;
 }
 @end
 
@@ -233,7 +244,6 @@ hm_refl_descriptor(MTLDataType type)
 - (MTLTextureType)textureType { return _textureType; }
 - (MTLDataType)textureDataType { return _textureDataType; }
 - (BOOL)isDepthTexture { return _depth; }
-- (NSUInteger)arrayLength { return _arrayLength; }
 @end
 
 @interface DarwinReflThreadgroupBinding : DarwinReflBinding <MTLThreadgroupBinding> {
@@ -260,8 +270,8 @@ hm_refl_descriptor(MTLDataType type)
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
-- (NSArray *)vertexArguments { return @[]; }
-- (NSArray *)fragmentArguments { return @[]; }
+- (NSArray *)vertexArguments { return _vertex; }
+- (NSArray *)fragmentArguments { return _fragment; }
 - (NSArray *)tileArguments { return @[]; }
 @end
 
@@ -274,7 +284,7 @@ hm_refl_descriptor(MTLDataType type)
 @implementation DarwinReflCompute
 - (void)dealloc { [_bindings release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
-- (NSArray *)arguments { return @[]; }
+- (NSArray *)arguments { return _bindings; }
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
@@ -484,6 +494,7 @@ hm_refl_bindings(NSData *air, NSString *function)
 			b->_name = [f[8] copy];
 			b->_type = MTLBindingTypeBuffer;
 			b->_index = hm_refl_uint(f, 1);
+			b->_arrayLength = hm_refl_uint(f, 2) > 1 ? hm_refl_uint(f, 2) : 0;
 			b->_access = (MTLArgumentAccess)hm_refl_uint(f, 3);
 			b->_used = hm_refl_uint(f, 4) != 0;
 			b->_dataSize = hm_refl_uint(f, 5);
@@ -521,6 +532,7 @@ hm_refl_bindings(NSData *air, NSString *function)
 			b->_name = [f[4] copy];
 			b->_type = MTLBindingTypeSampler;
 			b->_index = hm_refl_uint(f, 1);
+			b->_arrayLength = hm_refl_uint(f, 2) > 1 ? hm_refl_uint(f, 2) : 0;
 			b->_used = hm_refl_uint(f, 3) != 0;
 			[bindings addObject:b];
 			[b release];

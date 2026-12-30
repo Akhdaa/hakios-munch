@@ -465,12 +465,16 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 		      alignment:(NSUInteger)alignment;
 @end
 
-@interface DarwinReflBinding : NSObject <MTLBinding> {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface DarwinReflBinding : MTLArgument <MTLBinding> {
+#pragma clang diagnostic pop
 @public
 	NSString *_name;
 	MTLBindingType _type;
 	MTLArgumentAccess _access;
 	NSUInteger _index;
+	NSUInteger _arrayLength;
 	BOOL _used;
 }
 @end
