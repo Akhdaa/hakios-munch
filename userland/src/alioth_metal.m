@@ -8352,8 +8352,8 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		 * each command buffer that draws or computes into it (a SHADOW, -aliothShadowSurface:plane:).
 		 */
 		BOOL own_mem = strstr(why, "wraps memory of the process's own") != NULL;
-		BOOL bad_pitch = strstr(why, "freedreno takes multiples of 64") != NULL ||
-		    strstr(why, "not a multiple of 64") != NULL;
+		BOOL bad_pitch = strstr(why, "freedreno takes multiples of ") != NULL ||
+		    strstr(why, "not a multiple of ") != NULL;
 
 		if (own_mem || bad_pitch) {
 			MTLTextureDescriptor *own = [[d copy] autorelease];

@@ -49,9 +49,12 @@
 #define METAL_PROCS_FILE "/redwood/etc/metal-procs"
 /*
  * Based on xiongnemo/hakios-alioth 5769f161 (alioth_metal_plugin.m), MIT.
- * Programs given the Metal plug-in by default (Maps draws with VectorKit/Metal only).
+ * Programs given the Metal plug-in by default: Maps draws with VectorKit/Metal only,
+ * and assetsd / Photos conversion daemons abort (SIGABRT) in NeutrinoCore/CoreImage
+ * when rendering gallery thumbnails or saving photo edits without a Metal device.
  */
-#define METAL_PROCS_DEFAULT "Maps"
+#define METAL_PROCS_DEFAULT \
+	"Maps,assetsd,com.apple.photos.ImageConversionService,com.apple.photos.VideoConversionService"
 
 /* Metal's private base class: only its name is used here (the subclass test Metal makes); the driver declares more */
 @interface _MTLDevice : NSObject
