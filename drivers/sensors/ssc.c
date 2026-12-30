@@ -42,6 +42,7 @@
 #include <sys/board/motion.h>
 #include <sys/board/qrtr.h>
 
+#include "board.h"
 #include "kernel.h"
 #include "log.h"
 #include "time.h"
@@ -64,9 +65,15 @@
 #define EVENT_CONFIG            768u            /* from a sensor: the stream as it runs */
 #define EVENT_SAMPLE            1025u
 #define EVENT_PROXIMITY         769u
+#define EVENT_PROX_RECURRENT    1031u
 
+#define RATE_5_HZ               0x40a00000u     /* 5.0f (proximity streaming fallback) */
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
 #define RATE_200_HZ             0x43480000u     /* 200.0f (printlndarling/hakios-thyme a667e598) */
+
+/* SM8250 AMS TCS3701 IR proximity SUID ("amsTCS3701PROX__", origin/munch 627c1e8b): fallback when not in sensors_list.txt */
+#define PROX_TCS3701_LOW        0x3733534354736d61ull
+#define PROX_TCS3701_HIGH       0x5f5f584f52503130ull
 
 static LCK_GRP_DECLARE(ssc_lock_group, "darwin-ssc");
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
@@ -96,11 +103,13 @@ static struct {
 	struct darwin_qrtr_port *port;
 	uint32_t node, peer;            /* the hub's node and port; peer 0: not there */
 	uint16_t transaction;
+	uint16_t prox_on_change_tx;     /* transaction of MSG_ON_CHANGE sent to proximity (0: none pending) */
 	volatile bool wanted, runs;
 	uint32_t answers, refusals, reports, events, bad;
 	struct {
 		uint64_t low, high;
 		bool found;             /* its id is known */
+		bool force_stream;      /* on-change (514) refused: start with MSG_STREAM (513) instead */
 		uint32_t lookups;       /* answers to its lookup */
 		bool told;              /* its attributes were said */
 		uint32_t raw_said;      /* its unknown events said in full so far */
@@ -361,9 +370,9 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	return ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
 }
 
-/* The lookup of data type TYPE: the default sensor of it; UPDATES: the hub tells again when that changes. */
+/* The lookup of data type TYPE; DEFAULT_ONLY: ask only for the registry's default sensor (false for proximity). */
 static int
-ask_lookup(const char *type, bool updates)
+ask_lookup(const char *type, bool updates, bool default_only)
 {
 	uint8_t body[48];
 	struct pb p = { body, sizeof(body), 0, false };
@@ -372,7 +381,7 @@ ask_lookup(const char *type, bool updates)
 	pb_tag(&p, 2, 0);
 	pb_varint(&p, updates ? 1 : 0);
 	pb_tag(&p, 3, 0);
-	pb_varint(&p, 1);                       /* the default one only */
+	pb_varint(&p, default_only ? 1 : 0);
 	return p.overflow ? EMSGSIZE : ssc_request(SSC_LOOKUP_ID, SSC_LOOKUP_ID, MSG_LOOKUP, body, p.length);
 }
 
@@ -393,8 +402,13 @@ ask_stream(unsigned s, uint32_t rate_bits)
 	uint8_t body[8];
 	struct pb p = { body, sizeof(body), 0, false };
 
-	if (kinds[s].on_change) {
-		return ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_ON_CHANGE, NULL, 0);
+	if (kinds[s].on_change && !ssc.sensor[s].force_stream) {
+		int err = ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_ON_CHANGE, NULL, 0);
+
+		if (err == 0 && s == DARWIN_MOTION_PROXIMITY) {
+			ssc.prox_on_change_tx = ssc.transaction;
+		}
+		return err;
 	}
 	pb_fixed(&p, 1, rate_bits, 4);
 	return ssc_request(ssc.sensor[s].low, ssc.sensor[s].high, MSG_STREAM, body, p.length);
@@ -750,7 +764,7 @@ report(const uint8_t *data, size_t length)
 			} else if ((s = sensor_of(low, high)) >= 0 && body != NULL) {
 				if (s == DARWIN_MOTION_PICKUP && message != EVENT_CONFIG && message != EVENT_ATTRIBUTES && message != 1022) {
 					gesture_event((unsigned)s, (uint32_t)message, hub_time, body, body_length);
-				} else if (message == EVENT_PROXIMITY && s == DARWIN_MOTION_PROXIMITY) {
+				} else if ((message == EVENT_PROXIMITY || message == EVENT_PROX_RECURRENT) && s == DARWIN_MOTION_PROXIMITY) {
 					proximity_event(hub_time, body, body_length);
 				} else if (message == EVENT_SAMPLE) {
 					sample_event((unsigned)s, hub_time, body, body_length);
@@ -810,12 +824,24 @@ ssc_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		at += 3 + size;
 	}
 	if (answered) {
+		uint16_t tx = (uint16_t)(frame[1] | frame[2] << 8);
+
 		ssc.answers++;
 		if (result != 0 || answer != 0) {
 			ssc.refusals++;
 			if (ssc.refusals <= 16) {
 				tell("ssc: the hub refused a request: result %u, error %u, its answer %u\n", result, error, answer);
 			}
+			if (tx != 0 && tx == ssc.prox_on_change_tx && !ssc.sensor[DARWIN_MOTION_PROXIMITY].force_stream) {
+				lck_mtx_lock(&ssc_lock);
+				ssc.sensor[DARWIN_MOTION_PROXIMITY].force_stream = true;
+				ssc.prox_on_change_tx = 0;
+				active &= ~(1u << DARWIN_MOTION_PROXIMITY);
+				lck_mtx_unlock(&ssc_lock);
+				tell("ssc: proximity on-change (514) refused, retrying at 5 Hz (513)\n");
+			}
+		} else if (tx != 0 && tx == ssc.prox_on_change_tx) {
+			ssc.prox_on_change_tx = 0;
 		}
 	}
 }
@@ -878,7 +904,10 @@ follow_wanted(uint32_t *now_active)
 				ask_attributes(s);
 				sleep_ms(20);
 			}
-			ask_stream(s, (s == DARWIN_MOTION_ACCEL || s == DARWIN_MOTION_GYRO) ? RATE_200_HZ : RATE_50_HZ);
+			uint32_t rate = s == DARWIN_MOTION_PROXIMITY ? RATE_5_HZ :
+			    (s == DARWIN_MOTION_ACCEL || s == DARWIN_MOTION_GYRO) ? RATE_200_HZ : RATE_50_HZ;
+
+			ask_stream(s, rate);
 			lck_mtx_lock(&ssc_lock);
 			*active_bits |= 1u << s;
 			lck_mtx_unlock(&ssc_lock);
@@ -890,7 +919,12 @@ follow_wanted(uint32_t *now_active)
 			lck_mtx_unlock(&ssc_lock);
 		}
 		if (!(single_shot & 1u << s) || ssc.sensor[s].raw_said == 0) {
-			tell("ssc: the %s %s\n", kinds[s].name, should ? (kinds[s].on_change ? "started (on change)" : "started at 50 Hz") : "stopped");
+			const char *how = !should ? "stopped" :
+			    (kinds[s].on_change && !ssc.sensor[s].force_stream) ? "started (on change)" :
+			    s == DARWIN_MOTION_PROXIMITY ? "started at 5 Hz" :
+			    (s == DARWIN_MOTION_ACCEL || s == DARWIN_MOTION_GYRO) ? "started at 200 Hz" : "started at 50 Hz";
+
+			tell("ssc: the %s %s\n", kinds[s].name, how);
 		}
 	}
 }
@@ -919,8 +953,16 @@ ssc_thread(__unused void *parameter, __unused wait_result_t result)
 			round++;
 			for (unsigned s = 0; s < DARWIN_MOTION_SENSORS; s++) {
 				if (!ssc.sensor[s].found) {
-					ask_lookup(kinds[s].type, true);
+					ask_lookup(kinds[s].type, true, s != DARWIN_MOTION_PROXIMITY);
 				}
+			}
+			if (round == 4 && !ssc.sensor[DARWIN_MOTION_PROXIMITY].found &&
+			    strcmp(darwin_board()->soc, "sm8250") == 0 &&
+			    (ssc.sensor[DARWIN_MOTION_LIGHT].found || ssc.sensor[DARWIN_MOTION_ACCEL].found)) {
+				ssc.sensor[DARWIN_MOTION_PROXIMITY].low = PROX_TCS3701_LOW;
+				ssc.sensor[DARWIN_MOTION_PROXIMITY].high = PROX_TCS3701_HIGH;
+				ssc.sensor[DARWIN_MOTION_PROXIMITY].found = true;
+				tell("ssc: proximity not in lookup: trying SM8250 TCS3701 SUID directly (amsTCS3701PROX__)\n");
 			}
 		}
 		found = 0;
