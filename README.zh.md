@@ -44,7 +44,7 @@ iOS 将设备识别为 iPhone X（`iPhone10,3`）。**最新发布版本：[munc
 | 自动锁定 | 可用 | 遵循设置中的自动锁定时间；锁屏前无变暗过渡 |
 | 温控 | 部分可用 | 发热时超大核与 GPU 会降频；105 °C 保护停机尚未触发验证 |
 | 应用、Sileo 与文件 | 可用 | 内置离线 IPA（`System Check 1.11`、`Map 2.0`、`LocalSend 1.19.0`）、Wi-Fi 推送（`apps-push.ps1`）、默认开启 `sysapps_rescan=1`（`sysapps_rescan=0` 关闭）、Sileo（`JB=1`，含 `/var/jb/prep.sh` 启动准备 `rc.jb`）、内存盘支持“文件 -> 我的 iPhone”以及时钟闹钟（`mobiletimerd`） |
-| DSU | 可用 | 可选 Android DSU 系统镜像（`start.bat` 菜单 2 在检测到数据区时自动启用 `userdata_gsi` HFS+ 保留数据，默认开启 `CONFIG_HAKIOS_UFS=y`）；兼容 `/data/gsi/dsu/dsu` 与扁平 `/data/gsi/dsu` 目录及 `libfiemap` 分片镜像，支持缓存 `dsu-binding.json` 从 Fastboot 冷启动、隔离 `ANDROID_SERIAL`、复用 `xnuloader` 以及 DSU 日志抓取（`logsave`）。需要 Magisk/KernelSU root 且 Android `/data` 位于 `device-mapper` |
+| DSU | 可用 | 可选 Android DSU 系统镜像（`start.bat` 菜单 2 在检测到数据区时自动启用 `userdata_gsi` HFS+ 保留数据，默认开启 `CONFIG_HAKIOS_UFS=y`）；兼容 `/data/gsi/dsu/dsu` 与扁平 `/data/gsi/dsu` 目录及 `libfiemap` 分片镜像，支持缓存 `dsu-binding.json` 从 Fastboot 冷启动、隔离 `ANDROID_SERIAL`、复用 `xnuloader` 以及 DSU 日志抓取（`logsave`）。需要 Magisk/KernelSU root 且 Android `/data` 位于 `device-mapper`。由 [@SunuWijaya](https://github.com/SunuWijaya) 在 POCO F4 实机测试验证 |
 | 免电脑双启动 | 未测试 | 移植自 `hakios-alioth` 的实验性 `boot_a` 双启动（[docs/munch/dualboot.md](docs/munch/dualboot.md)，`LOADER_BOOTPART=1`）；**尚未在 POCO F4 真机测试** |
 | 重启保留数据 | 可选 | 默认内存启动（菜单 1）所有数据均留在内存中；DSU 保留数据模式（菜单 2，`userdata_gsi` HFS+）可在不重新分区的情况下跨重启保存 `/private/var` |
 
