@@ -115,7 +115,9 @@ Linux 或带 WSL 的 Windows、约 20 GB 可用空间、网络连接，以及一
 2. 在生成的 `ios-munch` 目录中运行 `start.bat`：
    - **菜单 1：** 纯内存启动（不向存储写入任何内容）。
    - **菜单 2：** 从 Android DSU 启动（若安装时包含数据区则自动启用保留数据模式；缓存 `dsu-binding.json` 后支持从 Fastboot 直接冷启动）。
-   - **菜单 3–6：** 查看 DSU 状态、安装、更新（构建新版工具包后需先在 Android 下执行一次更新）及移除。
+   - **菜单 3–6：** 查看 DSU 状态、安装、更新（构建新版工具包后需先在 Android 下执行一次更新）及移除。若使用未加密的 Android
+     ROM（`/data` 已解密），请先刷入 [gsid-fix-magisk](https://github.com/stelios333/gsid-fix-magisk/releases)
+     Magisk/KernelSU 模块，以便 `gsid` 正常安装 DSU。
    - **菜单 7–9：** 拉取控制台日志（默认 `logsave_rotate=4`）、编辑 `settings.txt` 或重置本地 `identity.json`。
 3. 如需回到 Android，按住电源键两秒滑动关机后重新开机即可。
 

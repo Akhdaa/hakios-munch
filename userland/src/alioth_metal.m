@@ -5774,6 +5774,7 @@ alioth_keep_release(struct alioth_keep *k)
 	MTLTextureSwizzleChannels _swizzle;
 	void *_shadowSurface;                    /* (the K40's) the IOSurface this texture stands in for, retained */
 	NSUInteger _shadowPlane;
+	uint32_t _shadowSeed;
 	void *_peekSurface;                      /* (the K40's, 11-16) metal_drawable_peek=1: the IOSurface, retained */
 	/* (2026-12-07, R-9 G3) an RGBA8 copy of a 4:2:0 two-plane IOSurface, asked for as MTLPixelFormatYCBCR8_420_2P:
 	 * the surface (retained), its seed at the last conversion, its matrix (1 BT.601, 2 BT.709, 3 BT.2020, 4 SMPTE 240M)
@@ -5825,6 +5826,7 @@ alioth_keep_release(struct alioth_keep *k)
  * command buffer that draws or computes into it is done (-[AliothMetalCommandBuffer aliothShadowsBack]) */
 - (BOOL)aliothShadowSurface:(void *)surface plane:(NSUInteger)plane;
 - (AliothMetalTexture *)aliothShadowRoot;      /* the shadow this texture is, or is a view of; nil for none */
+- (void)aliothShadowUpdate;
 - (void)aliothShadowWriteBack;
 /* (2026-12-07, R-9 G3) this RGBA8 texture is the copy of a 4:2:0 IOSurface ('420v'/'420f') CoreAnimation asked for as
  * MTLPixelFormatYCBCR8_420_2P: converted now, and again by -aliothYCbCrUpdate once the surface's seed has moved
@@ -7302,9 +7304,9 @@ alioth_metal_plugin_strict_once(void)
 	layout.metal_index = ~0u;      /* the application binds it where it likes */
 	layout.alignment = 8;
 	layout.member_count = (unsigned)count;
-	layout.encoded_length = 8 * (unsigned)count;
 
 	uint64_t seen = 0;
+	NSUInteger max_index = 0;
 	for (NSUInteger i = 0; i < count; i++) {
 		MTLArgumentDescriptor *d = [arguments objectAtIndex:i];
 		NSUInteger index = [d index];
@@ -7331,15 +7333,20 @@ alioth_metal_plugin_strict_once(void)
 			         (unsigned long)index, (unsigned long)array);
 			return nil;
 		}
-		if (index >= count || (seen & (1ull << index)) != 0) {
-			rw_print("this argument encoder has %lu members and one of "
-			         "them is index %lu: Metal's encodedLength is over the highest "
-			         "index, so this driver will not answer a length for indices "
-			         "with a gap or a repeat in them\n", (unsigned long)count,
+		if (index >= RWA_MAX_ARGBUF_MEMBERS) {
+			rw_print("member index %lu of this argument encoder exceeds the %u-slot limit\n",
+			         (unsigned long)index, RWA_MAX_ARGBUF_MEMBERS);
+			return nil;
+		}
+		if ((seen & (1ull << index)) != 0) {
+			rw_print("this argument encoder declares duplicate index %lu\n",
 			         (unsigned long)index);
 			return nil;
 		}
 		seen |= 1ull << index;
+		if (index > max_index) {
+			max_index = index;
+		}
 		layout.members[i].id = (unsigned)index;
 		layout.members[i].kind = kind;
 		/* The flat index is the SHADER's to allocate, and there is no shader here:
@@ -7347,6 +7354,7 @@ alioth_metal_plugin_strict_once(void)
 		 * is named by (set, id) exactly as the application named it. */
 		layout.members[i].index = ~0u;
 	}
+	layout.encoded_length = 8 * (unsigned)(max_index + 1);
 	return [[AliothMetalArgumentEncoder alloc] initWithAliothDevice:self layout:&layout
 							      fromModule:NO];
 }
@@ -8049,8 +8057,8 @@ alioth_max_samples(void)
  * over a seed change (update_surface compares seeds only for mipmapped ones), which is right for a texture over the
  * surface's memory and wrong for a copy.
  *
- * Boot-arg metal_ycbcr=1 (any process), or ca_metal=1's registration in backboardd; metal_ycbcr=0 never. Off, 500 is
- * refused as before (alioth_drawable.m rwd_format_of_metal). Only 500 over '420v'/'420f': the 10-bit and 4:4:4 formats CA
+ * On by default for any process when the IOSurface entry points are present; boot-arg metal_ycbcr=0 turns it off so 500
+ * is refused as before (alioth_drawable.m rwd_format_of_metal). Only 500 over '420v'/'420f': the 10-bit and 4:4:4 formats CA
  * asks for on an Apple2 device (505 for 'x420', 503, 508) are still refused by name.
  */
 #define ALIOTH_FOURCC_420V      0x34323076u     /* '420v': 8-bit 4:2:0, luma then interleaved Cb Cr, video range */
@@ -8105,23 +8113,19 @@ alioth_ycbcr_on(void)
 	dispatch_once(&once, ^{
 		char args[1024] = "";
 		size_t len = sizeof(args) - 1;
-		BOOL asked = NO, refused = NO;
+		BOOL refused = NO;
 
 		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
-			asked = strstr(args, "metal_ycbcr=1") != NULL;
 			refused = strstr(args, "metal_ycbcr=0") != NULL;
 		}
-		if (refused || !(asked || alioth_ca_metal_armed)) {
-			if (refused) {
-				rw_print("metal_ycbcr=0: MTLPixelFormatYCBCR8_420_2P (500) is refused, as before\n");
-			}
+		if (refused) {
+			rw_print("metal_ycbcr=0: MTLPixelFormatYCBCR8_420_2P (500) is refused, as before\n");
 			return;
 		}
 		on = alioth_ycbcr_calls();
-		rw_print("%s: %s\n", asked ? "metal_ycbcr=1" : "ca_metal=1", on ?
-		    "a '420v'/'420f' IOSurface asked for as MTLPixelFormatYCBCR8_420_2P (500) is an RGBA8 copy converted from its "
-		    "planes on the processor, again when the surface changes" :
-		    "the IOSurface calls are missing: MTLPixelFormatYCBCR8_420_2P (500) stays refused");
+		if (!on) {
+			rw_print("metal_ycbcr: the IOSurface calls are missing: MTLPixelFormatYCBCR8_420_2P (500) stays refused\n");
+		}
 	});
 	return on;
 }
@@ -8347,16 +8351,29 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		 * which answer that is). An ordinary texture stands in for it: filled from it now, written back into it after
 		 * each command buffer that draws or computes into it (a SHADOW, -aliothShadowSurface:plane:).
 		 */
-		if (strstr(why, "wraps memory of the process's own") != NULL) {
+		BOOL own_mem = strstr(why, "wraps memory of the process's own") != NULL;
+		BOOL bad_pitch = strstr(why, "freedreno takes multiples of ") != NULL ||
+		    strstr(why, "not a multiple of ") != NULL;
+
+		if (own_mem || bad_pitch) {
 			MTLTextureDescriptor *own = [[d copy] autorelease];
 			AliothMetalTexture *shadow;
 
 			[own setUsage:[d usage] | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
 			    MTLTextureUsageShaderWrite];
 			shadow = [self newTextureWithDescriptor:own];
+			if (shadow == nil) {
+				[own setUsage:[d usage] | MTLTextureUsageShaderRead];
+				shadow = [self newTextureWithDescriptor:own];
+			}
 			if (shadow != nil && [shadow aliothShadowSurface:s plane:p]) {
-				RW_ONCE("a texture over an IOSurface of the process's own memory: an ordinary texture in its "
-					"place, filled from it and written back after each command buffer that draws into it\n");
+				if (own_mem) {
+					RW_ONCE("a texture over an IOSurface of the process's own memory: an ordinary texture in its "
+						"place, filled from it and written back after each command buffer that draws into it\n");
+				} else {
+					RW_ONCE("a texture over an IOSurface with an unaligned row stride: an ordinary shadow texture "
+						"in its place, filled from it and written back after GPU writes\n");
+				}
 				return shadow;
 			}
 			[shadow release];
@@ -9090,6 +9107,7 @@ alioth_rwa_buffer(id b)
 static struct {
 	int (*lock)(void *, uint32_t, uint32_t *);
 	int (*unlock)(void *, uint32_t, uint32_t *);
+	uint32_t (*seed)(void *);
 	size_t (*planes)(void *);
 	void *(*base)(void *);
 	size_t (*row)(void *), (*width)(void *), (*height)(void *);
@@ -9106,6 +9124,7 @@ alioth_surface_calls(void)
 	dispatch_once(&once, ^{
 		*(void **)&alioth_surface.lock = dlsym(RTLD_DEFAULT, "IOSurfaceLock");
 		*(void **)&alioth_surface.unlock = dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+		*(void **)&alioth_surface.seed = dlsym(RTLD_DEFAULT, "IOSurfaceGetSeed");
 		*(void **)&alioth_surface.planes = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
 		*(void **)&alioth_surface.base = dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
 		*(void **)&alioth_surface.row = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
@@ -9579,12 +9598,13 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
 {
 	uint8_t *base;
 	size_t row, width, height;
+	uint32_t seed = 0;
 	BOOL ok;
 
 	if (!alioth_surface_calls() || surface == NULL || _shape.mip_levels > 1 || _shape.type != MTLTextureType2D) {
 		return NO;
 	}
-	(void)alioth_surface.lock(surface, 1 /* kIOSurfaceLockReadOnly */, NULL);
+	(void)alioth_surface.lock(surface, 1 /* kIOSurfaceLockReadOnly */, &seed);
 	ok = alioth_surface_plane(surface, plane, &base, &row, &width, &height) && width >= _shape.width &&
 	    height >= _shape.height;
 	if (ok) {
@@ -9597,6 +9617,7 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
 	}
 	_shadowSurface = (void *)CFRetain(surface);
 	_shadowPlane = plane;
+	__atomic_store_n(&_shadowSeed, seed, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&alioth_shadows, 1, __ATOMIC_RELAXED);
 	return YES;
 }
@@ -9611,10 +9632,44 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
 	return t->_shadowSurface != NULL ? t : nil;
 }
 
+- (void)aliothShadowUpdate
+{
+	if (_shadowSurface == NULL) {
+		if ([_parent isKindOfClass:[AliothMetalTexture class]]) {
+			[(AliothMetalTexture *)_parent aliothShadowUpdate];
+		}
+		return;
+	}
+	if (alioth_surface.seed == NULL ||
+	    alioth_surface.seed(_shadowSurface) == __atomic_load_n(&_shadowSeed, __ATOMIC_RELAXED)) {
+		return;
+	}
+	@synchronized (self) {
+		uint8_t *base;
+		size_t row, width, height;
+		uint32_t seed = 0;
+
+		if (alioth_surface.seed(_shadowSurface) == __atomic_load_n(&_shadowSeed, __ATOMIC_RELAXED)) {
+			return;
+		}
+		if (alioth_surface.lock(_shadowSurface, 1 /* kIOSurfaceLockReadOnly */, &seed) != 0) {
+			return;
+		}
+		if (alioth_surface_plane(_shadowSurface, _shadowPlane, &base, &row, &width, &height) &&
+		    width >= _shape.width && height >= _shape.height) {
+			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0 withBytes:base
+				bytesPerRow:row];
+			__atomic_store_n(&_shadowSeed, seed, __ATOMIC_RELAXED);
+		}
+		(void)alioth_surface.unlock(_shadowSurface, 1, NULL);
+	}
+}
+
 - (void)aliothShadowWriteBack
 {
 	uint8_t *base;
 	size_t row, width, height;
+	uint32_t seed = 0;
 
 	if (_shadowSurface == NULL) {
 		return;
@@ -9624,7 +9679,12 @@ alioth_surface_plane(void *surface, NSUInteger plane, uint8_t **base, size_t *ro
 		[self getBytes:base bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height)
 		    mipmapLevel:0];
 	}
-	(void)alioth_surface.unlock(_shadowSurface, 0, NULL);
+	(void)alioth_surface.unlock(_shadowSurface, 0, &seed);
+	if (alioth_surface.seed != NULL) {
+		__atomic_store_n(&_shadowSeed, alioth_surface.seed(_shadowSurface), __ATOMIC_RELAXED);
+	} else {
+		__atomic_store_n(&_shadowSeed, seed, __ATOMIC_RELAXED);
+	}
 }
 
 /* (the K40's, 11-16) a memoryless texture's memory, made here at its first real use (-newTextureWithDescriptor:) */
@@ -13062,6 +13122,9 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 	if (__atomic_load_n(&alioth_ycbcr_live, __ATOMIC_RELAXED) != 0) {
 		[self aliothYCbCrRefresh];      /* (12-07, R-9 G3: on the committing thread, before the buffer is run) */
 	}
+	if (__atomic_load_n(&alioth_shadows, __ATOMIC_RELAXED) != 0) {
+		[self aliothShadowRefresh];
+	}
 	/* (2026-12-23, metal_draw_trace=N) the trace's clock, its trigger file, a frame's start or end
 	 * (alioth_trace_commit) */
 	if (__builtin_expect(alioth_trace_mode != TRACE_OFF, 0)) {
@@ -13101,6 +13164,37 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 
 				if (t != nil && [t isKindOfClass:texture_class]) {
 					(void)[(AliothMetalTexture *)t aliothYCbCrUpdate];
+				}
+			}
+		}
+	}
+}
+
+- (void)aliothShadowRefresh
+{
+	Class texture_class = [AliothMetalTexture class];
+
+	for (id item in _work) {
+		id *lists[2] = { NULL, NULL };
+		unsigned counts[2] = { 0, 0 };
+
+		if ([item isKindOfClass:[AliothMetalWork class]]) {
+			AliothMetalWork *w = item;
+
+			lists[0] = w->textures;
+			counts[0] = MIN(w->textureCount, (unsigned)RW_MAX_BUFFERS);
+			lists[1] = w->vertexTextures;
+			counts[1] = MIN(w->vertexTextureCount, (unsigned)RW_MAX_BUFFERS);
+		} else if ([item isKindOfClass:[AliothMetalBlit class]]) {
+			lists[0] = &((AliothMetalBlit *)item)->source;
+			counts[0] = 1;
+		}
+		for (unsigned l = 0; l < 2; l++) {
+			for (unsigned i = 0; i < counts[l]; i++) {
+				id t = lists[l][i];
+
+				if (t != nil && [t isKindOfClass:texture_class]) {
+					[(AliothMetalTexture *)t aliothShadowUpdate];
 				}
 			}
 		}
@@ -18600,6 +18694,7 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	AliothMetalDevice *_owner;         /* not retained: the device owns everything here */
 	NSString *_label;
 	struct rwa_argbuf_layout _layout;
+	uint64_t _memberMask;               /* bit i set when [[id(i)]] is declared */
 	BOOL _fromModule;                   /* the layout came from a shader, not descriptors */
 	AliothMetalBuffer *_destination;   /* what -setArgumentBuffer:offset: named */
 	NSUInteger _offset;
@@ -18630,6 +18725,12 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 	}
 	_owner = device;
 	_layout = *layout;
+	_memberMask = 0;
+	for (unsigned i = 0; i < _layout.member_count && i < RWA_MAX_ARGBUF_MEMBERS; i++) {
+		if (_layout.members[i].id < RWA_MAX_ARGBUF_MEMBERS) {
+			_memberMask |= 1ull << _layout.members[i].id;
+		}
+	}
 	_fromModule = fromModule;
 	return self;
 }
@@ -18746,15 +18847,10 @@ destinationBytesPerImage:(NSUInteger)image options:(NSUInteger)options
 		}
 		return NO;
 	}
-	if (index >= _layout.member_count) {
-		/* Which of the two layouts this is matters to whoever reads the line: a
-		 * shader's set is the shader's business and an application cannot change
-		 * it, while a set described with MTLArgumentDescriptors is the
-		 * application's own and the id it just used is one it did not describe. */
-		rw_print("%s was encoded at id %lu of %s that declares %u member%s\n", what,
-		         (unsigned long)index,
-		         _fromModule ? "a set a shader declares" : "an encoder this "
-		                       "application described",
+	if (index >= RWA_MAX_ARGBUF_MEMBERS || (_memberMask & (1ull << index)) == 0) {
+		rw_print("%s was encoded at id %lu which is not declared by %s (%u member%s)\n",
+		         what, (unsigned long)index,
+		         _fromModule ? "a set a shader declares" : "an encoder this application described",
 		         _layout.member_count, _layout.member_count == 1 ? "" : "s");
 		return NO;
 	}

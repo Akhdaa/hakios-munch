@@ -77,6 +77,7 @@ struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
 #include <pthread.h>
 #include <unistd.h>
 #include "util/u_gen_mipmap.h"
+#include "util/u_upload_mgr.h"
 
 /* Two seconds, the same wait air_run uses, and for the same reason: a dispatch nobody
  * waited for is not a result, and on this GPU one timeout wedges the core for the rest
@@ -232,6 +233,7 @@ struct rwa_device {
     * the register with what they are given.
     */
    unsigned ubo_offset_align, ssbo_offset_align;
+   struct u_upload_mgr *ssbo_uploader;
 
    /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
     * a sampler or a buffer can scrub it out of the records that name it. Short by
@@ -2011,6 +2013,8 @@ rwa_device_close(struct rwa_device *device)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    if (device->metal_default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->metal_default_sampler);
+   if (device->ssbo_uploader)
+      u_upload_destroy(device->ssbo_uploader);
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
    ralloc_free(device->xlat_ctx);   /* (the K40's, 11-17: the translation cache) */
@@ -4560,13 +4564,14 @@ buffer_offset_ok(const struct rwa_device *device, const struct air_resource *r,
           what, offset, b->size);
       return -1;
    }
-   if (r->kind == AIR_RESOURCE_DEVICE_BUFFER &&
+   if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->write &&
        offset % device->ssbo_offset_align != 0) {
-      say(why, why_size, "%s is bound at offset %zu, and %s declares it in the `device` "
-                         "address space, whose offsets this GPU fetches in multiples of "
-                         "%u bytes. A `constant` buffer at such an offset is uploaded "
-                         "instead; a `device` one cannot be, because the shader may write "
-                         "it and the copy would throw the writes away", what, offset,
+      say(why, why_size, "%s is bound at offset %zu, and %s declares it as a writable "
+                         "`device` buffer, whose offsets this GPU fetches in multiples of "
+                         "%u bytes. A `constant` or read-only `device` buffer at such an "
+                         "offset is uploaded instead; a writable `device` one cannot be, "
+                         "because the shader may write it and the copy would throw the "
+                         "writes away", what, offset,
           name, device->ssbo_offset_align);
       return -1;
    }
@@ -6060,6 +6065,8 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     * would leave the shader reading an unbound slot.
     */
    struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS] = { 0 };
+   struct pipe_resource *sb_temp[PIPE_MAX_SHADER_BUFFERS] = { 0 };
+   bool sb_has_temp = false;
    unsigned num_ssbo = 0, writable = 0;
 
    /* and each texture as the kind of view its own instructions ask for. A read-only
@@ -6096,7 +6103,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       if (r->argbuf_set != ~0u) {
          if (argbuf_member(r, table, table_count, name, &b, &boffset, &t, &sm, why,
                            why_size) != 0)
-            return -1;
+            goto fail;
       } else {
          switch (r->kind) {
          case AIR_RESOURCE_DEVICE_BUFFER:
@@ -6105,7 +6112,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
             /* and Metal's own offset on it, which check_bindings has already judged */
             if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
                                      why_size) != 0)
-               return -1;
+               goto fail;
             break;
          case AIR_RESOURCE_TEXTURE:
          case AIR_RESOURCE_IMAGE:
@@ -6122,33 +6129,77 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
 
       switch (r->kind) {
-      case AIR_RESOURCE_DEVICE_BUFFER:
+      case AIR_RESOURCE_DEVICE_BUFFER: {
          if (r->index >= ARRAY_SIZE(sb)) {
             say(why, why_size, "%s binds a buffer at index %u, past the %u Gallium has "
                                "slots for", name, r->index, (unsigned)ARRAY_SIZE(sb));
-            return -1;
+            goto fail;
          }
-         sb[r->index].buffer = b->res;
-         /* Metal's own `offset:`, for a member of a set and for a buffer argument
-          * alike, and an offset this GPU cannot fetch from has already been refused by
-          * name (buffer_offset_ok: a `device` buffer may be written, so the upload that
-          * serves a `constant` one would lose the writes). The SIZE is what is left of
-          * the buffer after the offset, so a shader reading past its own block reads
-          * past its binding rather than into the next one.
+         size_t left = b->size - MIN2(b->size, boffset);
+         /* Metal allows 4-byte offsets on read-only `device` buffers (e.g. Core Image
+          * vertex/fragment uniforms in Photos Edit) whereas a6xx requires 64-byte SSBO
+          * alignment. Because `!r->write`, the shader cannot mutate this slice, so we
+          * stage the slice into an aligned streaming SSBO exactly like unaligned UBOs.
+          * Writable `device` buffers at unaligned offsets are still refused in
+          * buffer_offset_ok().
           */
-         sb[r->index].buffer_offset = (unsigned)boffset;
-         sb[r->index].buffer_size = b->size - MIN2(b->size, boffset);
+         if (!r->write && boffset % device->ssbo_offset_align != 0) {
+            if (left == 0) {
+               sb[r->index].buffer = b->res;
+               sb[r->index].buffer_offset = 0;
+               sb[r->index].buffer_size = 0;
+            } else if (!b->map) {
+               say(why, why_size, "%s binds an unmapped read-only `device` buffer at "
+                                  "index %u offset %zu", name, r->index, boffset);
+               goto fail;
+            } else {
+               if (!device->ssbo_uploader) {
+                  device->ssbo_uploader = u_upload_create(pipe, 256 * 1024,
+                                                          PIPE_BIND_SHADER_BUFFER,
+                                                          PIPE_USAGE_STREAM, 0);
+                  if (!device->ssbo_uploader) {
+                     say(why, why_size, "%s could not create a staging uploader for "
+                                        "read-only `device` buffer %u at offset %zu",
+                         rwa_device_name(device), r->index, boffset);
+                     goto fail;
+                  }
+               }
+               size_t want = (r->size && r->size <= left) ? r->size : left;
+               unsigned up_offset = 0;
+               struct pipe_resource *up_res = NULL;
+               u_upload_data(device->ssbo_uploader, 0, (unsigned)want,
+                             device->ssbo_offset_align, (const char *)b->map + boffset,
+                             &up_offset, &up_res);
+               if (!up_res) {
+                  say(why, why_size, "%s could not upload %zu bytes of read-only "
+                                     "`device` buffer %u at offset %zu",
+                      rwa_device_name(device), want, r->index, boffset);
+                  goto fail;
+               }
+               pipe_resource_reference(&sb_temp[r->index], NULL);
+               sb_temp[r->index] = up_res;
+               sb_has_temp = true;
+               sb[r->index].buffer = up_res;
+               sb[r->index].buffer_offset = up_offset;
+               sb[r->index].buffer_size = (unsigned)want;
+            }
+         } else {
+            sb[r->index].buffer = b->res;
+            sb[r->index].buffer_offset = (unsigned)boffset;
+            sb[r->index].buffer_size = (unsigned)left;
+         }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
          if (r->write)
             writable |= 1u << r->index;
          break;
+      }
 
       case AIR_RESOURCE_CONSTANT_BUFFER: {
          if (r->index >= PIPE_MAX_CONSTANT_BUFFERS) {
             say(why, why_size, "%s binds a constant buffer at index %u, past the %u "
                                "Gallium has slots for", name, r->index,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS);
-            return -1;
+            goto fail;
          }
          size_t left = b->size - MIN2(b->size, boffset);
          /*
@@ -6258,7 +6309,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                say(why, why_size, "%s would not make a sampler view of the %s bound at "
                                   "texture %u", rwa_device_name(device), t->format_name,
                    r->index);
-               return -1;
+               goto fail;
             }
          }
          views[r->index] = t->view;
@@ -6305,7 +6356,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                struct pipe_sampler_state st;
                if (!sampler_state_from_air(&r->sampler, r->index, &as_metal, why, why_size) ||
                    !sampler_state_from_metal(&as_metal, &st, why, why_size))
-                  return -1;
+                  goto fail;
                own_sampler_extras(&r->sampler, &st);   /* (2026-12-22) border colour, LOD bias */
                /* One state object and not two, unlike an API sampler: this word
                 * belongs to this shader, so whether a shadow instruction reads it is
@@ -6326,7 +6377,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                                         "own word says compare_func::none, which is not "
                                         "one of MTLCompareFunction's eight: a sampler "
                                         "that was not made to compare", name, r->index);
-                     return -1;
+                     goto fail;
                   }
                   st.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
                }
@@ -6334,7 +6385,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                if (!own_sampler[r->index]) {
                   say(why, why_size, "%s would not make the sampler %s declares at index %u",
                       rwa_device_name(device), name, r->index);
-                  return -1;
+                  goto fail;
                }
             }
             samplers[r->index] = own_sampler[r->index];
@@ -6346,7 +6397,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                samplers[r->index] = metal_default_sampler(device);
                if (!samplers[r->index]) {
                   say(why, why_size, "%s would not make a sampler at all", rwa_device_name(device));
-                  return -1;
+                  goto fail;
                }
             } else {
                samplers[r->index] = (compare_sampler && compare_sampler[r->index])
@@ -6371,12 +6422,15 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       samplers[i] = default_sampler(device);
       if (!samplers[i]) {
          say(why, why_size, "%s would not make a sampler at all", rwa_device_name(device));
-         return -1;
+         goto fail;
       }
       num_samplers = MAX2(num_samplers, i + 1);
    }
    if (phases)
       phase_mark(device, RWA_DP_STAGE_WALK, &mark);
+
+   if (sb_has_temp && device->ssbo_uploader)
+      u_upload_unmap(device->ssbo_uploader);
 
    if (num_ssbo) {
       /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
@@ -6384,19 +6438,25 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       bool same = false;
 
       if (k >= 0) {
-         same = device->held[k].sb_known && device->held[k].num_ssbo == num_ssbo &&
-                device->held[k].sb_writable == writable;
-         for (unsigned i = 0; same && i < num_ssbo; i++)
-            same = device->held[k].sb[i].buffer == sb[i].buffer &&
-                   device->held[k].sb[i].buffer_offset == sb[i].buffer_offset &&
-                   device->held[k].sb[i].buffer_size == sb[i].buffer_size;
-         device->bind_counts[RWA_BC_SB]++;
-         if (same)
-            device->bind_counts[RWA_BC_SB_SAME]++;
-         memcpy(device->held[k].sb, sb, num_ssbo * sizeof(sb[0]));
-         device->held[k].num_ssbo = num_ssbo;
-         device->held[k].sb_writable = writable;
-         device->held[k].sb_known = true;
+         if (sb_has_temp) {
+            /* Staged unaligned read-only SSBOs carry fresh contents each draw; never cache them in held[k]. */
+            device->bind_counts[RWA_BC_SB]++;
+            device->held[k].sb_known = false;
+         } else {
+            same = device->held[k].sb_known && device->held[k].num_ssbo == num_ssbo &&
+                   device->held[k].sb_writable == writable;
+            for (unsigned i = 0; same && i < num_ssbo; i++)
+               same = device->held[k].sb[i].buffer == sb[i].buffer &&
+                      device->held[k].sb[i].buffer_offset == sb[i].buffer_offset &&
+                      device->held[k].sb[i].buffer_size == sb[i].buffer_size;
+            device->bind_counts[RWA_BC_SB]++;
+            if (same)
+               device->bind_counts[RWA_BC_SB_SAME]++;
+            memcpy(device->held[k].sb, sb, num_ssbo * sizeof(sb[0]));
+            device->held[k].num_ssbo = num_ssbo;
+            device->held[k].sb_writable = writable;
+            device->held[k].sb_known = true;
+         }
       }
       /* (2026-12-09, W10 P2c) metal_bind_filter=1: not bound again when the same. A write by an earlier draw of this
        * batch is ordered by the GPU's own order in the batch; a write by another batch (a blit, a dispatch) flushes
@@ -6406,6 +6466,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
          device->bind_counts[RWA_BC_SB_SKIPPED]++;
       else
          pipe->set_shader_buffers(pipe, stage, 0, num_ssbo, sb, writable);
+      if (sb_has_temp) {
+         for (unsigned i = 0; i < ARRAY_SIZE(sb_temp); i++)
+            pipe_resource_reference(&sb_temp[i], NULL);
+      }
    }
    /* (2026-12-10, W11 A2) HAKIOS_METAL_DRAW_LEAN=1: a keep_bound draw's images stay bound like its views and are bound
     * only where they differ -- none more and none fewer than this draw's, as for the views below. freedreno marks the
@@ -6476,6 +6540,13 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    if (phases)
       phase_mark(device, RWA_DP_STAGE_BIND, &mark);
    return 0;
+
+fail:
+   if (sb_has_temp) {
+      for (unsigned i = 0; i < ARRAY_SIZE(sb_temp); i++)
+         pipe_resource_reference(&sb_temp[i], NULL);
+   }
+   return -1;
 }
 
 /* Take back the views, images and samplers once the fence is in, which is why it can be
@@ -7371,23 +7442,11 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
    for (unsigned k = 0; k < n; k++) {
       struct rwa_argbuf_layout *l = &out[k];
 
-      /* The ids have to be 0..member_count-1 with nothing missing and nothing twice,
-       * because that is what makes `8 x members` the length Metal would have answered.
-       * A set that is not dense is refused by name: the alternative is an application
-       * allocating its buffer too short and encoding one member over another.
-       */
+      /* Reject duplicate ids and compute Metal's encodedLength over the highest
+       * declared [[id(n)]], allowing sparse argument buffer indices. */
       uint64_t seen = 0;
+      unsigned max_id = 0;
       for (unsigned i = 0; i < l->member_count; i++) {
-         if (l->members[i].id >= l->member_count) {
-            say(why, why_size, "the argument buffer %s declares at Metal buffer index %u "
-                               "has %u members and one of them (`%s`) is id %u: Metal's "
-                               "encodedLength is over the highest id, so this library "
-                               "will not answer a length for a set whose ids have a gap "
-                               "in them", name, l->metal_index, l->member_count,
-                l->members[i].name, l->members[i].id);
-            ralloc_free(mem_ctx);
-            return -1;
-         }
          if (seen & (1ull << l->members[i].id)) {
             say(why, why_size, "two members of the argument buffer %s declares at Metal "
                                "buffer index %u are both id %u", name, l->metal_index,
@@ -7396,8 +7455,10 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
             return -1;
          }
          seen |= 1ull << l->members[i].id;
+         if (l->members[i].id > max_id)
+            max_id = l->members[i].id;
       }
-      l->encoded_length = 8 * l->member_count;
+      l->encoded_length = l->member_count ? 8 * (max_id + 1) : 0;
    }
 
    if (count)

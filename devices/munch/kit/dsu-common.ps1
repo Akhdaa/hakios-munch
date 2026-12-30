@@ -215,7 +215,8 @@ function Remove-DsuBindingCache {
 }
 
 function Confirm-Dsu([string]$Word) {
-    if ((Read-Host "Type $Word to continue") -cne $Word) { throw 'Cancelled.' }
+    try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
+    if (([string](Read-Host "Type $Word to continue")).Trim() -ine $Word) { throw 'Cancelled.' }
 }
 
 function Get-DsuLocalSize {

@@ -63,7 +63,7 @@ try {
             Write-Host 'PLAN: stage and verify system.apfs in RAM, then list all system_gsi write ranges before confirming UPDATE.'
         } elseif ($Persist) {
             $mode = if ($Archive) { 'archive slots at offsets 8 GiB and 10 GiB' } else { 'HFS+ from offset 1 MiB' }
-            Write-Host "PLAN: load and verify system_gsi, then list userdata_gsi claim marker and $mode before confirming KEEP."
+            Write-Host "PLAN: load and verify system_gsi, then arm userdata_gsi $mode ranges and start iOS."
         } else {
             Write-Host 'PLAN: load and verify system_gsi into RAM, and automatically keep /private/var on userdata_gsi when a DSU data area is installed (otherwise RAM-backed).'
             if ($DryRun -and $kitApps -and (Test-Path -LiteralPath $source -PathType Leaf)) {
@@ -198,6 +198,7 @@ try {
         Remove-Item -LiteralPath $temp -Force
         $temp = $null
         $hex = $size.ToString('x')
+        Write-Host 'Loading system_gsi from DSU and verifying SHA-256...'
         try {
             $null = Invoke-DsuFastboot $target @('oem', 'dsu', 'load', $hex) 120
             Assert-DsuVerify $target
@@ -210,9 +211,8 @@ try {
         }
         if ($mode -ne 0) {
             $plan = if ($mode -eq 2) { 'archive' } else { 'hfs' }
-            Write-Host (Invoke-DsuFastboot $target @('oem', 'dsu', 'plan', $plan) 120)
-            Write-Host 'The kernel may write in these userdata_gsi ranges for the session.'
-            Confirm-Dsu 'KEEP'
+            $null = Invoke-DsuFastboot $target @('oem', 'dsu', 'plan', $plan) 120
+            Write-Host "DSU keep-data ($plan) ranges armed; starting iOS..."
         }
         $null = Invoke-DsuFastboot $target @('oem', 'run')
         $started = $true

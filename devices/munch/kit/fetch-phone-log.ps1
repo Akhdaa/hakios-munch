@@ -63,13 +63,9 @@ if (Test-Path -LiteralPath $ipFile -PathType Leaf) {
     $last = "$(Get-Content -LiteralPath $ipFile -TotalCount 1)".Trim()
     if ($last -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $last = '' }
 }
-$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-    Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
-$addr = if ($route) {
-    Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } | Select-Object -First 1
-}
-$prefix = if ($addr) { $addr.IPAddress.Substring(0, $addr.IPAddress.LastIndexOf('.') + 1) } else { '' }
+$subnets = @(Get-LocalIPv4Subnets)
+$prefix = if ($subnets.Count) { $subnets[0].Prefix } else { '' }
+$hosts = @()
 
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $found = $null
@@ -81,20 +77,39 @@ if ($Phone) {
     $found = Find-AppsPhone @($UsbHint) $token $clock 3000
 }
 if (!$Phone -and !$found) {
-    if (!$addr) {
+    if (!$subnets.Count) {
         Write-Host 'This PC has no local network address: connect it to the same Wi-Fi as the phone (or give the phone''s with -Phone IP).' -ForegroundColor Yellow
         exit 1
     }
-    $hosts = @(1..254 | ForEach-Object { "$prefix$_" } | Where-Object { $_ -ne $addr.IPAddress })
-    if ($last -and $last -ne $UsbHint -and $last.StartsWith($prefix)) {
+    $lastInSubnet = $false
+    foreach ($subnet in $subnets) {
+        if ($last -and $last.StartsWith($subnet.Prefix)) { $lastInSubnet = $true; break }
+    }
+    if ($last -and $last -ne $UsbHint -and $lastInSubnet) {
         Write-Host "Trying the phone's last address, $last..."
         $clock.Restart()
         $found = Find-AppsPhone @($last) $token $clock 3000
     }
     if (!$found) {
-        Write-Host "Looking for the phone in ${prefix}0/24..."
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        $found = Find-AppsPhone $hosts $token $clock 5000
+        Write-Host 'Looking for the phone on the local network...'
+        $udpHosts = @(Find-AppsPhoneUdp 5500)
+        if ($udpHosts.Count) {
+            $clock.Restart()
+            $found = Find-AppsPhone $udpHosts $token $clock 3000
+        }
+    }
+    if (!$found) {
+        $allHosts = [Collections.Generic.List[string]]::new()
+        foreach ($subnet in $subnets) {
+            $p = $subnet.Prefix
+            Write-Host "Looking for the phone in ${p}0/24..."
+            $subHosts = @(1..254 | ForEach-Object { "$p$_" } | Where-Object { $_ -ne $subnet.IP })
+            foreach ($h in $subHosts) { $allHosts.Add($h) }
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $found = Find-AppsPhone $subHosts $token $clock 5000
+            if ($found) { break }
+        }
+        $hosts = @($allHosts)
     }
 }
 if (!$found) {
