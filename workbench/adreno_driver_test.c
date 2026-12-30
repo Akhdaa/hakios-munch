@@ -210,6 +210,7 @@ in_memory(const void *table)
 #include "board/board.c"
 #include "board/soc.h"
 const struct cmd_db_header *darwin_soc_cmd_db(void) { return NULL; }    /* (no list of RPMh's: these scenarios ask for no rail) */
+uint32_t darwin_thermal_step(uint32_t *of) { if (of != NULL) *of = 0; return 0; }
 #include "board/adreno.c"
 #include "board/adreno_queue.c"
 #include "board/adreno_address.c"

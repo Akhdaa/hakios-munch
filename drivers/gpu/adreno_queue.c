@@ -278,7 +278,7 @@ adreno_queue_start(void)
 	adreno_addresses_start();
 	adreno_is.kept = true;
 	if (gpu_dcvs != 0) {
-		thread_t t = THREAD_NULL;
+		thread_t t = NULL;
 		gpu_dcvs_stop = false;
 		gpu_dcvs_running = true;
 		if (kernel_thread_start(gpu_dcvs_thread, NULL, &t) == KERN_SUCCESS) {
