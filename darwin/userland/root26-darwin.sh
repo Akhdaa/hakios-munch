@@ -164,7 +164,10 @@ if [ "${APPLE_AUTH_STORE:-0}" != "1" ]; then
 	      "$T/lib/libdarwin-appleaccount.dylib" "$T/lib/libdarwin-followup.dylib"
 fi
 if [ "${STORE_GET:-0}" != "1" ]; then
-	rm -f "$T/lib/libdarwin-storeget.dylib" "$T/lib/libdarwin-bgassets.dylib" "$T/lib/libdarwin-fullfsync.dylib"
+	rm -f "$T/lib/libdarwin-storeget.dylib" "$T/lib/libdarwin-bgassets.dylib"
+fi
+if [ "${INSTALLER:-0}" != "1" ] && [ "${STORE_GET:-0}" != "1" ]; then
+	rm -f "$T/lib/libdarwin-fullfsync.dylib"
 fi
 if [ "${STORE_PAGES:-0}" != "1" ]; then
 	rm -f "$T/lib/libdarwin-storepages.dylib"
@@ -717,7 +720,7 @@ UANISH
 	printf 'd\t755\t0\t0\t/private/var/db/unixnu-auth\nd\t700\t0\t0\t/private/var/db/unixnu-auth/fairplay\nf\t644\t0\t0\t/private/var/db/unixnu-auth/anisette_url.txt\t/var/db/unixnu-auth/anisette_url.txt\n' >> "$T/etc/var.skel"
 	[ -f "$T/lib/libdarwin-accountpane.dylib" ] && echo "/darwin/lib/libdarwin-accountpane.dylib Preferences" >> "$T/etc/inject.conf"
 	[ -f "$T/lib/libdarwin-appleaccount.dylib" ] && echo "/darwin/lib/libdarwin-appleaccount.dylib appleaccountd" >> "$T/etc/inject.conf"
-	[ -f "$T/lib/libdarwin-followup.dylib" ] && echo "/darwin/lib/libdarwin-followup.dylib SpringBoard Preferences appleaccountd accountsd akd" >> "$T/etc/inject.conf"
+	[ -f "$T/lib/libdarwin-followup.dylib" ] && echo "/darwin/lib/libdarwin-followup.dylib SpringBoard Preferences appleaccountd accountsd akd followupd" >> "$T/etc/inject.conf"
 fi
 # Opt-in Phase 11C: STORE_GET=1 (App Store Get/Cloud/Update + key row + Background Assets) and STORE_PAGES=1
 if [ "${STORE_GET:-0}" = "1" ]; then
