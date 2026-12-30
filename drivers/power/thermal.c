@@ -98,6 +98,7 @@ static bool governed[TH_DOMAINS];               /* ... whose row the governor se
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
 static volatile uint32_t step, most;
+static volatile int32_t running, pressure;
 
 #define DARWIN_MMIO_SYNC
 #include "mmio.h"
@@ -255,12 +256,31 @@ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to
 
 static int poke;
 
+static int32_t
+th_pressure_level(int32_t t, uint32_t s, uint32_t m, const struct th_policy *p, int32_t cur)
+{
+	if (t == TH_NONE) {
+		return cur;
+	}
+	if (t >= p->critical || (m > 0 && s >= m)) {
+		return 3;       /* trapping (NSProcessInfoThermalStateCritical) */
+	}
+	if (t >= p->trip + 100 || (m > 0 && s >= (m + 1) / 2)) {
+		return 2;       /* heavy (NSProcessInfoThermalStateSerious) */
+	}
+	if (s > 0 || t >= p->trip) {
+		return 1;       /* moderate (NSProcessInfoThermalStateFair) */
+	}
+	return 0;               /* nominal */
+}
+
 static void
 th_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t looks = 0, said_step = 0;
 	bool held_for_silence = false;          /* (said once each time it begins) */
 
+	running = 1;
 	for (;;) {
 		unsigned which = 0, silent = 0;
 		int32_t t = read_hottest(&which, &silent);
@@ -307,6 +327,7 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				said_step = step;
 			}
 		}
+		pressure = th_pressure_level(t, step, most, &in_force, pressure);
 		if (looks++ % 10 == 0) {
 			char degrees[16];
 
@@ -337,6 +358,10 @@ SYSCTL_UINT(_hw_thermal, OID_AUTO, step, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATI
     "how far held back");
 SYSCTL_UINT(_hw_thermal, OID_AUTO, most, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &most), 0,
     "how far it can be held back");
+SYSCTL_INT(_hw_thermal, OID_AUTO, running, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &running), 0,
+    "1 when the thermal monitor thread is running");
+SYSCTL_INT(_hw_thermal, OID_AUTO, pressure, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &pressure), 0,
+    "Darwin thermal pressure level (0 nominal, 1 moderate, 2 heavy, 3 trapping)");
 /* a threshold root sets: 0 to TH_THRESHOLD_MOST, or refused (EINVAL) and left as it was */
 static int
 sysctl_threshold SYSCTL_HANDLER_ARGS
