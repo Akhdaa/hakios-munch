@@ -232,7 +232,8 @@ INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd conta
 /redwood/lib/libhakios.at.dylib assistivetouchd${BT_INJECT:-}"}
 if [ -z "$INJECT_SET" ] && is_munch; then
 	INJECT="$INJECT
-/redwood/lib/libhakios.notify.dylib *.app *.appex"
+/redwood/lib/libhakios.notify.dylib *.app *.appex
+/redwood/lib/libhakios.vtfix.dylib *.app"
 fi
 if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 	INJECT="$INJECT
@@ -246,11 +247,11 @@ fi
 if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.anisette16.dylib akd
-/redwood/lib/libhakios.keychain16.dylib akd accountsd appleaccountd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored cdpd cloudd com.apple.sbd ProtectedCloudKeySyncing bird cloudphotod ckdiscretionaryd
-/redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService
+/redwood/lib/libhakios.keychain16.dylib akd accountsd appleaccountd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored cdpd cloudd com.apple.sbd ProtectedCloudKeySyncing bird cloudphotod ckdiscretionaryd dataaccessd calaccessd mstreamd
+/redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService dataaccessd calaccessd mstreamd
 /redwood/lib/libhakios.store16.dylib accountsd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored
 /redwood/lib/libhakios.compat16.dylib AppStore appstored amsaccountsd installd
-/redwood/lib/libhakios.icloud16.dylib cdpd cloudd
+/redwood/lib/libhakios.icloud16.dylib cdpd cloudd findmydeviced
 /redwood/lib/libhakios.apns16.dylib apsd
 /redwood/lib/libhakios.fairplay.dylib fairplayd.H2"
 fi
@@ -638,6 +639,7 @@ fi
 if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	mkdir -p root/lib
 	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework IOKit -o root/bin/munch_keybag_boot src/munch_keybag_boot.c
+	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework CoreFoundation -framework IOKit -o root/bin/keybag_load src/keybag_load.c
 	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -fblocks -dynamiclib -framework CoreFoundation -lobjc \
 	    -install_name /redwood/lib/libhakios.munch-passcode.dylib \
 	    -o root/lib/libhakios.munch-passcode.dylib src/munch_passcode_relock.c
@@ -818,6 +820,10 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# The notification hooks from Alioth's UI injector and AssistiveTouch's Home fallback.
 		$DYN -fblocks -dynamiclib -install_name /redwood/lib/libhakios.notify.dylib -lobjc \
 			-o obj/libhakios.notify.dylib src/inject_notify.c
+		# Ported from printlndarling/hakios-thyme 54c5dce5: VideoToolbox software fallback for broken YUV codecs.
+		$DYN -Os -Wl,-dead_strip -Wl,-x -dynamiclib -install_name /redwood/lib/libhakios.vtfix.dylib \
+			-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+			-o obj/libhakios.vtfix.dylib src/inject_vtfix.c
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.at.dylib -lobjc \
 			-o obj/libhakios.at.dylib src/inject_at.c
 		if [ -z "$FLASHBOOT" ]; then
@@ -1041,6 +1047,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.motion.dylib ] && cp obj/libhakios.motion.dylib root/lib/
 	[ -f obj/libhakios.notify.dylib ] && cp obj/libhakios.notify.dylib root/lib/
+	[ -f obj/libhakios.vtfix.dylib ] && cp obj/libhakios.vtfix.dylib root/lib/
 	[ -f obj/libhakios.at.dylib ] && cp obj/libhakios.at.dylib root/lib/
 	if [ -z "$FLASHBOOT" ]; then
 		for dylib in libhakios.pb.dylib libhakios.search.dylib libhakios.lsd.dylib; do

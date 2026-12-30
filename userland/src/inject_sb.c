@@ -1252,6 +1252,21 @@ unlock(void)
 		say("hakios: unlock: SBLockScreenManager is not what it was\n");
 		return;
 	}
+	/* Ported from printlndarling/hakios-thyme bfa95d69: never force-unlock when a passcode is set and locked. */
+	{
+		Class uiapp = objc_getClass("UIApplication");
+		id app = uiapp ? ((id (*)(Class, SEL))objc_msgSend)(uiapp, sel_registerName("sharedApplication")) : nil;
+		id auth = app && class_respondsToSelector(object_getClass(app), sel_registerName("authenticationController"))
+		    ? ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("authenticationController")) : nil;
+		if (auth != nil &&
+		    class_respondsToSelector(object_getClass(auth), sel_registerName("hasPasscodeSet")) &&
+		    class_respondsToSelector(object_getClass(auth), sel_registerName("isAuthenticated")) &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(auth, sel_registerName("hasPasscodeSet")) &&
+		    !((BOOL (*)(id, SEL))objc_msgSend)(auth, sel_registerName("isAuthenticated"))) {
+			say("hakios: unlock: passcode is set and user is not authenticated; leaving lock screen up\n");
+			return;
+		}
+	}
 	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
 	if (manager == NULL) {
 		say("hakios: unlock: no lock screen manager yet\n");

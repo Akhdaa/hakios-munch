@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/mk-appleid-deps.sh: apple-auth v0.1.3 (MIT) and mbedTLS v3.6.2 (Apache-2.0) for iOS 16.5 arm64, what userland/build.sh
+# tools/mk-appleid-deps.sh: apple-auth v0.1.6 (MIT) and mbedTLS v3.6.2 (Apache-2.0) for iOS 16.5 arm64, what userland/build.sh
 # APPLEID=1 links munch_anisetted with, in xnu-deps/build/appleid (APPLEID_DEPS=). apple-auth gets nx789j-hakios-ios26's
 # patches/apple-auth-store-v1-md.patch (tools/appleid/). Needs cmake and ninja on PATH.
 set -euo pipefail
@@ -10,7 +10,7 @@ mkdir -p "$D"
 cd "$D"
 [ -d mbedtls ] || { git clone -q --depth 1 -b v3.6.2 https://github.com/Mbed-TLS/mbedtls; git -C mbedtls submodule update --init --depth 1 -q; }
 if [ ! -d apple-auth ]; then
-	git clone -q --depth 1 -b v0.1.3 https://github.com/apple-auth/apple-auth
+	git clone -q --depth 1 -b v0.1.6 https://github.com/apple-auth/apple-auth
 	git -C apple-auth apply "$ROOT/tools/appleid/apple-auth-store-v1-md.patch"
 fi
 cat > ios.cmake <<CMAKE

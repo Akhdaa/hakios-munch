@@ -44,8 +44,8 @@
 #include <zlib.h>
 
 #define LOG_DIR         "/private/var/log/hakios"
-#define LOG_CAP         (256ull << 20)          /* one boot's file at most */
-#define DIR_CAP         (1024ull << 20)         /* all of them together */
+#define LOG_CAP         (48ull << 20)           /* one boot's files at most (RAM-backed /private/var) */
+#define DIR_CAP         (64ull << 20)           /* all console logs together on ramfs */
 #define CHUNK           (256 * 1024)            /* what the kernel gives in one call at most (CONSLOG_MAX) */
 #define MAX_FILES       512
 
@@ -249,7 +249,14 @@ pack_file(const char *name)
 		unlink(src);                                     /* (packed before an end that came before the unlink) */
 		return 0;
 	}
-	if (stat(src, &st) != 0 || (in = open(src, O_RDONLY)) < 0) {
+	if (stat(src, &st) != 0) {
+		return -1;
+	}
+	if (st.st_size == 0) {
+		unlink(src);
+		return 0;
+	}
+	if ((in = open(src, O_RDONLY)) < 0) {
 		return -1;
 	}
 	out = open(part, O_WRONLY | O_CREAT | O_NOFOLLOW | O_TRUNC, 0600);
@@ -327,6 +334,73 @@ pack_loop(void *arg)
 	return NULL;
 }
 
+/* remove oldest closed console-* files (never live_name) past target_cap, or at least one on ENOSPC */
+static bool
+prune_closed(uint64_t target_cap, bool at_least_one)
+{
+	char *names[MAX_FILES], live[sizeof(live_name)];
+	unsigned long long sizes[MAX_FILES], total = 0;
+	int count = 0, removed = 0;
+	DIR *d = opendir(LOG_DIR);
+	struct dirent *e;
+
+	if (d == NULL) {
+		return false;
+	}
+	pthread_mutex_lock(&seg_lock);
+	strlcpy(live, live_name, sizeof(live));
+	pthread_mutex_unlock(&seg_lock);
+	while ((e = readdir(d)) != NULL) {
+		char path[1024];
+		struct stat st;
+		size_t nl = strlen(e->d_name);
+
+		if (strncmp(e->d_name, "console-", 8) != 0 || (nl > 5 && strcmp(e->d_name + nl - 5, ".part") == 0)) {
+			continue;
+		}
+		snprintf(path, sizeof(path), "%s/%s", LOG_DIR, e->d_name);
+		if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+			continue;
+		}
+		total += (unsigned long long)st.st_size;
+		if (live[0] != '\0' && strcmp(e->d_name, live) == 0) {
+			continue;
+		}
+		if (count < MAX_FILES) {
+			names[count] = strdup(e->d_name);
+			sizes[count] = (unsigned long long)st.st_size;
+			if (names[count] != NULL) {
+				count++;
+			}
+		}
+	}
+	closedir(d);
+	for (int i = 1; i < count; i++) {
+		for (int j = i; j > 0 && by_name(&names[j - 1], &names[j]) > 0; j--) {
+			char *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t;
+			unsigned long long s = sizes[j]; sizes[j] = sizes[j - 1]; sizes[j - 1] = s;
+		}
+	}
+	for (int i = 0; i < count && ((at_least_one && removed == 0) || (target_cap > 0 && total > target_cap)); i++) {
+		char path[1024];
+
+		snprintf(path, sizeof(path), "%s/%s", LOG_DIR, names[i]);
+		if (unlink(path) == 0) {
+			total = total > sizes[i] ? total - sizes[i] : 0;
+			removed++;
+			if (boot_stamp[0] != '\0' && strncmp(names[i] + 8, boot_stamp, strlen(boot_stamp)) == 0) {
+				pthread_mutex_lock(&seg_lock);
+				boot_closed = boot_closed > sizes[i] ? boot_closed - sizes[i] : 0;
+				pthread_mutex_unlock(&seg_lock);
+			}
+		}
+	}
+	for (int i = 0; i < count; i++) {
+		free(names[i]);
+	}
+	return removed > 0;
+}
+
 /* .part files an end left behind (their NAME is still there) */
 static void
 remove_parts(void)
@@ -375,7 +449,7 @@ seg_open(void)
  * of RING bytes, its totals in and out. A disk that stalls for seconds costs nothing until RING is full; past that the
  * newest characters are dropped and said so in the file.
  */
-#define RING            (16u << 20)
+#define RING            (4u << 20)
 static char *ring;
 static uint64_t ring_in, ring_out, ring_dropped;
 static pthread_mutex_t ring_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -438,18 +512,48 @@ write_out(void *arg)
 			write(out_fd, note, (size_t)k);
 		}
 		if (n != 0) {
-			if (write(out_fd, ring + at, n) != (ssize_t)n) {
-				say("%s: %s: stopping\n", path, strerror(errno));
-				exit(1);
-			}
-			written += n;
-			pthread_mutex_lock(&ring_lock);
-			ring_out += n;
-			pthread_mutex_unlock(&ring_lock);
-			if (seg_cap != 0) {
-				pthread_mutex_lock(&seg_lock);
-				seg_written += n;
-				pthread_mutex_unlock(&seg_lock);
+			static time_t last_nospc_log = 0;
+			size_t off = 0;
+
+			while (off < n) {
+				ssize_t w = write(out_fd, ring + at + off, n - off);
+
+				if (w > 0) {
+					off += (size_t)w;
+					written += (uint64_t)w;
+					pthread_mutex_lock(&ring_lock);
+					ring_out += (uint64_t)w;
+					pthread_mutex_unlock(&ring_lock);
+					if (seg_cap != 0) {
+						pthread_mutex_lock(&seg_lock);
+						seg_written += (uint64_t)w;
+						pthread_mutex_unlock(&seg_lock);
+					}
+					continue;
+				}
+				if (w < 0 && errno == EINTR) {
+					continue;
+				}
+				int err = w < 0 ? errno : ENOSPC;
+				if (err == ENOSPC || err == ENOMEM) {
+					if (prune_closed(0, true)) {
+						continue;
+					}
+					time_t now_t = time(NULL);
+					if (now_t - last_nospc_log >= 60) {
+						say("%s: %s: pausing writes until space returns\n", path, strerror(err));
+						last_nospc_log = now_t;
+					}
+					pthread_mutex_lock(&ring_lock);
+					ring_out += (uint64_t)(n - off);
+					pthread_mutex_unlock(&ring_lock);
+					sleep(5);
+					break;
+				}
+				say("%s: %s: stopping writes\n", path, strerror(err));
+				for (;;) {
+					pause();                 /* (ending would only have launchd start it again) */
+				}
 			}
 		}
 		/* logsave_rotate: a full segment closed (the packer told), the next one opened */
@@ -466,6 +570,7 @@ write_out(void *arg)
 				close(out_fd);
 				out_fd = fd;
 				synced = time(NULL);
+				prune_closed(DIR_CAP, false);
 				pthread_mutex_lock(&seg_lock);
 				pthread_cond_signal(&seg_closed);
 				pthread_mutex_unlock(&seg_lock);
@@ -581,9 +686,9 @@ main(void)
 {
 	long arg = boot_value("logsave");
 	long rotate = boot_value("logsave_rotate");
-	/* (alioth c434612) on by default: segments of 16 MB; logsave_rotate=0 is off */
+	/* (alioth c434612) on by default: segments of 4 MB on RAM-backed /private/var; logsave_rotate=0 is off */
 	if (rotate < 0) {
-		rotate = 16;
+		rotate = 4;
 	}
 	struct statfs fs;
 	struct conslog_head *head;
@@ -603,8 +708,11 @@ main(void)
 		say("this kernel has no kern.hakios.conslog: nothing to keep\n");
 		return 0;
 	}
-	if (statfs("/private/var", &fs) != 0 || strcmp(fs.f_fstypename, "ramfs") != 0) {
-		say("logsave requires RAM-backed /private/var\n");
+	bool var_ok = statfs("/private/var", &fs) == 0 &&
+	    (strcmp(fs.f_fstypename, "ramfs") == 0 ||
+	    (boot_value("dsu_data") == 1 && strcmp(fs.f_fstypename, "hfs") == 0));
+	if (!var_ok) {
+		say("logsave requires RAM-backed or DSU /private/var\n");
 		return 0;
 	}
 	mkdir("/private/var/log", 0755);
@@ -619,7 +727,8 @@ main(void)
 		fd = seg_open();
 		snprintf(path, sizeof(path), "%s/%s", LOG_DIR, live_name);
 	} else {
-		snprintf(path, sizeof(path), "%s/console-%s.log", LOG_DIR, stamp);
+		snprintf(live_name, sizeof(live_name), "console-%s.log", stamp);
+		snprintf(path, sizeof(path), "%s/%s", LOG_DIR, live_name);
 		fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_EXCL, 0600);
 	}
 	if (fd < 0) {

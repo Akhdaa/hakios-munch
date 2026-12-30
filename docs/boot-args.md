@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **983 arguments**: 720 read by the kernel, 43 by the loader, 288 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **985 arguments**: 722 read by the kernel, 43 by the loader, 288 by user space (one is read in more than one place).
 
 ## Defaults on POCO F4 (`munch`)
 
@@ -194,7 +194,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 |---|---|---|
 | `lang` | (unset) | Seed RAM preferences before launchd (e.g. zh-Hans, zh-Hant). |
 | `logsave` | 1 | 0 disables capturing the console into RAM-backed /private/var/log/hakios. |
-| `logsave_rotate` | 16 | Rotate logs at N MiB and compress closed segments (0: one file per boot). |
+| `logsave_rotate` | 4 | Rotate logs at N MiB and compress closed segments (0: one file per boot). |
 | `loader_return_wall` | 0 | 1 counts loader_return_after on CNTVCT_EL0 so sleep still counts toward the deadline. |
 | `lsd_hrn` | 1 | 0 leaves +[LSHRNSupport deviceConfiguredForHRN] unpatched. |
 | `mad_eap` | 0 | 1 makes the 802.1X client's MobileActivation query return unavailable immediately. |
@@ -205,7 +205,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 ## Complete source catalogue
 
-### GPU and display (209)
+### GPU and display (211)
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
@@ -243,6 +243,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `disp_census` | K | `munch_dsi.c` | `CONFIG_DISP_CENSUS` |  | 1 logs frame delivery while the panel sleeps and measures wake time. |
 | `disp_off_ar` | K | `munch_dsi.c` | `CONFIG_DISP_OFF_AR` |  | 1 pauses display autorefresh while the panel sleeps. |
 | `display_probe` | K | `hakios.adreno.c` | `CONFIG_DISPLAY_PROBE` |  | before any step: read what the firmware left the display controller doing (display_probe() below; two clocks are turned on, nothing else written) |
+| `fb_applayer` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_APPLAYER` |  |  |
 | `fb_back` | KL | `MiniIOMobileFramebuffer.cpp`, `loader.c` | `CONFIG_FB_BACK` |  | 1 reserves an EFI RAM back-buffer for tear-free CPU-composited flips on TE (munch-specific; 0 uses single buffer). |
 | `fb_backlight` | KU | `MiniIOMobileFramebuffer.cpp`, `inject.c`, `inject_sb.c`, `munch_dsi.c` | `CONFIG_FB_BACKLIGHT` |  |  |
 | `fb_beam` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BEAM` |  | frames written to the panel's memory whenever their beat comes, as before |
@@ -350,6 +351,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `gpu_inval_scan` | K | `hakios.gpu.cpp` | `CONFIG_GPU_INVAL_SCAN` |  |  |
 | `gpu_irq` | K | `hakios.adreno.c` | `CONFIG_GPU_IRQ` |  |  |
 | `gpu_keep` | K | `hakios.gpu.cpp` | `CONFIG_GPU_KEEP` |  |  |
+| `gpu_ledger` | K | `hakios.gpu.cpp` | `CONFIG_GPU_LEDGER` |  |  |
 | `gpu_level` | K | `hakios.adreno.c` | `CONFIG_GPU_LEVEL` |  |  |
 | `gpu_log` | K | `hakios.adreno.c` | `CONFIG_GPU_LOG` |  |  |
 | `gpu_opp` | K | `hakios.adreno.c` | `CONFIG_GPU_OPP` |  | 1 enables full Adreno A650 OPP frequency table (305-670 MHz). |
@@ -423,7 +425,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
-| `munch_passcode` | KLU | `MiniAppleKeyStore.cpp`, `init.c`, `inject_sb.c`, `loader.c` | `CONFIG_MUNCH_PASSCODE` |  | Enable the session-only keybag on the Munch RAM loader |
+| `munch_passcode` | KLU | `GenericARMPE.cpp`, `MiniAppleKeyStore.cpp`, `init.c`, `inject_sb.c`, `loader.c` | `CONFIG_MUNCH_PASSCODE` |  | Enable the session-only keybag on the Munch RAM loader |
 | `privs` | K | `kern_minimac.c` | `CONFIG_PRIVS` |  |  |
 | `sbx` | K | `kern_minimac.c` | `CONFIG_SBX` |  |  |
 
@@ -759,7 +761,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `apfs_write_byte` | K | `hakios.apfs_check.c` | `CONFIG_APFS_WRITE_BYTE` |  | what to fill them with (default 0xa5) |
 | `apfs_write_len` | K | `hakios.apfs_check.c` | `CONFIG_APFS_WRITE_LEN` |  | how many bytes (default 4096, at most APFS_WRITE_MAX) |
 | `apfs_write_path` | K | `hakios.apfs_check.c` | `CONFIG_APFS_WRITE_PATH` |  | the file in it, by path from the volume's root |
-| `dsu_data` | KLU | `(patch)`, `hakios.ufs.c`, `init.c`, `ipainstall.m`, `loader.c` | `CONFIG_DSU_DATA` |  | 1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map). |
+| `dsu_data` | KLU | `(patch)`, `gnss_bootargs.h`, `gnss_feed.m`, `hakios.munch_x55.c`, `hakios.ufs.c`, `init.c`, `ipainstall.m`, `loader.c`, `loc_enable.m`, `logsave.c` | `CONFIG_DSU_DATA` |  | 1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map). |
 | `ufs_bench` | K | `hakios.ufs.c` | `CONFIG_UFS_BENCH` |  | what one request through the loader costs, by size |
 | `ufs_check` | K | `hakios.ufs.c` | `CONFIG_UFS_CHECK` |  |  |
 | `ufs_native` | KLU | `hakios.ufs.c`, `init.c`, `loader.c` | `CONFIG_UFS_NATIVE` |  | through this kernel's own driver instead, its own transfer list in the controller for the run, if all is as expected; 2: only look; 3: a dry run -- |

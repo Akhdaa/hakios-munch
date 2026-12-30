@@ -7,8 +7,7 @@ $DsuKeepFree = [int64]10GB
 $DsuImage = Join-Path $PSScriptRoot 'system.apfs'
 $DsuAdb = Join-Path $PSScriptRoot 'bin\adb.exe'
 $DsuFastboot = Join-Path $PSScriptRoot 'bin\fastboot.exe'
-$DsuDataDir = '/data/gsi/dsu/dsu'
-$DsuMapFile = '/metadata/gsi/dsu/dsu/lp_metadata'
+$DsuCacheFile = Join-Path $PSScriptRoot 'dsu-binding.json'
 
 function Invoke-DsuTool([string]$Tool, [string[]]$Arguments, [int]$Timeout = 30) {
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -21,6 +20,9 @@ function Invoke-DsuTool([string]$Tool, [string[]]$Arguments, [int]$Timeout = 30)
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    if ($start.EnvironmentVariables.ContainsKey('ANDROID_SERIAL')) {
+        $start.EnvironmentVariables.Remove('ANDROID_SERIAL')
+    }
     $process = [Diagnostics.Process]::Start($start)
     try {
         $output = $process.StandardOutput.ReadToEndAsync()
@@ -31,6 +33,17 @@ function Invoke-DsuTool([string]$Tool, [string[]]$Arguments, [int]$Timeout = 30)
         }
         if ($process.ExitCode -ne 0) {
             # Platform tools can put identifiers or Android service details in their error output.
+            # Forward only short, safe fastboot remote reasons (e.g. from xnuloader).
+            if ($Tool -eq $DsuFastboot) {
+                $errOut = $errors.Result + "`n" + $output.Result
+                $remote = [regex]::Match($errOut, "FAILED \(remote:\s*'?([A-Za-z0-9 _,.;:/()-]{1,120}?)'?\)")
+                if ($remote.Success) {
+                    $reason = $remote.Groups[1].Value.Trim()
+                    if ($reason -and $reason -notmatch '(?i)serial' -and $reason -notmatch '[0-9a-fA-F]{8,}') {
+                        throw "The platform tool reported exit code $($process.ExitCode) ($reason)."
+                    }
+                }
+            }
             throw "The platform tool reported exit code $($process.ExitCode)."
         }
         return ($output.Result + "`n" + $errors.Result).Trim()
@@ -39,11 +52,45 @@ function Invoke-DsuTool([string]$Tool, [string[]]$Arguments, [int]$Timeout = 30)
     }
 }
 
-function Invoke-DsuAdb([string[]]$Arguments, [int]$Timeout = 30) {
-    if ($Serial -cnotmatch '^[a-zA-Z0-9_-]{1,80}$') {
-        throw 'Supply the USB Android device with -Serial or ANDROID_SERIAL.'
+$script:DsuAdbDevice = ''
+
+function Resolve-DsuAdbDevice {
+    if ($script:DsuAdbDevice) {
+        return $script:DsuAdbDevice
     }
-    Invoke-DsuTool $DsuAdb (@('-s', $Serial) + $Arguments) $Timeout
+    $wanted = $script:Serial
+    if (![string]::IsNullOrWhiteSpace($wanted) -and $wanted -cnotmatch '^[a-zA-Z0-9_-]{1,80}$') {
+        throw 'Supply a valid USB Android device with -Serial or ANDROID_SERIAL.'
+    }
+    $list = Invoke-DsuTool $DsuAdb @('devices')
+    $devs = @([regex]::Matches($list, '(?m)^([A-Za-z0-9_-]+)\s+device\s*$') | ForEach-Object { $_.Groups[1].Value })
+    if ($wanted) {
+        if ($wanted -cin $devs) {
+            $script:DsuAdbDevice = $wanted
+            return $script:DsuAdbDevice
+        }
+        if ($env:ANDROID_SERIAL -and $wanted -ceq $env:ANDROID_SERIAL -and $devs.Count -eq 1) {
+            $script:DsuAdbDevice = $devs[0]
+            return $script:DsuAdbDevice
+        }
+        if ($devs.Count -eq 0) {
+            throw 'No Android USB device found. Connect the POCO F4 in Android with USB debugging enabled.'
+        }
+        throw 'The specified Android USB device was not found in adb devices.'
+    }
+    if ($devs.Count -eq 0) {
+        throw 'No Android USB device found. Connect the POCO F4 in Android with USB debugging enabled.'
+    }
+    if ($devs.Count -ne 1) {
+        throw 'Multiple Android USB devices found. Supply one with -Serial or ANDROID_SERIAL.'
+    }
+    $script:DsuAdbDevice = $devs[0]
+    return $script:DsuAdbDevice
+}
+
+function Invoke-DsuAdb([string[]]$Arguments, [int]$Timeout = 30) {
+    $dev = Resolve-DsuAdbDevice
+    Invoke-DsuTool $DsuAdb (@('-s', $dev) + $Arguments) $Timeout
 }
 
 function Invoke-DsuAndroid([string]$Command, [int]$Timeout = 30) {
@@ -81,6 +128,9 @@ function Assert-DsuAndroid {
 }
 
 function Assert-DsuInstalled($State, [switch]$AllowEnabled) {
+    if ($State.Normal) {
+        throw 'DSU is not installed yet. Run Menu 4 (DSU: install) first, or use Menu 1 to boot in RAM.'
+    }
     if ($State.Running -or !$State.Installed -or !$State.Single -or
         (!$State.Disabled -and !($AllowEnabled -and $State.Enabled))) {
         throw 'Expected a single installed dsu slot containing system_gsi and userdata_gsi, with Android boot disabled.'
@@ -88,19 +138,24 @@ function Assert-DsuInstalled($State, [switch]$AllowEnabled) {
 }
 
 function Get-DsuImageSizes {
-    # Count the numbered payload pieces when libfiemap uses a split image header.
-    $cmd = "for n in system_gsi userdata_gsi; do b=$DsuDataDir/`$n.img; " +
-        'test -f "$b" || exit 1; set -- "$b".*; if [ ! -f "$1" ]; then set -- "$b"; fi; ' +
+    # Count only numbered payload pieces (*.img.0000, ...) when libfiemap uses a split image header
+    # (*.img), otherwise count the single *.img file. Support both /data/gsi/dsu/dsu/ and /data/gsi/dsu/.
+    $cmd = 'if test -f /data/gsi/dsu/dsu/system_gsi.img || test -f /data/gsi/dsu/dsu/system_gsi.img.0000; then d=/data/gsi/dsu/dsu; ' +
+        'elif test -f /data/gsi/dsu/system_gsi.img || test -f /data/gsi/dsu/system_gsi.img.0000; then d=/data/gsi/dsu; else exit 1; fi; ' +
+        'for n in system_gsi userdata_gsi; do b="$d/$n.img"; ' +
+        'set -- "$b".*; if [ ! -f "$1" ]; then test -f "$b" || exit 1; set -- "$b"; fi; ' +
         'for f in "$@"; do stat -c "%s %n" "$f" || exit 1; done; done'
     $sizes = @{ system_gsi = [int64]0; userdata_gsi = [int64]0 }
     foreach ($line in ((Invoke-DsuAndroid $cmd 60) -split "`r?`n")) {
-        if ($line -notmatch '^(\d+)\s+/data/gsi/dsu/dsu/(system_gsi|userdata_gsi)\.img(?:\.\d+)?$') {
+        $trimmed = $line.Trim()
+        if (!$trimmed) { continue }
+        if ($trimmed -notmatch '^(\d+)\s+/data/gsi/dsu/(?:dsu/)?(system_gsi|userdata_gsi)\.img(?:\.\d+)?$') {
             throw 'Could not read the sizes of both Android DSU images.'
         }
         $sizes[$Matches[2]] += [int64]$Matches[1]
     }
     if ($sizes.system_gsi -ne $DsuSystemBytes -or $sizes.userdata_gsi -notin @(2GB, 16GB, 32GB, 48GB)) {
-        throw 'The installed images do not have the Munch kit DSU sizes.'
+        throw "The installed images do not have the Munch kit DSU sizes (system_gsi=$($sizes.system_gsi), userdata_gsi=$($sizes.userdata_gsi))."
     }
     return $sizes
 }
@@ -110,11 +165,53 @@ function Get-DsuBinding {
     if ($device -cnotmatch '^(sd[a-z]\d{1,5}|userdata)$') {
         throw 'Android did not resolve userdata to an expected UFS partition.'
     }
-    $hashLine = Invoke-DsuAndroid "sha256sum $DsuMapFile"
-    if ($hashLine -cnotmatch ('^([a-f0-9]{64})\s+' + [regex]::Escape($DsuMapFile) + '$')) {
+    $hashCmd = 'if test -f /metadata/gsi/dsu/dsu/lp_metadata; then sha256sum /metadata/gsi/dsu/dsu/lp_metadata; ' +
+        'elif test -f /metadata/gsi/dsu/lp_metadata; then sha256sum /metadata/gsi/dsu/lp_metadata; else exit 1; fi'
+    $hashLine = Invoke-DsuAndroid $hashCmd
+    if ($hashLine -cnotmatch '^([a-f0-9]{64})\s+/metadata/gsi/dsu/(?:dsu/)?lp_metadata$') {
         throw 'Could not fingerprint the installed DSU mapping in Android.'
     }
     return @($Matches[1].Substring(0, 32), $device)
+}
+
+function Save-DsuBindingCache([string[]]$Binding, [hashtable]$Sizes) {
+    if (!$Binding -or $Binding.Count -ne 2 -or !$Sizes) { return }
+    $obj = [ordered]@{
+        hash = [string]$Binding[0]
+        device = [string]$Binding[1]
+        system_gsi = [int64]$Sizes.system_gsi
+        userdata_gsi = [int64]$Sizes.userdata_gsi
+    }
+    $json = $obj | ConvertTo-Json -Depth 2
+    [IO.File]::WriteAllText($DsuCacheFile, $json + "`n", [Text.Encoding]::ASCII)
+}
+
+function Read-DsuBindingCache {
+    if (!(Test-Path -LiteralPath $DsuCacheFile -PathType Leaf)) { return $null }
+    try {
+        $obj = Get-Content -LiteralPath $DsuCacheFile -Raw -Encoding ascii | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    if (!$obj -or ([string]$obj.hash) -cnotmatch '^[a-f0-9]{32}$' -or
+        ([string]$obj.device) -cnotmatch '^(sd[a-z]\d{1,5}|userdata)$') {
+        return $null
+    }
+    $sys = [int64]$obj.system_gsi
+    $ud = [int64]$obj.userdata_gsi
+    if ($sys -ne $DsuSystemBytes -or $ud -notin @(2GB, 16GB, 32GB, 48GB)) {
+        return $null
+    }
+    return @{
+        Binding = @([string]$obj.hash, [string]$obj.device)
+        Sizes = @{ system_gsi = $sys; userdata_gsi = $ud }
+    }
+}
+
+function Remove-DsuBindingCache {
+    if (Test-Path -LiteralPath $DsuCacheFile -PathType Leaf) {
+        Remove-Item -LiteralPath $DsuCacheFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Confirm-Dsu([string]$Word) {

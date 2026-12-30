@@ -835,9 +835,9 @@ start_feed(id self, int kind, id queue, id handler)
 		v->kind = kind;
 		v->sequence = 0;
 		interval = ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName(feed_interval[kind]));
-		interval = interval < 1.0 / 100 ? 1.0 / 100 : interval > 1 ? 1 : interval;
+		interval = interval < 1.0 / 200 ? 1.0 / 200 : interval > 1 ? 1 : interval;
 		v->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-		dispatch_source_set_timer(v->timer, DISPATCH_TIME_NOW, (uint64_t)(interval * NSEC_PER_SEC), NSEC_PER_MSEC * 2);
+		dispatch_source_set_timer(v->timer, DISPATCH_TIME_NOW, (uint64_t)(interval * NSEC_PER_SEC), NSEC_PER_MSEC);
 		dispatch_source_set_event_handler(v->timer, ^{ feed_tick(v); });
 		dispatch_resume(v->timer);
 		say("motion: %s for %p, every %.0f ms, from the sensor DSP\n", feed_name[kind], (void *)self, interval * 1000);

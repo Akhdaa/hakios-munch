@@ -74,6 +74,37 @@ die() { echo "assemble: $*" >&2; exit 1; }
 # instead of being downloaded, unpacked or pulled again. IPSW=, SYSIMAGE_FROM= and FW_FROM= given here win; a firmware
 # group the old kit lacks is still pulled from the phone. The newest older kit comes first.
 IPSW_NAME=iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+IPSW_CACHE_DIR=${MUNCH_IPSW_DIR:-$HOME/ipsw}
+FW_CACHE_DIR=${MUNCH_FW_DIR:-$HOME/fw-munch-dontshare}
+KIT_CACHE_DIR=${MUNCH_CACHE_DIR:-$HOME/hakios-cache}
+
+# Check shared persistent caches first ($HOME/ipsw, $HOME/fw-munch-dontshare, $HOME/hakios-cache)
+# before scanning sibling munch-kit-* directories. Explicit IPSW=, SYSIMAGE_FROM=, FW_FROM= still win.
+if [ -z "${IPSW:-}" ] && [ "$(stat -c %s "$KIT/$IPSW_NAME" 2>/dev/null)" != 6165698198 ] &&
+   [ "$(stat -c %s "$IPSW_CACHE_DIR/$IPSW_NAME" 2>/dev/null)" = 6165698198 ]; then
+	IPSW=$IPSW_CACHE_DIR/$IPSW_NAME
+	echo "Reusing the IPSW from $IPSW_CACHE_DIR"
+fi
+if [ -z "${SYSIMAGE_FROM:-}" ] && [ ! -f "$ROOT/sysimage/.done-rootfs" ] &&
+   [ -f "$IPSW_CACHE_DIR/sysimage-20F66/.done-rootfs" ] && [ -f "$IPSW_CACHE_DIR/sysimage-20F66/DeviceTree.d22ap.im4p" ]; then
+	SYSIMAGE_FROM=$IPSW_CACHE_DIR/sysimage-20F66
+	echo "Reusing the IPSW extraction from $SYSIMAGE_FROM"
+fi
+if [ -z "${FW_FROM:-}" ] && compgen -G "$FW_CACHE_DIR/fw-*" > /dev/null; then
+	FW_FROM=$FW_CACHE_DIR
+	export FW_FROM
+	echo "Reusing the firmware from $FW_CACHE_DIR (private; do not share)"
+fi
+if [ ! -d "$KIT/bundled-apps" ] && [ -d "$KIT_CACHE_DIR/bundled-apps" ]; then
+	cp -al "$KIT_CACHE_DIR/bundled-apps" "$KIT/bundled-apps"
+	echo "Reusing bundled apps from $KIT_CACHE_DIR/bundled-apps"
+fi
+if [ "${JB:-0}" = 1 ] && [ ! -d "$ROOT/jb/root/var/jb" ] && [ -d "$KIT_CACHE_DIR/jb/root/var/jb" ]; then
+	mkdir -p "$ROOT"
+	cp -al "$KIT_CACHE_DIR/jb" "$ROOT/jb"
+	echo "Reusing Sileo prefix from $KIT_CACHE_DIR/jb"
+fi
+
 old_kits=()
 while IFS= read -r -d '' old; do
 	[ "$old" -ef "$KIT" ] || old_kits+=("$old")
@@ -368,6 +399,15 @@ elif [ -n "${SSID:-}" ]; then
 	mkdir -p "$ROOT/fw-wifi"
 	(umask 077; printf '%s\n%s\n' "$SSID" "$PSK" > "$ROOT/fw-wifi/network")
 fi
+# Save pulled firmware groups into $FW_CACHE_DIR (private 0700) so future kit versions need no re-pull.
+if compgen -G "$ROOT/fw-*" > /dev/null; then
+	mkdir -p "$FW_CACHE_DIR" && chmod 700 "$FW_CACHE_DIR"
+	for fwdir in "$ROOT"/fw-*; do
+		[ -d "$fwdir" ] || continue
+		fwname=$(basename "$fwdir")
+		[ -d "$FW_CACHE_DIR/$fwname" ] || cp -al "$fwdir" "$FW_CACHE_DIR/$fwname" 2>/dev/null || cp -a "$fwdir" "$FW_CACHE_DIR/$fwname"
+	done
+fi
 wifi_file=1
 if [ "$WIFI_SETUP" = settings ]; then wifi_file=0; fi
 
@@ -436,17 +476,22 @@ if [ "$CELLULAR" = 1 ] && [ -f "$ROOT/sysimage/.done-rootfs" ]; then
 fi
 if [ ! -f "$ROOT/sysimage/.done-rootfs" ] || [ ! -f "$ROOT/sysimage/DeviceTree.d22ap.im4p" ]; then
 	if [ -z "${IPSW:-}" ]; then
-		IPSW=$KIT/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+		mkdir -p "$IPSW_CACHE_DIR"
+		IPSW=$IPSW_CACHE_DIR/$IPSW_NAME
 		if [ ! -f "$IPSW" ] || [ "$(stat -c %s "$IPSW")" != 6165698198 ]; then
 			url=$(curl -fsSL https://api.ipsw.me/v4/ipsw/iPhone10,3/20F66 | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')
 			case "$url" in https://updates.cdn-apple.com/*|https://*.apple.com/*) ;; *) die "no Apple URL for the IPSW ($url)";; esac
-			echo "from $url"
+			echo "from $url -> $IPSW"
 			curl -fL -C - -o "$IPSW" "$url"
 		fi
 	fi
 	[ "$(stat -c %s "$IPSW")" = 6165698198 ] || die "$IPSW is not the 6 165 698 198-byte iOS 16.5 IPSW"
 	(cd "$ROOT" && KEEP="$unpack_keep" bash sysimage/unpack.sh "$IPSW") > "$KIT/unpack.log" 2>&1 ||
 		{ tail -20 "$KIT/unpack.log"; die "the IPSW was not unpacked"; }
+	if [ -f "$ROOT/sysimage/.done-rootfs" ] && [ ! -f "$IPSW_CACHE_DIR/sysimage-20F66/.done-rootfs" ]; then
+		mkdir -p "$IPSW_CACHE_DIR/sysimage-20F66"
+		cp -al "$ROOT/sysimage/." "$IPSW_CACHE_DIR/sysimage-20F66/" 2>/dev/null || cp -a "$ROOT/sysimage/." "$IPSW_CACHE_DIR/sysimage-20F66/"
+	fi
 fi
 
 log "3/4 boot: IPSW tree, loader, prebuilt Mu-Silicium UEFI (no EDK2 build)"
@@ -462,6 +507,10 @@ log "4/4 system image, root disk and payload with kit programs (packing 2.5 GB)"
 if [ "${JB:-0}" = 1 ]; then
 	[ -d "$ROOT/jb/root/var/jb" ] || (cd "$ROOT" && bash tools/mk-jb.sh) > "$KIT/jb.log" 2>&1 ||
 		{ tail -15 "$KIT/jb.log"; die "the jailbreak prefix was not fetched (log: $KIT/jb.log)"; }
+	if [ -d "$ROOT/jb/root/var/jb" ] && [ ! -d "$KIT_CACHE_DIR/jb/root/var/jb" ]; then
+		mkdir -p "$KIT_CACHE_DIR"
+		cp -al "$ROOT/jb" "$KIT_CACHE_DIR/jb" 2>/dev/null || cp -a "$ROOT/jb" "$KIT_CACHE_DIR/jb"
+	fi
 	echo "Sileo: in (the prefix is copied to /var/jb at every boot)"
 else
 	rm -rf "$ROOT/jb"
@@ -593,6 +642,8 @@ elif [ -s "$bundled_apps/LocalSend-1.19.0.ipa" ]; then
 else
 	echo "LocalSend: no release available to fetch"
 fi
+
+if [ -d "$bundled_apps" ]; then mkdir -p "$KIT_CACHE_DIR/bundled-apps" && cp -alu "$bundled_apps/." "$KIT_CACHE_DIR/bundled-apps/" 2>/dev/null || true; fi
 (
 	# build.sh stages sensor files whenever fw-sensors exists. Set a cached copy aside for this build.
 	if [ "$SENSORS" = 0 ] && [ -d "$ROOT/fw-sensors" ]; then
@@ -618,7 +669,7 @@ fi
 		fi
 	fi
 	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch USB_IPHONE="${USB_IPHONE:-0}" PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 APPLEID="$appleid" INCLUDE_WIFI_NETWORK="$wifi_file" \
-		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
+		CDSP="${CDSP:-1}" MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
 		${seed_flags[@]+"${seed_flags[@]}"} ${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }

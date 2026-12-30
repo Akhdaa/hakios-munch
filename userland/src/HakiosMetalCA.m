@@ -552,6 +552,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (hakios_metal_texture *)hakiosTexture;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (IOSurfaceRef)hakiosIOSurface;
 - (void)hakiosSetTarget:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsTarget;
 - (void)hakiosCheckTargetSeed;
@@ -1296,9 +1297,13 @@ HM_REFUSES_OUT_LOUD
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* HakiosMetalTexture: turned framebuffers drawn here, copied into their surfaces at commit */
 	NSMutableArray *_targetsDrawn;           /* HakiosMetalTexture over surface targets written here, alive until -commit's copy */
+	IOSurfaceRef *_heldSurfaces;             /* IOSurfaceIncrementUseCount held until GPU completion (+ completed handlers) */
+	unsigned _heldCount, _heldCap;
 }
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)hakiosTurnAtCommit:(id)texture;
+- (void)hakiosHoldIOSurface:(id)texture;
+- (void)hakiosReleaseHeldIOSurfaces;
 - (void)hakiosKeepTarget:(id)texture;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
@@ -5301,6 +5306,7 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)bufferOffset          { return 0; }
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)hakios_metal_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
 - (IOSurfaceRef)iosurface           { return _iosurface; }
+- (IOSurfaceRef)hakiosIOSurface     { return _parent != nil ? [_parent hakiosIOSurface] : _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }
 /* A surface whose rows the GPU cannot take as they lie (a pitch that is not a multiple of 64 bytes: a client that chose
  * its own bytesPerRow, 480 for a 120-pixel BGRA picture) is read through a copy of its rows in a texture of the GPU's
@@ -6271,6 +6277,7 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
+	[self hakiosReleaseHeldIOSurfaces];
 	[self hakiosPaySlot];
 	if (_cb != NULL) {
 		hakios_metal_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
@@ -6722,6 +6729,9 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 
 			hm_ca_target_note((HakiosMetalTexture *)t);
 			hm_ca_rt_seen((unsigned)[t pixelFormat], (unsigned)[t width], (unsigned)[t height], (unsigned)[a loadAction], [a clearColor]);
+		}
+		if (t != nil && [t isKindOfClass:[HakiosMetalTexture class]]) {
+			[(HakiosMetalCommandBuffer *)cb hakiosHoldIOSurface:t];
 		}
 		if (t != nil && [t isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)t hakiosIsTurned]) {
 			[(HakiosMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
@@ -7792,6 +7802,56 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
 }
 
+/* Ported from printlndarling/hakios-thyme d181db49: hold IOSurface use count until GPU completion + handlers. */
+- (void)hakiosHoldIOSurface:(id)texture
+{
+	if (texture == nil || ![texture isKindOfClass:[HakiosMetalTexture class]]) {
+		return;
+	}
+	IOSurfaceRef s = [(HakiosMetalTexture *)texture hakiosIOSurface];
+	if (s == NULL) {
+		return;
+	}
+	@synchronized (self) {
+		for (unsigned i = 0; i < _heldCount; i++) {
+			if (_heldSurfaces[i] == s) {
+				return;
+			}
+		}
+		if (_heldCount == _heldCap) {
+			unsigned newCap = _heldCap == 0 ? 8 : _heldCap * 2;
+			IOSurfaceRef *arr = realloc(_heldSurfaces, (size_t)newCap * sizeof(*arr));
+			if (arr == NULL) {
+				return;
+			}
+			_heldSurfaces = arr;
+			_heldCap = newCap;
+		}
+		CFRetain(s);
+		IOSurfaceIncrementUseCount(s);
+		_heldSurfaces[_heldCount++] = s;
+	}
+}
+
+- (void)hakiosReleaseHeldIOSurfaces
+{
+	IOSurfaceRef *arr;
+	unsigned count;
+
+	@synchronized (self) {
+		arr = _heldSurfaces;
+		count = _heldCount;
+		_heldSurfaces = NULL;
+		_heldCount = 0;
+		_heldCap = 0;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		IOSurfaceDecrementUseCount(arr[i]);
+		CFRelease(arr[i]);
+	}
+	free(arr);
+}
+
 /* a texture over a surface target that this buffer writes: kept until -commit has recorded its copy into the surface
  * (a target whose last texture is gone by then is not copied) */
 - (void)hakiosKeepTarget:(id)texture
@@ -7946,6 +8006,8 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		[self hakiosDeliver:(MTLCommandBufferHandler)handler];
 	}
 	[completed release];
+	/* Drop held IOSurface use counts after completed handlers have run (so -present has handed the drawable off). */
+	[self hakiosReleaseHeldIOSurfaces];
 	[self hakiosPaySlot];
 }
 
@@ -8170,6 +8232,8 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 	if (to == NULL) {
 		return;
 	}
+	[(HakiosMetalCommandBuffer *)_commandBuffer hakiosHoldIOSurface:sourceTexture];
+	[(HakiosMetalCommandBuffer *)_commandBuffer hakiosHoldIOSurface:destinationTexture];
 	[_commandBuffer hakiosKeepTarget:destinationTexture];
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
@@ -8421,6 +8485,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	if (from == NULL) {
 		return;
 	}
+	[(HakiosMetalCommandBuffer *)_commandBuffer hakiosHoldIOSurface:sourceTexture];
 	if (to == NULL) {
 		hakios_metal_cb_refuse(cb, "a texture-to-buffer copy named a buffer that is not this device's");
 		return;
@@ -8641,6 +8706,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
 	 * once the command buffer is done */
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
+	[(HakiosMetalCommandBuffer *)_commandBuffer hakiosHoldIOSurface:texture];
 	if ([(HakiosMetalTexture *)texture hakiosIsShadow] && ([(HakiosMetalTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
 		HakiosMetalTexture *written = [(HakiosMetalTexture *)texture retain];
 		[_commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
@@ -9527,6 +9593,7 @@ hm_spec_control(void)
 	[table[index] release];
 	table[index] = texture;
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];
+	[(HakiosMetalCommandBuffer *)_commandBuffer hakiosHoldIOSurface:texture];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}

@@ -210,6 +210,7 @@ dt_buttons	lu
 dt_serial	l
 epoch	k
 exec_env	k
+fb_applayer	k
 fb_back	kl
 fb_backlight	ku
 fb_beam	k
@@ -336,6 +337,7 @@ gpu_hwcg	k
 gpu_inval_scan	k
 gpu_irq	k
 gpu_keep	k
+gpu_ledger	k
 gpu_level	k
 gpu_log	k
 gpu_opp	k

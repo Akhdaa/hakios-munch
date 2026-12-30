@@ -196,11 +196,12 @@ DISP_OFF_AR	arg	disp_off_ar	GPU and display	k	munch_dsi.c	1 pauses display autor
 DISPLAY_PROBE	arg	display_probe	GPU and display	k	hakios.adreno.c	before any step: read what the firmware left the display controller doing (display_probe() below; two clocks are turned on, nothing else written)
 DL_MAX	arg	dl_max	User space	u	inject_sb.c	
 DSU_BOOT	arg	dsu_boot	Loader	l	loader.c	1 loads a plaintext DSU system into RAM for an explicit one-shot boot.
-DSU_DATA	arg	dsu_data	Storage and APFS	klu	(patch),hakios.ufs.c,init.c,ipainstall.m,loader.c	1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map).
+DSU_DATA	arg	dsu_data	Storage and APFS	klu	(patch),gnss_bootargs.h,gnss_feed.m,hakios.munch_x55.c,hakios.ufs.c,init.c,ipainstall.m,loader.c,loc_enable.m,logsave.c	1 keeps /private/var on DSU HFS+, 2 uses the DSU archive (requires verified DSU map).
 DSU_NEWFS	arg	dsu_newfs	Loader	l	loader.c	1 permits first-time formatting of a newly claimed DSU HFS+ data area.
 DT_BUTTONS	arg	dt_buttons	Loader	lu	inject_prefs.c,loader.c	0 suppresses the loader's buttons and multi-touch nodes on Munch.
 DT_SERIAL	arg	dt_serial	Loader	l	loader.c	
 EXEC_ENV	arg	exec_env	CPU, memory and boot	k	(patch)	
+FB_APPLAYER	arg	fb_applayer	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_BACK	arg	fb_back	GPU and display	kl	MiniIOMobileFramebuffer.cpp,loader.c	1 reserves an EFI RAM back-buffer for tear-free CPU-composited flips on TE (munch-specific; 0 uses single buffer).
 FB_BACKLIGHT	arg	fb_backlight	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject.c,inject_sb.c,munch_dsi.c	
 FB_BEAM	arg	fb_beam	GPU and display	k	MiniIOMobileFramebuffer.cpp	frames written to the panel's memory whenever their beat comes, as before
@@ -326,6 +327,7 @@ GPU_HWCG	arg	gpu_hwcg	GPU and display	k	hakios.adreno.c	1 enables A650 hardware 
 GPU_INVAL_SCAN	arg	gpu_inval_scan	GPU and display	k	hakios.gpu.cpp	
 GPU_IRQ	arg	gpu_irq	GPU and display	k	hakios.adreno.c	
 GPU_KEEP	arg	gpu_keep	GPU and display	k	hakios.gpu.cpp	
+GPU_LEDGER	arg	gpu_ledger	GPU and display	k	hakios.gpu.cpp	
 GPU_LEVEL	arg	gpu_level	GPU and display	k	hakios.adreno.c	
 GPU_LOG	arg	gpu_log	GPU and display	k	hakios.adreno.c	
 GPU_OPP	arg	gpu_opp	GPU and display	k	hakios.adreno.c	1 enables full Adreno A650 OPP frequency table (305-670 MHz).
@@ -637,7 +639,7 @@ MUNCH_MODEM_WATCH	arg	munch_modem_watch	User space	k	hakios.munch_modem.c
 MUNCH_MODEM_XTRA	arg	munch_modem_xtra	User space	k	hakios.munch_x55.c	Skips predicted orbit upload when assistance is enabled
 MUNCH_MODEM_XTRA_MSG	arg	munch_modem_xtra_msg	User space	k	hakios.munch_x55.c	Forces LOC orbit message 0x35 (0xa7 also supported)
 MUNCH_MODEM_XTRA_PART	arg	munch_modem_xtra_part	User space	k	hakios.munch_x55.c	Sets the size of each orbit part (64–1024 bytes)
-MUNCH_PASSCODE	arg	munch_passcode	Security stand-ins	klu	MiniAppleKeyStore.cpp,init.c,inject_sb.c,loader.c	Enable the session-only keybag on the Munch RAM loader
+MUNCH_PASSCODE	arg	munch_passcode	Security stand-ins	klu	GenericARMPE.cpp,MiniAppleKeyStore.cpp,init.c,inject_sb.c,loader.c	Enable the session-only keybag on the Munch RAM loader
 MUNCH_TORCH	arg	munch_torch	Loader	kl	hakios.munch_torch.c,loader.c	a look: the module's type, subtype and status, its channel at the arbiter and whether it is ours
 MUNCH_TORCH_MA	arg	munch_torch_ma	User space	k	hakios.munch_torch.c	
 MUNCH_TORCH_SECS	arg	munch_torch_secs	User space	k	hakios.munch_torch.c	

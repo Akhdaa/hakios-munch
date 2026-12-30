@@ -55,14 +55,17 @@ munch_cell_number(const char *args, const char *key)
 	return boot_arg_number_default(args, key, otherwise);
 }
 
-/* Location Services preferences may only be changed on a volatile /private/var. */
+/* Location Services preferences: a volatile /private/var, or the DSU keep-data volume
+ * (ported from SunuWijaya/hakios-xiaomi-munch 516d4747).
+ */
 static inline int
 gnss_ram_var(const char *args)
 {
 	struct statfs fs;
 
 	return boot_arg_number(args, "var_store=") == 0 && statfs("/private/var", &fs) == 0 &&
-	       strcmp(fs.f_fstypename, "ramfs") == 0;
+	       (strcmp(fs.f_fstypename, "ramfs") == 0 ||
+		(boot_arg_number(args, "dsu_data=") == 1 && strcmp(fs.f_fstypename, "hfs") == 0));
 }
 
 #endif

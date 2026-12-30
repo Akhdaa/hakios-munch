@@ -13,7 +13,11 @@
 #include <errno.h>
 #include <string.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <os/log.h>
 
 static NSError *failure(NSInteger code){return [NSError errorWithDomain:@"org.nabu.AppleAccount16" code:code userInfo:nil];}
@@ -55,9 +59,12 @@ static void data_completion(id self,SEL cmd,void(^completion)(id,NSError *)){
 static void request_completion(id self,SEL cmd,id request,void(^completion)(id,NSError *)){(void)request;data_completion(self,cmd,completion);}
 static void fetch_completion(id self,SEL cmd,BOOL provision,void(^completion)(id,NSError *)){(void)provision;data_completion(self,cmd,completion);}
 static void provision_completion(id self,SEL cmd,void(^completion)(BOOL,NSError *)){
-    (void)self;(void)cmd;
+    (void)cmd;
+    if(!completion)return;
+    id keptSelf=self;
+    void(^cb)(BOOL,NSError *)=[completion copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{@autoreleasepool{
-        NSError *error=nil;BOOL ok=local_headers(&error)!=nil;completion(ok,error);
+        NSError *error=nil;BOOL ok=local_headers(&error)!=nil;cb(ok,error);(void)keptSelf;
     }});
 }
 static void sync_completion(id self,SEL cmd,id sim,void(^completion)(BOOL,NSError *)){(void)sim;provision_completion(self,cmd,completion);}
@@ -273,6 +280,7 @@ static void (*original_absinthe_sign)(id, SEL, NSData *, void (^)(NSData *, NSEr
 static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion)(NSData *, NSError *)) {
     nabu_nac_conf_t conf;
     if (nabu_read_nac_conf(&conf) && completion && [data isKindOfClass:NSData.class] && data.length > 0) {
+        id keptSelf = self;
         void (^cb)(NSData *, NSError *) = [completion copy];
         NSData *bodyCopy = [data copy];
         nabu_nac_conf_t confCopy = conf;
@@ -281,10 +289,12 @@ static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion
             os_log(OS_LOG_DEFAULT, "NABU AA16 nac-bridge ok=%{public}d in=%{public}lu out=%{public}lu",
                    sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
             cb(sig, nil);
+            (void)keptSelf;
         });
         return;
     }
     if (completion && [data isKindOfClass:NSData.class] && data.length > 0 && munch_nacd_available()) {
+        id keptSelf = self;
         void (^cb)(NSData *, NSError *) = [completion copy];
         NSData *bodyCopy = [data copy];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -292,6 +302,7 @@ static void hook_absinthe_sign(id self, SEL cmd, NSData *data, void (^completion
             os_log(OS_LOG_DEFAULT, "NABU AA16 munch-nacd ok=%{public}d in=%{public}lu out=%{public}lu",
                    sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
             cb(sig, nil);
+            (void)keptSelf;
         });
         return;
     }
@@ -310,7 +321,448 @@ static void absinthe_headers(id self,SEL cmd,id data,void(^completion)(id,NSErro
         return;
     }
     os_log(OS_LOG_DEFAULT,"NABU AA16 hardware-signing omitted=1");
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{completion(nil,nil);});
+    if(!completion)return;
+    id keptSelf=self;
+    void(^cb)(id,NSError *)=[completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{cb(nil,nil);(void)keptSelf;});
+}
+
+/* Ported from SunuWijaya/hakios-xiaomi-munch 8ee511be and 7561c780:
+ * iOS 16.5 AAURLSessionContext uses _additionalAbsintheHeadersForRequest:completion:
+ * (and newer variants use withFlowID:completion:); AKAbsintheSigner exposes
+ * signatureForURLRequest[:completionHandler:]. Sign via bridge conf or munch_nacd. */
+static void (*original_absinthe_headers_flow)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
+static int g_late_absHdrFlow = 0;
+static int g_late_akSync = 0;
+static int g_late_akAsync = 0;
+static int g_late_absReq = 0;
+
+static NSData *munch_nac_sign_any(NSData *bodyCopy) {
+    if (!bodyCopy || bodyCopy.length == 0) return nil;
+    nabu_nac_conf_t conf;
+    if (nabu_read_nac_conf(&conf)) {
+        nabu_nac_conf_t confCopy = conf;
+        NSData *sig = nabu_nac_bridge_sign(&confCopy, bodyCopy);
+        os_log(OS_LOG_DEFAULT, "NABU AA16 nac-bridge ok=%{public}d in=%{public}lu out=%{public}lu",
+               sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+        return sig;
+    }
+    NSData *sig = munch_nacd_http_sign(bodyCopy);
+    os_log(OS_LOG_DEFAULT, "NABU AA16 munch-nacd ok=%{public}d in=%{public}lu out=%{public}lu",
+           sig != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+    return sig;
+}
+
+static void absinthe_headers_flow(id self, SEL cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *)) {
+    (void)cmd; (void)flowID;
+    if (!completion) return;
+    id keptSelf = self;
+    void (^cb)(NSDictionary *, NSError *) = [completion copy];
+    NSData *bodyCopy = [data isKindOfClass:NSData.class] ? [data copy] : [NSData data];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = munch_nac_sign_any(bodyCopy);
+            NSString *b64 = sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+            os_log(OS_LOG_DEFAULT, "NABU AA16 hdrflow ok=%{public}d in=%{public}lu out=%{public}lu",
+                   b64 != nil, (unsigned long)bodyCopy.length, (unsigned long)sig.length);
+            cb(b64 ? @{@"X-MMe-Nas-Qualify": b64} : nil, nil);
+            (void)keptSelf;
+        }
+    });
+}
+
+static void absinthe_headers_request(id self, SEL cmd, id arg, void (^completion)(id, NSError *)) {
+    (void)cmd;
+    NSData *body = [NSData data];
+    if ([arg isKindOfClass:NSURLRequest.class]) {
+        NSURLRequest *req = (NSURLRequest *)arg;
+        if (req.HTTPBody) body = [req.HTTPBody copy];
+    } else if ([arg isKindOfClass:NSData.class]) {
+        body = [(NSData *)arg copy];
+    }
+    if (!completion) return;
+    id keptSelf = self;
+    void (^cb)(id, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = munch_nac_sign_any(body);
+            NSString *b64 = sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+            os_log(OS_LOG_DEFAULT, "NABU AA16 hdrreq ok=%{public}d in=%{public}lu out=%{public}lu",
+                   b64 != nil, (unsigned long)body.length, (unsigned long)sig.length);
+            cb(b64 ? @{@"X-MMe-Nas-Qualify": b64} : nil, nil);
+            (void)keptSelf;
+        }
+    });
+}
+
+static int nabu_hook_abs_request_classes(void) {
+    SEL sel = sel_registerName("_additionalAbsintheHeadersForRequest:completion:");
+    static const char *const kTargets[] = {
+        "AAURLSessionContext",
+        "AKAppleIDSigningController",
+        "AKAppleIDSession",
+        NULL
+    };
+    int hooked = 0;
+    for (int t = 0; kTargets[t]; ++t) {
+        Class cls = objc_getClass(kTargets[t]);
+        if (!cls) continue;
+        unsigned int mcount = 0;
+        Method *methods = class_copyMethodList(cls, &mcount);
+        if (!methods) continue;
+        for (unsigned int j = 0; j < mcount; ++j) {
+            if (method_getName(methods[j]) != sel) continue;
+            if (method_getImplementation(methods[j]) == (IMP)absinthe_headers_request) continue;
+            method_setImplementation(methods[j], (IMP)absinthe_headers_request);
+            os_log(OS_LOG_DEFAULT, "NABU AA16 hooked-absreq class=%{public}s", kTargets[t]);
+            ++hooked;
+        }
+        free(methods);
+    }
+    return hooked;
+}
+
+static NSString *ak_absinthe_sig_req(id self, SEL cmd, NSURLRequest *request) {
+    (void)self; (void)cmd;
+    NSData *body = ([request isKindOfClass:NSURLRequest.class] && request.HTTPBody) ? [request.HTTPBody copy] : [NSData data];
+    NSData *sig = munch_nac_sign_any(body);
+    return sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil;
+}
+
+static void ak_absinthe_sig_req_comp(id self, SEL cmd, NSURLRequest *request, void (^completion)(NSString *, NSError *)) {
+    (void)cmd;
+    if (!completion) return;
+    id keptSelf = self;
+    void (^cb)(NSString *, NSError *) = [completion copy];
+    NSData *bodyCopy = ([request isKindOfClass:NSURLRequest.class] && request.HTTPBody) ? [request.HTTPBody copy] : [NSData data];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSData *sig = munch_nac_sign_any(bodyCopy);
+            cb(sig.length > 0 ? [sig base64EncodedStringWithOptions:0] : nil, nil);
+            (void)keptSelf;
+        }
+    });
+}
+
+static void nabu_install_late_absinthe_hooks(void) {
+    if (!g_late_absHdrFlow) {
+        Method m = class_getInstanceMethod(objc_getClass("AAURLSessionContext"), sel_registerName("_additionalAbsintheHeadersForData:withFlowID:completion:"));
+        if (m) { original_absinthe_headers_flow = (void *)method_setImplementation(m, (IMP)absinthe_headers_flow); g_late_absHdrFlow = 1; }
+    }
+    if (!g_late_akSync) {
+        Method m = class_getInstanceMethod(objc_getClass("AKAbsintheSigner"), sel_registerName("signatureForURLRequest:"));
+        if (m) { method_setImplementation(m, (IMP)ak_absinthe_sig_req); g_late_akSync = 1; }
+    }
+    if (!g_late_akAsync) {
+        Method m = class_getInstanceMethod(objc_getClass("AKAbsintheSigner"), sel_registerName("signatureForURLRequest:completionHandler:"));
+        if (m) { method_setImplementation(m, (IMP)ak_absinthe_sig_req_comp); g_late_akAsync = 1; }
+    }
+    if (!g_late_absReq && nabu_hook_abs_request_classes() > 0) g_late_absReq = 1;
+}
+
+/* Clean Sign-Out hooks (ported from tiann/iauth src/auth_compat.mm).
+ * Installed with per-hook once-guards so late dyld loads pick up UI/accountsd classes
+ * without changing nabu_appleaccount16_install()'s return count used by NABU_AA_TEST. */
+static void nabu_signout_completed_restore(id self, SEL cmd, void (^cb)(BOOL)) {
+    (void)self; (void)cmd;
+    if (cb) cb(YES);
+}
+static BOOL nabu_signout_yes(id self, SEL cmd) { (void)self; (void)cmd; return YES; }
+static BOOL nabu_signout_no(id self, SEL cmd) { (void)self; (void)cmd; return NO; }
+static NSDictionary *nabu_signout_empty_dict(id self, SEL cmd) { (void)self; (void)cmd; return @{}; }
+
+static BOOL (*orig_acd_can_remove)(id, SEL, id, id, NSError **);
+static BOOL nabu_acd_can_remove(id self, SEL cmd, id account, id store, NSError **error) {
+    NSError *localErr = nil;
+    BOOL ok = orig_acd_can_remove ? orig_acd_can_remove(self, cmd, account, store, &localErr) : YES;
+    if (!ok) {
+        NSString *typeID = nil;
+        if (account && [account respondsToSelector:sel_registerName("accountType")]) {
+            id at = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+            if (at && [at respondsToSelector:sel_registerName("identifier")]) {
+                typeID = ((id(*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+            }
+        }
+        if ([typeID isEqual:@"com.apple.account.AppleAccount"] &&
+            localErr && [localErr.domain isEqual:@"com.apple.accounts"] && localErr.code == 17) {
+            os_log(OS_LOG_DEFAULT, "NABU AA16 signout-override acd-plugin-deny=1");
+            if (error) *error = nil;
+            return YES;
+        }
+    }
+    if (error) *error = localErr;
+    return ok;
+}
+
+static BOOL nabu_dead_plugin_can_remove(id self, SEL cmd, id account, id store, NSError **error) {
+    (void)self; (void)cmd; (void)account; (void)store;
+    if (error) *error = nil;
+    return YES;
+}
+static BOOL nabu_br_will_change(id self, SEL cmd, id account, int type, id store, id oldAccount) {
+    (void)self; (void)cmd; (void)account; (void)type; (void)store; (void)oldAccount;
+    return NO;
+}
+static void nabu_br_did_change(id self, SEL cmd, id account, int type, id store, id oldAccount) {
+    (void)self; (void)cmd; (void)account; (void)type; (void)store; (void)oldAccount;
+}
+
+/* Per-account renewal throttle in accountsd (ported from tiann/iauth dc9228b5):
+ * blocks Find My background storms, caches recent renewals for 60s (max 5 answers before
+ * ACAccountCredentialRenewResultRejected backoff), and strips ShouldForce from background daemons. */
+static int64_t nabu_aa_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static NSString *nabu_acct_type_ident(id account) {
+    if (!account || ![account respondsToSelector:sel_registerName("accountType")]) return nil;
+    id at = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+    if (!at || ![at respondsToSelector:sel_registerName("identifier")]) return nil;
+    id ident = ((id(*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+    return [ident isKindOfClass:NSString.class] ? (NSString *)ident : nil;
+}
+
+static NSString *nabu_acct_parent_type_ident(id account) {
+    if (!account || ![account respondsToSelector:sel_registerName("parentAccount")]) return nil;
+    id parent = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("parentAccount"));
+    return nabu_acct_type_ident(parent);
+}
+
+static NSString *nabu_acct_ident(id account) {
+    if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
+    id v = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("identifier"));
+    return ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) ? [(NSString *)v copy] : nil;
+}
+
+static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *g_aa_renewed = nil;
+static void (*orig_acd_renew)(id, SEL, id, id, id);
+
+static void nabu_acd_renew(id self, SEL cmd, id account, id options, id comp) {
+    NSString *acctType = nabu_acct_type_ident(account);
+    NSString *parentType = nabu_acct_parent_type_ident(account);
+    BOOL isAA = [acctType isEqual:@"com.apple.account.AppleAccount"] ||
+                [parentType isEqual:@"com.apple.account.AppleAccount"] ||
+                [acctType isEqual:@"com.apple.account.CloudKit"] ||
+                [acctType isEqual:@"com.apple.account.DeviceLocator"] ||
+                [acctType isEqual:@"com.apple.account.FindMyFriends"];
+    if (isAA) {
+        NSString *acctIdent = nabu_acct_ident(account);
+        id client = [self respondsToSelector:sel_registerName("client")]
+            ? ((id(*)(id, SEL))objc_msgSend)(self, sel_registerName("client")) : nil;
+        NSString *bid = (client && [client respondsToSelector:sel_registerName("bundleID")])
+            ? ((id(*)(id, SEL))objc_msgSend)(client, sel_registerName("bundleID")) : nil;
+        NSString *cname = (client && [client respondsToSelector:sel_registerName("name")])
+            ? ((id(*)(id, SEL))objc_msgSend)(client, sel_registerName("name")) : nil;
+        NSString *clientTag = ([bid isKindOfClass:NSString.class] && bid.length > 0) ? [bid copy]
+                            : (([cname isKindOfClass:NSString.class] && cname.length > 0) ? [cname copy] : @"unknown");
+        const char *cstr = clientTag.UTF8String ?: "unknown";
+        BOOL isFindMy = (strstr(cstr, "findmy") != NULL || strstr(cstr, "searchpartyd") != NULL);
+        BOOL isInteractive = (strstr(cstr, "Preferences") != NULL || strstr(cstr, "Setup") != NULL ||
+                              strstr(cstr, "PurpleBuddy") != NULL || strstr(cstr, "AppleID") != NULL);
+        if (isFindMy) {
+            if (comp) {
+                void (^cb)(NSNumber *, NSError *) = comp;
+                cb(@1, nil);
+            }
+            return;
+        }
+        if (!isInteractive) {
+            pthread_mutex_lock(&g_aa_renew_mu);
+            NSArray<NSNumber *> *last = acctIdent ? g_aa_renewed[acctIdent] : nil;
+            BOOL recent = (last != nil && nabu_aa_monotonic_ms() - last[0].longLongValue < 60000LL);
+            long long answers = recent ? last[1].longLongValue + 1 : 0;
+            if (recent && acctIdent) g_aa_renewed[acctIdent] = @[ last[0], @(answers) ];
+            pthread_mutex_unlock(&g_aa_renew_mu);
+            if (recent) {
+                if (comp) {
+                    void (^cb)(NSNumber *, NSError *) = comp;
+                    cb(@(answers <= 5 ? 0 : 1), nil);
+                }
+                return;
+            }
+            if ([options isKindOfClass:NSDictionary.class] && ((NSDictionary *)options)[@"ShouldForce"]) {
+                NSMutableDictionary *m = [(NSDictionary *)options mutableCopy];
+                [m removeObjectForKey:@"ShouldForce"];
+                options = m;
+            }
+        }
+        void (^origCb)(NSNumber *, NSError *) = comp;
+        void (^wrap)(NSNumber *, NSError *) = ^(NSNumber *resObj, NSError *err) {
+            long rv = [resObj respondsToSelector:@selector(longValue)] ? [resObj longValue] : -1L;
+            if (rv == 0L && acctIdent) {
+                pthread_mutex_lock(&g_aa_renew_mu);
+                if (!g_aa_renewed) g_aa_renewed = [NSMutableDictionary dictionaryWithCapacity:4];
+                g_aa_renewed[acctIdent] = @[ @(nabu_aa_monotonic_ms()), @0 ];
+                pthread_mutex_unlock(&g_aa_renew_mu);
+            }
+            if (origCb) origCb(resObj, err);
+        };
+        if (orig_acd_renew) orig_acd_renew(self, cmd, account, options, wrap);
+        return;
+    }
+    if (orig_acd_renew) orig_acd_renew(self, cmd, account, options, comp);
+}
+
+/* IDSSignInController & AIDAServiceOwnersManager (Preferences): avoid 180s APNs stall
+ * when signing into iCloud on non-SEP hardware without iMessage/FaceTime push registration. */
+static double (*orig_ids_signin_timeout)(id, SEL);
+static double nabu_ids_signin_timeout(id self, SEL cmd) {
+    double orig = orig_ids_signin_timeout ? orig_ids_signin_timeout(self, cmd) : 5.0;
+    return (orig > 5.0 || orig <= 0.0) ? 5.0 : orig;
+}
+
+static void (*orig_ids_signin_cred)(id, SEL, id, id, unsigned long long, BOOL, id);
+static void nabu_ids_signin_cred(id self, SEL cmd, id user, id cred, unsigned long long svc, BOOL waitReg, id comp) {
+    if (waitReg) os_log(OS_LOG_DEFAULT, "NABU AA16 ids-signin svc=%{public}llu wait=0", svc);
+    if (orig_ids_signin_cred) orig_ids_signin_cred(self, cmd, user, cred, svc, NO, comp);
+}
+
+static void (*orig_ids_signin_user)(id, SEL, id, unsigned long long, BOOL, id);
+static void nabu_ids_signin_user(id self, SEL cmd, id user, unsigned long long svc, BOOL waitReg, id comp) {
+    if (waitReg) os_log(OS_LOG_DEFAULT, "NABU AA16 ids-signin-nocred svc=%{public}llu wait=0", svc);
+    if (orig_ids_signin_user) orig_ids_signin_user(self, cmd, user, svc, NO, comp);
+}
+
+static void (*orig_aida_signin_svc)(id, SEL, id, id, id);
+static void nabu_aida_signin_svc(id self, SEL cmd, id service, id ctx, id comp) {
+    NSString *svcName = [service isKindOfClass:NSString.class] ? [(NSString *)service copy] : @"?";
+    int64_t t0 = nabu_aa_monotonic_ms();
+    void (^origCb)(BOOL, NSError *) = comp;
+    void (^wrap)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+        long long ms = (long long)(nabu_aa_monotonic_ms() - t0);
+        os_log(OS_LOG_DEFAULT, "NABU AA16 aida-signin svc=%{public}s ok=%{public}d err=%{public}ld ms=%{public}lld",
+            svcName.UTF8String ?: "?", ok ? 1 : 0, err ? (long)err.code : 0L, ms);
+        if (origCb) origCb(ok, err);
+    };
+    if (orig_aida_signin_svc) orig_aida_signin_svc(self, cmd, service, ctx, wrap);
+}
+
+/* RUIHTTPRequest (RemoteUI): align webview/Terms/2FA requests to provisioned GSA identity. */
+static void nabu_align_webview_mreq(NSMutableURLRequest *req, const char *tag);
+static void (*orig_aa_rui_load)(id, SEL, NSMutableURLRequest *);
+static void nabu_aa_rui_load(id self, SEL cmd, NSMutableURLRequest *req) {
+    nabu_align_webview_mreq(req, "rui_load");
+    if (orig_aa_rui_load) orig_aa_rui_load(self, cmd, req);
+}
+static void (*orig_aa_rui_load_main)(id, SEL, NSMutableURLRequest *);
+static void nabu_aa_rui_load_main(id self, SEL cmd, NSMutableURLRequest *req) {
+    nabu_align_webview_mreq(req, "rui_main");
+    if (orig_aa_rui_load_main) orig_aa_rui_load_main(self, cmd, req);
+}
+
+static void nabu_install_signout_hooks(void) {
+    const char *p = getprogname();
+    if (!p) return;
+    unsigned added = 0;
+    BOOL is_ui = (!strcmp(p, "Preferences") || !strcmp(p, "AppleIDSettings") ||
+                  !strcmp(p, "AppleAccountUIService") || !strcmp(p, "AppleIDSetupUIService"));
+    BOOL is_prefs = (!strcmp(p, "Preferences"));
+    BOOL is_accountsd = (!strcmp(p, "accountsd"));
+    {
+        static int h_rui1, h_rui2;
+        if (!h_rui1) {
+            Method m = class_getInstanceMethod(objc_getClass("RUIHTTPRequest"), sel_registerName("loadRequest:"));
+            if (m) { orig_aa_rui_load = (void *)method_setImplementation(m, (IMP)nabu_aa_rui_load); h_rui1 = 1; added++; }
+        }
+        if (!h_rui2) {
+            Method m = class_getInstanceMethod(objc_getClass("RUIHTTPRequest"), sel_registerName("_loadRequestMain:"));
+            if (m) { orig_aa_rui_load_main = (void *)method_setImplementation(m, (IMP)nabu_aa_rui_load_main); h_rui2 = 1; added++; }
+        }
+    }
+    if (is_prefs) {
+        static int h_ids_to, h_ids_cred, h_ids_user, h_aida_svc;
+        if (!h_ids_to) {
+            Method m = class_getInstanceMethod(objc_getClass("IDSSignInController"), sel_registerName("signInTimeout"));
+            if (m) { orig_ids_signin_timeout = (void *)method_setImplementation(m, (IMP)nabu_ids_signin_timeout); h_ids_to = 1; added++; }
+        }
+        if (!h_ids_cred) {
+            Method m = class_getInstanceMethod(objc_getClass("IDSSignInController"), sel_registerName("signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:"));
+            if (m) { orig_ids_signin_cred = (void *)method_setImplementation(m, (IMP)nabu_ids_signin_cred); h_ids_cred = 1; added++; }
+        }
+        if (!h_ids_user) {
+            Method m = class_getInstanceMethod(objc_getClass("IDSSignInController"), sel_registerName("signInUsername:onService:waitUntilRegistered:withCompletion:"));
+            if (m) { orig_ids_signin_user = (void *)method_setImplementation(m, (IMP)nabu_ids_signin_user); h_ids_user = 1; added++; }
+        }
+        if (!h_aida_svc) {
+            Method m = class_getInstanceMethod(objc_getClass("AIDAServiceOwnersManager"), sel_registerName("signInService:withContext:completion:"));
+            if (m) { orig_aida_signin_svc = (void *)method_setImplementation(m, (IMP)nabu_aida_signin_svc); h_aida_svc = 1; added++; }
+        }
+    }
+    if (is_ui) {
+        static int h_restore, h_loc_known, h_loc_en, h_ff_better, h_ff_redesign, h_dc_opts;
+        if (!h_restore) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUISignOutFlowControllerDelegate"), sel_registerName("_completedRestoreFromiCloud:"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_completed_restore); h_restore = 1; added++; }
+        }
+        if (!h_loc_known) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUIDeviceLocatorService"), sel_registerName("isStateKnown"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_yes); h_loc_known = 1; added++; }
+        }
+        if (!h_loc_en) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUIDeviceLocatorService"), sel_registerName("isEnabled"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_no); h_loc_en = 1; added++; }
+        }
+        if (!h_ff_better) {
+            Method m = class_getClassMethod(objc_getClass("AAFeatureFlags"), sel_registerName("isBetterSignOutEnabled"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_no); h_ff_better = 1; added++; }
+        }
+        if (!h_ff_redesign) {
+            Method m = class_getClassMethod(objc_getClass("AAUIFeatureFlags"), sel_registerName("isSignOutRedesignEnabled"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_no); h_ff_redesign = 1; added++; }
+        }
+        if (!h_dc_opts) {
+            Method m = class_getInstanceMethod(objc_getClass("AAUISignOutController"), sel_registerName("_dataclassOptions"));
+            if (m) { method_setImplementation(m, (IMP)nabu_signout_empty_dict); h_dc_opts = 1; added++; }
+        }
+    }
+    if (is_accountsd) {
+        static int h_acd_rm, h_acd_renew;
+        if (!h_acd_rm) {
+            Method m = class_getInstanceMethod(objc_getClass("ACDAccountNotifier"), sel_registerName("canRemoveAccount:inStore:error:"));
+            if (m) { orig_acd_can_remove = (void *)method_setImplementation(m, (IMP)nabu_acd_can_remove); h_acd_rm = 1; added++; }
+        }
+        if (!h_acd_renew) {
+            Method m = class_getInstanceMethod(objc_getClass("ACDAccountStore"), sel_registerName("renewCredentialsForAccount:options:completion:"));
+            if (m) { orig_acd_renew = (void *)method_setImplementation(m, (IMP)nabu_acd_renew); h_acd_renew = 1; added++; }
+        }
+        /* Short-circuit AccountNotificationPlugins whose target daemons (homed, bird, passd,
+         * NPKCompanionAgent, backupd, identityservicesd, searchpartyd) are not running on HakiOS,
+         * preventing 40+ XPC retries that stall "Removing iCloud Data..." during sign-out. */
+        static const char *const kDeadPlugins[] = {
+            "BRAccountNotificationPlugin",
+            "HomeKitNotificationPlugin",
+            "PassbookAccountChangeObserver",
+            "NPKAccountChangeObserver",
+            "ACDatabaseBackupNotificationPlugin",
+            "IDSAccountNotificationDelegate",
+            "FindMyDeviceAccountNotificationPlugin",
+        };
+        static uint8_t h_dead[7];
+        for (size_t i = 0; i < sizeof(kDeadPlugins) / sizeof(kDeadPlugins[0]); i++) {
+            if (h_dead[i]) continue;
+            Class cls = objc_getClass(kDeadPlugins[i]);
+            if (!cls) continue;
+            h_dead[i] = 1;
+            Method mc = class_getInstanceMethod(cls, sel_registerName("canRemoveAccount:inStore:error:"));
+            if (mc) { method_setImplementation(mc, (IMP)nabu_dead_plugin_can_remove); added++; }
+            Method mw = class_getInstanceMethod(cls, sel_registerName("account:willChangeWithType:inStore:oldAccount:"));
+            if (mw) { method_setImplementation(mw, (IMP)nabu_br_will_change); added++; }
+            Method md = class_getInstanceMethod(cls, sel_registerName("account:didChangeWithType:inStore:oldAccount:"));
+            if (md) { method_setImplementation(md, (IMP)nabu_br_did_change); added++; }
+        }
+    }
+    if (added > 0) {
+        os_log(OS_LOG_DEFAULT, "NABU AA16 signout-hooks added=%{public}u proc=%{public}s", added, p);
+    }
+}
+
+static void nabu_on_image_added(const struct mach_header *hdr, intptr_t slide) {
+    (void)hdr; (void)slide;
+    nabu_install_late_absinthe_hooks();
+    nabu_install_signout_hooks();
 }
 static void (*original_done)(id,SEL,id,id,id);
 static void final_request_diagnostic(NSURLRequest *request){
@@ -418,7 +870,20 @@ static id task_with_request(id self,SEL cmd,NSURLRequest *request,void(^completi
         ++final_callback_count;
 #endif
         final_request_diagnostic(observed.currentRequest?:request);
-        os_log(OS_LOG_DEFAULT,"NABU AA16 final-response status=%{public}ld body_bytes=%{public}lu error=%{public}ld",(long)[(NSHTTPURLResponse *)response statusCode],(unsigned long)data.length,(long)error.code);
+        long httpSt=(long)[(NSHTTPURLResponse *)response statusCode];
+        os_log(OS_LOG_DEFAULT,"NABU AA16 final-response status=%{public}ld body_bytes=%{public}lu error=%{public}ld",httpSt,(unsigned long)data.length,(long)error.code);
+        if(httpSt!=200 && data.length>0){
+            NSString *rc=[(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"x-apple-reason-code"]?:@"none";
+            os_log(OS_LOG_DEFAULT,"NABU AA16 err-reason code=%{public}s",rc.UTF8String?:"none");
+            id pl=[NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+            if([pl isKindOfClass:NSDictionary.class]){
+                NSDictionary *pd=(NSDictionary *)pl;
+                for(NSString *ek in @[@"status",@"status-message",@"ErrorID",@"description",@"title",@"message"]){
+                    id ev=pd[ek];
+                    if(ev) os_log(OS_LOG_DEFAULT,"NABU AA16 err-field key=%{public}s val=%{public}s",ek.UTF8String,[[ev description] UTF8String]?:"");
+                }
+            }
+        }
         completion(data,response,error);
     });observed=task;return task;
 }
@@ -483,9 +948,155 @@ static void completed(id self,SEL cmd,NSData *data,NSURLResponse *response,NSErr
     if([(NSHTTPURLResponse *)response statusCode]>=400)response_diagnostic(data,[(NSHTTPURLResponse *)response statusCode]);
     original_done(self,cmd,data,response,error);
 }
+static BOOL nabu_is_icloud_host(NSString *host) {
+    if (![host isKindOfClass:NSString.class] || !host.length) return NO;
+    return [host isEqual:@"setup.icloud.com"] || [host isEqual:@"setup.icloud.com.cn"] ||
+           [host hasSuffix:@".icloud.com"] || [host hasSuffix:@".icloud.com.cn"] ||
+           [host hasSuffix:@".apple.com"] || [host hasSuffix:@".apple.com.cn"];
+}
+
+/* Ported from GIT-LINCC/nx789j-hakios-ios26 64426ec1: strict HTTPS-only password-free
+ * RFC 3986 userinfo@*.icloud.com matcher for CoreDAV daemons (dataaccessd / calaccessd).
+ */
+static BOOL rw_proc_is_dav_daemon(const char *proc) {
+    if (!proc || !proc[0]) return NO;
+    return strcmp(proc, "dataaccessd") == 0 || strcmp(proc, "calaccessd") == 0;
+}
+
+static unsigned char rw_aa_ascii_tolower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static BOOL rw_url_is_icloud_dav_host(const char *url) {
+    if (!url || !url[0]) return NO;
+    static const char k_https[] = "https://";
+    const size_t slen = sizeof(k_https) - 1u;
+    for (size_t i = 0u; i < slen; i++) {
+        if (url[i] == '\0' || rw_aa_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_https[i]) {
+            return NO;
+        }
+    }
+    const char *p = url + slen;
+    const char *at = NULL;
+    size_t auth_len = 0u;
+    while (p[auth_len] != '\0' && p[auth_len] != '/' && p[auth_len] != '?') {
+        unsigned char c = (unsigned char)p[auth_len];
+        if (auth_len >= 384u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') return NO;
+        if (c == '@') {
+            if (at != NULL) return NO;
+            at = p + auth_len;
+        }
+        auth_len++;
+    }
+    const char *host_start = p;
+    if (at != NULL) {
+        size_t ulen = (size_t)(at - p);
+        if (ulen == 0u || ulen > 256u) return NO;
+        for (size_t i = 0u; i < ulen; i++) {
+            unsigned char c = (unsigned char)p[i];
+            BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                      c == '_' || c == '~' || c == '%' || c == '+' ||
+                      c == '!' || c == '$' || c == '&' || c == '\'' ||
+                      c == '(' || c == ')' || c == '*' || c == ',' ||
+                      c == ';' || c == '=';
+            if (!ok) return NO; /* rejects ':' password or invalid chars */
+        }
+        host_start = at + 1;
+    }
+    const char *host_end = host_start;
+    while (*host_end && *host_end != ':' && *host_end != '/' && *host_end != '?') host_end++;
+    if (*host_end == ':' && strncmp(host_end, ":443", 4) != 0) return NO;
+    size_t hlen = (size_t)(host_end - host_start);
+    if (hlen == 0u || hlen > 253u) return NO;
+    char hbuf[256];
+    for (size_t i = 0u; i < hlen; i++) hbuf[i] = (char)rw_aa_ascii_tolower((unsigned char)host_start[i]);
+    hbuf[hlen] = '\0';
+    NSString *hstr = [NSString stringWithUTF8String:hbuf];
+    return [hstr isEqual:@"setup.icloud.com"] || [hstr isEqual:@"setup.icloud.com.cn"] ||
+           [hstr hasSuffix:@".icloud.com"] || [hstr hasSuffix:@".icloud.com.cn"];
+}
+
+static BOOL nabu_url_is_icloud_for_proc(NSURL *url) {
+    if (!url) return NO;
+    if (rw_proc_is_dav_daemon(getprogname())) {
+        const char *u = url.absoluteString.UTF8String;
+        return u != NULL && rw_url_is_icloud_dav_host(u);
+    }
+    return nabu_is_icloud_host(url.host);
+}
+
+static void nabu_dict_set_ci(NSMutableDictionary *d, NSString *name, NSString *val) {
+    if (!d || !name.length || ![val isKindOfClass:NSString.class] || !val.length) return;
+    for (NSString *k in [d.allKeys copy]) {
+        if ([k isKindOfClass:NSString.class] && [k caseInsensitiveCompare:name] == NSOrderedSame) {
+            [d removeObjectForKey:k];
+        }
+    }
+    d[name] = val;
+}
+
+static BOOL nabu_want_mac_client_info(void) {
+    FILE *f = fopen("/private/var/nabu_auth/gsa_mac_ci", "r");
+    if (!f) return YES;
+    int ch = fgetc(f);
+    fclose(f);
+    return ch != '0';
+}
+
+static void nabu_align_icloud_mreq(NSMutableURLRequest *mreq, const char *tag) {
+    if (!mreq || !nabu_url_is_icloud_for_proc(mreq.URL)) return;
+    NSError *err = nil;
+    NSDictionary *h = local_headers(&err);
+    NSString *ci = h[@"X-Munch-GSA-Client-Info"] ?: h[@"X-MMe-Client-Info"];
+    NSString *did = h[@"X-Mme-Device-Id"];
+    NSString *lu = h[@"X-Apple-I-MD-LU"];
+    NSString *srl = h[@"X-Apple-I-SRL-NO"];
+    NSString *md = h[@"X-Apple-I-MD"];
+    NSString *mdm = h[@"X-Apple-I-MD-M"];
+    if (![did isKindOfClass:NSString.class] || !did.length) return;
+    BOOL useMacCi = nabu_want_mac_client_info() && [ci isKindOfClass:NSString.class] && ci.length > 0;
+    if (useMacCi) {
+        [mreq setValue:ci forHTTPHeaderField:@"X-MMe-Client-Info"];
+        if ([mreq valueForHTTPHeaderField:@"X-Apple-Client-Info"]) {
+            [mreq setValue:ci forHTTPHeaderField:@"X-Apple-Client-Info"];
+        }
+    }
+    [mreq setValue:did forHTTPHeaderField:@"X-Mme-Device-Id"];
+    [mreq setValue:did forHTTPHeaderField:@"Device-UDID"];
+    [mreq setValue:did forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+    if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"]) [mreq setValue:did forHTTPHeaderField:@"X-Client-UDID"];
+    if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"]) [mreq setValue:did forHTTPHeaderField:@"X-Apple-Device-Id"];
+    if ([lu isKindOfClass:NSString.class] && lu.length) [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+    if ([srl isKindOfClass:NSString.class] && srl.length) [mreq setValue:srl forHTTPHeaderField:@"X-Apple-I-SRL-NO"];
+    if ([md isKindOfClass:NSString.class] && md.length && [mdm isKindOfClass:NSString.class] && mdm.length) {
+        [mreq setValue:md forHTTPHeaderField:@"X-Apple-MD"];
+        [mreq setValue:mdm forHTTPHeaderField:@"X-Apple-MD-M"];
+    }
+    os_log(OS_LOG_DEFAULT, "NABU AA16 aligned tag=%{public}s mac_ci=%{public}d did=%{public}lu srl=%{public}lu",
+           tag, useMacCi ? 1 : 0, (unsigned long)did.length, (unsigned long)srl.length);
+}
+
+static id (*original_aa_base_request)(id, SEL);
+static id aa_base_request(id self, SEL cmd) {
+    id reqObj = original_aa_base_request ? original_aa_base_request(self, cmd) : nil;
+    if (![reqObj isKindOfClass:NSURLRequest.class]) return reqObj;
+    NSURLRequest *req = (NSURLRequest *)reqObj;
+    if (!nabu_url_is_icloud_for_proc(req.URL)) return reqObj;
+    NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
+        ? (NSMutableURLRequest *)req
+        : [req mutableCopy];
+    if (mreq) nabu_align_icloud_mreq(mreq, "AAReq");
+    return mreq ?: reqObj;
+}
+
 static id (*original_login_request)(id,SEL);
 static id login_request(id self,SEL cmd){
     NSURLRequest *request=original_login_request(self,cmd);
+    if([request isKindOfClass:NSURLRequest.class]){
+        NSMutableURLRequest *mreq=[request isKindOfClass:NSMutableURLRequest.class]?(NSMutableURLRequest *)request:[request mutableCopy];
+        if(mreq){nabu_align_icloud_mreq(mreq,"AALogin");request=mreq;}
+    }
     for(NSString *key in @[@"X-Apple-MD",@"X-Apple-MD-M",@"X-Apple-I-MD",@"X-Apple-I-MD-M",@"X-Apple-I-MD-RINFO",@"X-Apple-I-SRL-NO",@"X-Mme-Client-Info",@"X-MMe-Nas-E",@"Authorization",@"Content-Type"]){
         os_log(OS_LOG_DEFAULT,"NABU AA16 request-field name=%{public}s present=%{public}d bytes=%{public}lu",key.UTF8String,[request valueForHTTPHeaderField:key]!=nil,(unsigned long)[[request valueForHTTPHeaderField:key] length]);
     }
@@ -518,21 +1129,123 @@ static id login_request(id self,SEL cmd){
 static void (*original_get_appleid_hdrs)(id,SEL,id,id,id,void(^)(BOOL,NSDictionary *));
 static void hook_get_appleid_hdrs(id self,SEL cmd,id session,NSURLSessionTask *task,id response,void(^completion)(BOOL,NSDictionary *)){
     NSURLRequest *req=task.currentRequest?:task.originalRequest;
-    BOOL target=[req.URL.host isEqual:@"setup.icloud.com"] && [req.URL.path isEqual:@"/setup/signin/v2/login"];
-    if(!target || !completion){
+    BOOL isApple = nabu_url_is_icloud_for_proc(req.URL);
+    BOOL isLogin = ([req.URL.host isEqual:@"setup.icloud.com"] || [req.URL.host isEqual:@"setup.icloud.com.cn"]) &&
+                   [req.URL.path isEqual:@"/setup/signin/v2/login"];
+    if(!isApple || !completion){
         if(original_get_appleid_hdrs)original_get_appleid_hdrs(self,cmd,session,task,response,completion);
         return;
     }
     void (^cb)(BOOL,NSDictionary *)=[completion copy];
+    BOOL hasClientUdid = ([req valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
     original_get_appleid_hdrs(self,cmd,session,task,response,^(BOOL cont,NSDictionary *hdrs){
-        os_log(OS_LOG_DEFAULT,"NABU AA16 wire-summary continue=%{public}d count=%{public}lu",cont?1:0,(unsigned long)hdrs.count);
-        for(NSString *k in [hdrs.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]){
-            NSString *v=[hdrs[k] description]?:@"";
-            os_log(OS_LOG_DEFAULT,"NABU AA16 wire-header name=%{public}s bytes=%{public}lu",k.UTF8String,(unsigned long)v.length);
+        NSDictionary *outHdrs = hdrs;
+        if (cont) {
+            NSError *err = nil;
+            NSDictionary *ah = local_headers(&err);
+            NSString *ci = ah[@"X-Munch-GSA-Client-Info"] ?: ah[@"X-MMe-Client-Info"];
+            NSString *did = ah[@"X-Mme-Device-Id"];
+            NSString *lu = ah[@"X-Apple-I-MD-LU"];
+            NSString *srl = ah[@"X-Apple-I-SRL-NO"];
+            BOOL useMacCi = nabu_want_mac_client_info() && [ci isKindOfClass:NSString.class] && ci.length > 0;
+            if ([did isKindOfClass:NSString.class] && did.length) {
+                NSMutableDictionary *m = [hdrs isKindOfClass:NSDictionary.class]
+                    ? [hdrs mutableCopy]
+                    : [NSMutableDictionary dictionaryWithCapacity:10];
+                if (useMacCi) {
+                    nabu_dict_set_ci(m, @"X-MMe-Client-Info", ci);
+                    if ([req valueForHTTPHeaderField:@"X-Apple-Client-Info"] != nil) {
+                        nabu_dict_set_ci(m, @"X-Apple-Client-Info", ci);
+                    }
+                }
+                nabu_dict_set_ci(m, @"X-Mme-Device-Id", did);
+                nabu_dict_set_ci(m, @"Device-UDID", did);
+                nabu_dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", did);
+                nabu_dict_set_ci(m, @"X-Apple-Device-Id", did);
+                if (hasClientUdid) nabu_dict_set_ci(m, @"X-Client-UDID", did);
+                if ([lu isKindOfClass:NSString.class] && lu.length) nabu_dict_set_ci(m, @"X-Apple-I-MD-LU", lu);
+                if ([srl isKindOfClass:NSString.class] && srl.length) nabu_dict_set_ci(m, @"X-Apple-I-SRL-NO", srl);
+                outHdrs = [m copy];
+            }
         }
-        cb(cont,hdrs);
+        if (isLogin) {
+            os_log(OS_LOG_DEFAULT,"NABU AA16 wire-summary continue=%{public}d count=%{public}lu",cont?1:0,(unsigned long)outHdrs.count);
+            for(NSString *k in [outHdrs.allKeys sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)]){
+                NSString *v=[outHdrs[k] description]?:@"";
+                os_log(OS_LOG_DEFAULT,"NABU AA16 wire-header name=%{public}s bytes=%{public}lu",k.UTF8String,(unsigned long)v.length);
+            }
+        }
+        cb(cont,outHdrs);
     });
 }
+
+static void nabu_align_webview_mreq(NSMutableURLRequest *req, const char *tag) {
+    if (![req isKindOfClass:NSMutableURLRequest.class] || !nabu_is_icloud_host(req.URL.host)) return;
+    NSError *err = nil;
+    NSDictionary *h = local_headers(&err);
+    for (NSString *k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"]) {
+        if ([h[k] isKindOfClass:NSString.class] && [h[k] length] > 0) {
+            [req setValue:h[k] forHTTPHeaderField:k];
+        }
+    }
+    nabu_align_icloud_mreq(req, tag);
+}
+
+static void (*orig_aa_add_devid)(id, SEL);
+static void hook_aa_add_devid(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_add_devid) orig_aa_add_devid(self, cmd);
+    nabu_align_icloud_mreq(self, "aa_addDeviceID");
+}
+
+static void (*orig_aa_ak_ci)(id, SEL);
+static void hook_aa_ak_ci(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_ak_ci) orig_aa_ak_ci(self, cmd);
+    nabu_align_icloud_mreq(self, "ak_addClientInfo");
+}
+
+static void (*orig_aa_ak_srl)(id, SEL);
+static void hook_aa_ak_srl(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_ak_srl) orig_aa_ak_srl(self, cmd);
+    nabu_align_icloud_mreq(self, "ak_addSerial");
+}
+
+static void (*orig_aa_ak_udid)(id, SEL);
+static void hook_aa_ak_udid(NSMutableURLRequest *self, SEL cmd) {
+    if (orig_aa_ak_udid) orig_aa_ak_udid(self, cmd);
+    nabu_align_icloud_mreq(self, "ak_addDeviceUDID");
+}
+
+static id (*orig_aa_delegates_req)(id, SEL);
+static id hook_aa_delegates_req(id self, SEL cmd) {
+    id reqObj = orig_aa_delegates_req ? orig_aa_delegates_req(self, cmd) : nil;
+    if (![reqObj isKindOfClass:NSURLRequest.class]) return reqObj;
+    NSMutableURLRequest *mreq = [reqObj isKindOfClass:NSMutableURLRequest.class]
+        ? (NSMutableURLRequest *)reqObj
+        : [(NSURLRequest *)reqObj mutableCopy];
+    if (mreq) nabu_align_icloud_mreq(mreq, "AADelegates");
+    return mreq ?: reqObj;
+}
+
+static void (*orig_srl_sign_req)(id, SEL, NSMutableURLRequest *);
+static void hook_srl_sign_req(id self, SEL cmd, NSMutableURLRequest *req) {
+    if (orig_srl_sign_req) orig_srl_sign_req(self, cmd, req);
+    nabu_align_webview_mreq(req, "srl_sign");
+}
+
+static void (*orig_srl_sign_comp)(id, SEL, NSMutableURLRequest *, void (^)(BOOL, NSError *));
+static void hook_srl_sign_comp(id self, SEL cmd, NSMutableURLRequest *req, void (^completion)(BOOL, NSError *)) {
+    if (orig_srl_sign_comp) {
+        void (^cb)(BOOL, NSError *) = completion ? [completion copy] : nil;
+        orig_srl_sign_comp(self, cmd, req, ^(BOOL ok, NSError *err) {
+            if (ok) nabu_align_webview_mreq(req, "srl_sign_comp");
+            if (cb) cb(ok, err);
+        });
+    } else {
+        nabu_align_webview_mreq(req, "srl_sign_comp");
+        if (completion) completion(YES, nil);
+    }
+}
+
 static unsigned replace(const char *cls,const char *selector,IMP replacement){
     Method method=class_getInstanceMethod(objc_getClass(cls),sel_registerName(selector));if(!method)return 0;
     method_setImplementation(method,replacement);return 1;
@@ -558,10 +1271,39 @@ int nabu_appleaccount16_install(void){
     if(absHdr){original_absinthe_headers=(void *)method_setImplementation(absHdr,(IMP)absinthe_headers);++count;}
     Method absSign=class_getInstanceMethod(objc_getClass("AAAbsintheSigner"),sel_registerName("signatureForData:completion:"));
     if(absSign){original_absinthe_sign=(void *)method_setImplementation(absSign,(IMP)hook_absinthe_sign);++count;}
+    Method absHdrFlow=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("_additionalAbsintheHeadersForData:withFlowID:completion:"));
+    if(absHdrFlow){original_absinthe_headers_flow=(void *)method_setImplementation(absHdrFlow,(IMP)absinthe_headers_flow);g_late_absHdrFlow=1;++count;}
+    { int nreq = nabu_hook_abs_request_classes(); if (nreq > 0) { g_late_absReq = 1; count += (unsigned)nreq; } }
+    Method akSync=class_getInstanceMethod(objc_getClass("AKAbsintheSigner"),sel_registerName("signatureForURLRequest:"));
+    if(akSync){method_setImplementation(akSync,(IMP)ak_absinthe_sig_req);g_late_akSync=1;++count;}
+    Method akAsync=class_getInstanceMethod(objc_getClass("AKAbsintheSigner"),sel_registerName("signatureForURLRequest:completionHandler:"));
+    if(akAsync){method_setImplementation(akAsync,(IMP)ak_absinthe_sig_req_comp);g_late_akAsync=1;++count;}
     Method done=class_getInstanceMethod(objc_getClass("AARequest"),sel_registerName("_handleDataTaskCompletionWithData:response:error:"));
     if(done){original_done=(void *)method_setImplementation(done,(IMP)completed);++count;}
+    Method aaReq=class_getInstanceMethod(objc_getClass("AARequest"),sel_registerName("urlRequest"));
+    if(aaReq){original_aa_base_request=(void *)method_setImplementation(aaReq,(IMP)aa_base_request);++count;}
     Method login=class_getInstanceMethod(objc_getClass("AALoginAccountRequest"),sel_registerName("urlRequest"));
-    if(login){original_login_request=(void *)method_setImplementation(login,(IMP)login_request);++count;}
+    if(login && login!=aaReq){original_login_request=(void *)method_setImplementation(login,(IMP)login_request);++count;}
+    Method dlg=class_getInstanceMethod(objc_getClass("AALoginDelegatesRequest"),sel_registerName("urlRequest"));
+    if(dlg && dlg!=aaReq && dlg!=login){orig_aa_delegates_req=(void *)method_setImplementation(dlg,(IMP)hook_aa_delegates_req);++count;}
+    {
+        Class rq = objc_getClass("NSMutableURLRequest");
+        Method m1 = class_getInstanceMethod(rq, sel_registerName("aa_addDeviceIDHeader"));
+        if (m1) { orig_aa_add_devid = (void *)method_setImplementation(m1, (IMP)hook_aa_add_devid); ++count; }
+        Method m2 = class_getInstanceMethod(rq, sel_registerName("ak_addClientInfoHeader"));
+        if (m2) { orig_aa_ak_ci = (void *)method_setImplementation(m2, (IMP)hook_aa_ak_ci); ++count; }
+        Method m3 = class_getInstanceMethod(rq, sel_registerName("ak_addDeviceSerialNumberHeader"));
+        if (m3) { orig_aa_ak_srl = (void *)method_setImplementation(m3, (IMP)hook_aa_ak_srl); ++count; }
+        Method m4 = class_getInstanceMethod(rq, sel_registerName("ak_addDeviceUDIDHeader"));
+        if (m4) { orig_aa_ak_udid = (void *)method_setImplementation(m4, (IMP)hook_aa_ak_udid); ++count; }
+    }
+    {
+        Class srl = objc_getClass("AKAppleIDServerResourceLoadDelegate");
+        Method ms1 = class_getInstanceMethod(srl, sel_registerName("signRequest:"));
+        if (ms1) { orig_srl_sign_req = (void *)method_setImplementation(ms1, (IMP)hook_srl_sign_req); ++count; }
+        Method ms2 = class_getInstanceMethod(srl, sel_registerName("signRequest:withCompletionHandler:"));
+        if (ms2) { orig_srl_sign_comp = (void *)method_setImplementation(ms2, (IMP)hook_srl_sign_comp); ++count; }
+    }
     NSURLSession *session=[NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
     Method task=class_getInstanceMethod(object_getClass(session),@selector(dataTaskWithRequest:completionHandler:));
     if(task){original_task=(void *)method_setImplementation(task,(IMP)task_with_request);++count;}
@@ -576,15 +1318,19 @@ int nabu_appleaccount16_install(void){
     if(enqueue){original_aa_enqueue=(void *)method_setImplementation(enqueue,(IMP)aa_enqueue_request);++count;}
     Method wire=class_getInstanceMethod(objc_getClass("AAURLSessionContext"),sel_registerName("URLSession:task:getAppleIDHeadersForResponse:completionHandler:"));
     if(wire){original_get_appleid_hdrs=(void *)method_setImplementation(wire,(IMP)hook_get_appleid_hdrs);}
-    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=15 proc=%{public}s",installed,getprogname());return installed;
+#ifndef NABU_AA_TEST
+    nabu_install_signout_hooks();
+#endif
+    installed=(int)count;os_log(OS_LOG_DEFAULT,"NABU AA16 installed=%{public}d revision=24 proc=%{public}s",installed,getprogname());return installed;
 }
 #ifndef NABU_AA_TEST
 static int wants_aa_hooks(const char *p){
     return p && (!strcmp(p,"Preferences") || !strcmp(p,"accountsd") || !strcmp(p,"appleaccountd") ||
                  !strcmp(p,"AAUIFollowUpExtension") || !strcmp(p,"AppleIDSettings") ||
-                 !strcmp(p,"AppleAccountUIService") || !strcmp(p,"AppleIDSetupUIService"));
+                 !strcmp(p,"AppleAccountUIService") || !strcmp(p,"AppleIDSetupUIService") ||
+                 !strcmp(p,"dataaccessd") || !strcmp(p,"calaccessd") || !strcmp(p,"mstreamd"));
 }
-__attribute__((constructor)) static void initialize(void){if(wants_aa_hooks(getprogname()))nabu_appleaccount16_install();}
+__attribute__((constructor)) static void initialize(void){if(wants_aa_hooks(getprogname())){nabu_appleaccount16_install();_dyld_register_func_for_add_image(nabu_on_image_added);}}
 #else
 @interface NABURequestFixture : NSURLProtocol
 @end

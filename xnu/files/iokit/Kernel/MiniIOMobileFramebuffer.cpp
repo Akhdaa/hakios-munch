@@ -183,6 +183,11 @@ static TUNABLE(uint32_t, gFBHole, "fb_hole", 0);
  * read twice 3 ms apart, and its frame count a second apart.
  */
 static TUNABLE(uint32_t, gScan, "fb_scan", 0);
+/*
+ * Ported from melvincarroz/ios-hyper e3ac88d1.
+ * Boot-arg fb_applayer=0 (default): expose 1x1 IOMFBMaxSrcPixels so CoreAnimation blends game CAMetalLayer on GPU.
+ */
+static TUNABLE(uint32_t, gAppLayer, "fb_applayer", 0);
 #define MUNCH_INTF1             0x0ae6b800UL
 #define MUNCH_PP0               0x0ae71000UL
 #define PP_TEAR_CHECK_EN        0x000
@@ -1041,6 +1046,16 @@ IOMobileFramebuffer::publishModes(void)
 
 	setProperty("TimingElements", timings);
 	setProperty("ColorElements", colors);
+	if (gAppLayer == 0) {
+		OSDictionary * most = OSDictionary::withCapacity(2);
+
+		if (most != NULL) {
+			setNumber(most, "MaxSrcBufferWidth", 1);
+			setNumber(most, "MaxSrcBufferHeight", 1);
+			setProperty("IOMFBMaxSrcPixels", most);
+			most->release();
+		}
+	}
 	publishRefresh();
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
@@ -3103,6 +3118,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (fSwapSurfaces[slot][layer] != NULL) {
+			MiniIOSurfaceHoldUse(fSwapSurfaces[slot][layer]);
+		}
 	}
 	if (swapWord(swap, SWAP_LAYERS_SET) & (1u << 1)) {
 		fLayer1Gen++;
@@ -3175,6 +3193,9 @@ IOMobileFramebuffer::presenter(void)
 					uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 					surfaces[layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+					if (surfaces[layer] != NULL) {
+						MiniIOSurfaceHoldUse(surfaces[layer]);
+					}
 				}
 				/*
 				 * Not from a surface the GPU has been asked to draw into since: CoreAnimation has it back, and the
@@ -3195,6 +3216,7 @@ IOMobileFramebuffer::presenter(void)
 				}
 				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 					if (surfaces[layer] != NULL) {
+						MiniIOSurfaceDropUse(surfaces[layer]);
 						MiniIOSurfaceDrop(surfaces[layer]);
 						surfaces[layer] = NULL;
 					}
@@ -3207,6 +3229,7 @@ IOMobileFramebuffer::presenter(void)
 		/* the frame before is done with now, settled or not */
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
+				MiniIOSurfaceDropUse(surfaces[layer]);
 				MiniIOSurfaceDrop(surfaces[layer]);
 				surfaces[layer] = NULL;
 			}
@@ -3238,6 +3261,7 @@ IOMobileFramebuffer::presenter(void)
 		 */
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
+				MiniIOSurfaceDropUse(surfaces[layer]);
 				MiniIOSurfaceDrop(surfaces[layer]);
 				surfaces[layer] = NULL;
 			}
@@ -3400,16 +3424,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 	bool report, backFrame = false, backTaken = true;
 
 	hides = false;
+	bool readHeld[SWAP_LAYERS] = { false };
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			timeouts++;
-			IOLog("MiniIOMobileFramebuffer: swap %u: surface %u GPU wait failed (%u ms budget)\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+		if (surfaces[layer] != NULL) {
+			readHeld[layer] = true;
+			if (!MiniIOSurfaceBeginRead(surfaces[layer], SWAP_GPU_MS)) {
+				timeouts++;
+				IOLog("MiniIOMobileFramebuffer: swap %u: surface %u GPU wait failed (%u ms budget)\n",
+				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			}
 		}
 	}
 	waited = mach_absolute_time() - began;
 	fStatWaiting += waited;
 	if (timeouts != 0) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (readHeld[layer]) {
+				MiniIOSurfaceEndRead(surfaces[layer]);
+				readHeld[layer] = false;
+			}
+		}
 		if (queuedDirect != 0) MiniIOSurfaceUse(surfaces[0], -1);
 		drainSwap();
 		completeSwap(serial);
@@ -3422,6 +3456,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 	}
 	IOLockLock(fLock);
 	if (__atomic_load_n(&gDisplayDark, __ATOMIC_ACQUIRE) || !latchFlip(40000)) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (readHeld[layer]) {
+				MiniIOSurfaceEndRead(surfaces[layer]);
+				readHeld[layer] = false;
+			}
+		}
 		if (queuedDirect != 0) MiniIOSurfaceUse(surfaces[0], -1);
 		drainSwap();
 		completeSwap(serial);
@@ -3648,6 +3688,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 		drawGlass();
 		colorFinishDraw();
 		const bool copied = cmdFinish(!fDirectOn);
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (readHeld[layer]) {
+				MiniIOSurfaceEndRead(surfaces[layer]);
+				readHeld[layer] = false;
+			}
+		}
 		if (queuedDirect != 0) MiniIOSurfaceUse(surfaces[0], -1);
 		if (!copied) {
 			drainSwap();
@@ -3687,6 +3733,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 			frameInfoPresented(swapID, when);
 		}
 		if (!backFrame) setPanelSwap(fPanelSid, swapID);
+	}
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (readHeld[layer]) {
+			MiniIOSurfaceEndRead(surfaces[layer]);
+			readHeld[layer] = false;
+		}
 	}
 	if (!backFrame) {
 		drainSwap();

@@ -9,6 +9,7 @@
  */
 #import <Foundation/Foundation.h>
 #include <errno.h>
+#include <os/log.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -20,6 +21,7 @@
 
 static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
+static bool g_is_findmydeviced = false;
 
 static bool cdpdGuardEnabled(void) {
     int fd = open("/private/var/nabu_auth/cdpd_guard.txt", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -156,12 +158,34 @@ static id hook_c2_decorate_task(id self, SEL _cmd, id task) {
     return ret;
 }
 
+/* --- findmydeviced guard for missing profile-2 locateSound asset on 20F66 --- */
+typedef id (*fmd_def_acc_fn)(id, SEL, BOOL);
+static fmd_def_acc_fn orig_fmd_def_acc = NULL;
+static bool g_fmd_logged = false;
+
+static id hook_fmd_default_accessories(id self, SEL _cmd, BOOL enabled) {
+    if (g_is_findmydeviced && enabled) {
+        SEL assetSel = sel_registerName("assetForProfile:");
+        id asset = [self respondsToSelector:assetSel]
+            ? ((id (*)(id, SEL, long long))objc_msgSend)(self, assetSel, 2LL)
+            : nil;
+        if (asset == nil) {
+            if (!__atomic_exchange_n(&g_fmd_logged, true, __ATOMIC_RELAXED)) {
+                os_log(OS_LOG_DEFAULT, "NABU ICLOUD16 findmydeviced guarded missing profile-2 asset");
+            }
+            return orig_fmd_def_acc ? orig_fmd_def_acc(self, _cmd, NO) : @{};
+        }
+    }
+    return orig_fmd_def_acc ? orig_fmd_def_acc(self, _cmd, enabled) : @{};
+}
+
 __attribute__((constructor))
 static void nabu_icloud16_init(void) {
     const char *prog = getprogname();
     if (!prog) return;
     g_is_cdpd = (strcmp(prog, "cdpd") == 0);
     g_is_cloudd = (strcmp(prog, "cloudd") == 0);
+    g_is_findmydeviced = (strcmp(prog, "findmydeviced") == 0);
 
     if (g_is_cdpd) {
         swizzleInstance("CDPDClientHandler", "handleCloudDataProtectionStateWithContext:uiProvider:completion:",
@@ -185,5 +209,10 @@ static void nabu_icloud16_init(void) {
                         (IMP)hook_c2_copy_req, (IMP *)&orig_c2_copy_req);
         swizzleInstance("C2RequestOptions", "decorateTask:",
                         (IMP)hook_c2_decorate_task, (IMP *)&orig_c2_decorate_task);
+    }
+
+    if (g_is_findmydeviced) {
+        swizzleInstance("FMDSupportedAccessoryRegistry", "defaultSupportedAccessoriesIfEnabled:",
+                        (IMP)hook_fmd_default_accessories, (IMP *)&orig_fmd_def_acc);
     }
 }

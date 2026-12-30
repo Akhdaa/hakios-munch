@@ -24,14 +24,24 @@ function Find-PlatformTool([string]$Name) {
     throw "$Name not found. Install Android Platform Tools, or set PT to the folder that has it."
 }
 
+$script:FastbootDevice = ''
+
 function Invoke-PlatformTool([string]$Tool, [string[]]$Arguments, [int]$Seconds = 5) {
+    $callArgs = $Arguments
+    if (([IO.Path]::GetFileName($Tool) -ieq 'fastboot.exe') -and $script:FastbootDevice -and
+        $Arguments.Count -gt 0 -and $Arguments[0] -ne 'devices' -and $Arguments[0] -ne '-s') {
+        $callArgs = @('-s', $script:FastbootDevice) + $Arguments
+    }
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $Tool
-    $start.Arguments = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $start.Arguments = ($callArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    if ($start.EnvironmentVariables.ContainsKey('ANDROID_SERIAL')) {
+        $start.EnvironmentVariables.Remove('ANDROID_SERIAL')
+    }
     $process = [System.Diagnostics.Process]::Start($start)
     try {
         $output = $process.StandardOutput.ReadToEndAsync()
@@ -50,14 +60,22 @@ function Invoke-PlatformTool([string]$Tool, [string[]]$Arguments, [int]$Seconds 
 }
 
 function Find-FastbootProduct {
+    $script:FastbootDevice = ''
     $devices = Invoke-PlatformTool $fastboot @('devices')
-    $connected = @($devices -split '\r?\n' | Where-Object { $_ -match '\sfastboot\s*$' })
-    if (!$connected.Count) { return '' }
+    $connected = [regex]::Matches($devices, '(?m)^([A-Za-z0-9_-]+)\s+fastboot\s*$')
+    if ($connected.Count -eq 0) { return '' }
     if ($connected.Count -ne 1) { throw 'Connect only one phone in fastboot.' }
-    $product = Invoke-PlatformTool $fastboot @('getvar', 'product')
+    $script:FastbootDevice = $connected[0].Groups[1].Value
+    try {
+        $product = Invoke-PlatformTool $fastboot @('getvar', 'product')
+    } catch {
+        $script:FastbootDevice = ''
+        throw
+    }
     if ($product -match '(?m)^\s*(?:\(bootloader\)\s*)?product:\s*(\S+)\s*$') {
         return $Matches[1]
     }
+    $script:FastbootDevice = ''
     throw 'Fastboot did not give the device name.'
 }
 
@@ -106,7 +124,7 @@ function Prepare-Payload([string]$Path) {
                 'fb_layers_up','touch_skip_zero','lowbatt','lowbatt_mv','lowbatt_reads','lowbatt_force_s','lowbatt_off','lowbatt_test',
                 'metal_split_locals','metal_fp_contract','metal_memoryless_pool','metal_tile_unresolve','metal_ir3_stats','metal_fs_dbl_max','appgl_bundle',
                 'fb_compose','ca_frames','ca_metal_watchdog','ca_metal_ycbcr','metal_fncache_keep','metal_fnconst_fold',
-                'metal_plugin','metal_procs','metal_fbread_samples','metal_fd_sync_prog','wifi_file','wifi_rssi_event','wifi_rssi_bounds','munch_wifi_autojoin','idle_set','bt_idle','amp_lead_ms','sleep_census','dt_serial','fr_min','metal_pred_max','metal_zonly_sysmem','metal_mixed_sysmem','metal_draw_mark','cpufreq_hwtop','gl_wrap_once','cam_pieces','cam_gather','cam_stats','state_shaders','wifi_mimo','wifi_ht_ampdu','wifi_irq','munch_wifi_irq','usbsh_fork','bt_hid','bt_vsc','bt_rpa','bt_trace','bt_hid_test','haptic_cap','gpu_umem','ir','sysapps_rescan','munch_fp','fpd_hfs','mad_fast','mad_eap','voice_audio','voice_sat','voice_servreg_fwd','voice_route','voice_route_ios','voice_volume','voice_below','voice_codec_diag')
+                'metal_plugin','metal_procs','metal_fbread_samples','metal_fd_sync_prog','wifi_file','wifi_rssi_event','wifi_rssi_bounds','munch_wifi_autojoin','idle_set','bt_idle','amp_lead_ms','sleep_census','dt_serial','fr_min','metal_pred_max','metal_zonly_sysmem','metal_mixed_sysmem','metal_draw_mark','cpufreq_hwtop','gl_wrap_once','cam_pieces','cam_gather','cam_stats','state_shaders','wifi_mimo','wifi_ht_ampdu','wifi_irq','munch_wifi_irq','usbsh_fork','bt_hid','bt_vsc','bt_rpa','bt_trace','bt_hid_test','haptic_cap','gpu_umem','ir','sysapps_rescan','munch_fp','fpd_hfs','mad_fast','mad_eap','voice_audio','voice_sat','voice_servreg_fwd','voice_route','voice_route_ios','voice_volume','voice_below','voice_codec_diag','munch_id')
             $keys = @($arguments | ForEach-Object { ($_ -split '=', 2)[0] })
             if ($Bluetooth) { $allowedKeys += 'munch_bt' }
             if (@($keys | Where-Object { $_ -notin $allowedKeys }).Count -or

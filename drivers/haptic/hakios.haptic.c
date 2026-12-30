@@ -473,8 +473,8 @@ put(uint8_t reg, uint8_t value)
 		give_up("a register could not be read back");
 		return false;
 	}
-	say("haptic: %#04x <- %#04x, reads %#04x%s\n", reg, value, after, after == value ? "" : ": NOT AS WRITTEN");
 	if (after != value) {
+		say("haptic: %#04x <- %#04x, reads %#04x: NOT AS WRITTEN\n", reg, value, after);
 		give_up("a register did not read back as written");
 		return false;
 	}
