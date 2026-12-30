@@ -887,6 +887,7 @@ adreno_gmu_slumber(void)
 		put(&adreno_gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
 		adreno_is.core_on = false;
 	}
+	lck_mtx_lock(&gmu_vote_lock);
 	if (adreno_is.gmu_talking) {
 		adreno_hfi_send("\"slumber\"", HFI_PREPARE_SLUMBER, slumber, 3);
 		if (!wait_for(&adreno_gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100)) {
@@ -896,6 +897,7 @@ adreno_gmu_slumber(void)
 		get(&adreno_gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 		adreno_is.gmu_talking = false;
 	}
+	lck_mtx_unlock(&gmu_vote_lock);
 	if (adreno_is.gmu_running) {
 		put(&adreno_gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 		adreno_is.gmu_running = false;
@@ -931,7 +933,7 @@ adreno_gmu_set_speed(uint32_t level)
 		return false;
 	}
 	lck_mtx_lock(&gmu_vote_lock);
-	if (adreno_is.core_running && !adreno_is.core_lost && adreno_is.gmu_talking && level != adreno_speed_index) {
+	if (adreno_is.kept && adreno_is.core_running && !adreno_is.core_lost && adreno_is.gmu_talking && level != adreno_speed_index) {
 		ok = adreno_hfi_send_ex("a new GPU speed", HFI_GX_BW_PERF_VOTE, vote, 4, true);
 		if (ok) {
 			adreno_speed_index = level;

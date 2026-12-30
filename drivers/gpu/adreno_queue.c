@@ -4,6 +4,7 @@
  */
 #include "adreno.h"
 #include "adreno_dcvs.h"
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <sys/board/cpu.h>
 
@@ -38,6 +39,9 @@ static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that h
 static uint32_t gpu_dcvs;               /* boot-arg gpu_dcvs=1: scale GPU clock every 50 ms from busy share */
 static uint64_t gpu_dcvs_ticks;         /* accumulated GPU busy ticks for the current DCVS window */
 static volatile bool gpu_dcvs_stop;
+static volatile bool gpu_dcvs_running;
+static LCK_GRP_DECLARE(gpu_times_lck_grp, "adreno_gpu_times");
+static LCK_MTX_DECLARE(gpu_times_lock, &gpu_times_lck_grp);
 #define GPU_RECOVERIES          64                      /* at most in one run: a program that hangs every submission fills no log with this */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
@@ -55,9 +59,16 @@ darwin_gpu_stop(void)
 {
 	if (adreno_is.kept) {
 		uint32_t waited = 0;
+		uint32_t dcvs_waited = 0;
 
+		gpu_dcvs_stop = true;
 		adreno_is.kept = false;                       /* (nothing more is taken) */
 		adreno_quiet = false;
+		/* Wait for the DCVS thread to leave before GMU slumber/power-off touches clocks or HFI. */
+		while (gpu_dcvs_running && dcvs_waited < 200) {
+			sleep_ms(1);
+			dcvs_waited++;
+		}
 		/*
 		 * What the core has been given, it finishes first: told to slumber in the middle of a
 		 * frame, the GMU may not answer. Half a second at the most; then its bus is halted
@@ -217,6 +228,7 @@ gpu_dcvs_thread(void *arg, wait_result_t wait)
 	uint32_t changes = 0;
 
 	if (adreno_profile == NULL || adreno_speed_count <= 2) {
+		gpu_dcvs_running = false;
 		thread_terminate(current_thread());
 		return;
 	}
@@ -230,9 +242,11 @@ gpu_dcvs_thread(void *arg, wait_result_t wait)
 		if (gpu_dcvs_stop || !adreno_is.kept || !adreno_is.core_running || adreno_is.core_lost) {
 			break;
 		}
+		lck_mtx_lock(&gpu_times_lock);
 		gpu_times();
 		uint64_t ticks = gpu_dcvs_ticks;
 		gpu_dcvs_ticks = 0;
+		lck_mtx_unlock(&gpu_times_lock);
 		uint32_t pct = (uint32_t)((ticks * 100ull) / (19200ull * ADRENO_DCVS_WINDOW_MS));
 		if (pct > 100) {
 			pct = 100;
@@ -248,6 +262,7 @@ gpu_dcvs_thread(void *arg, wait_result_t wait)
 			}
 		}
 	}
+	gpu_dcvs_running = false;
 	thread_terminate(current_thread());
 }
 
@@ -265,8 +280,11 @@ adreno_queue_start(void)
 	if (gpu_dcvs != 0) {
 		thread_t t = THREAD_NULL;
 		gpu_dcvs_stop = false;
+		gpu_dcvs_running = true;
 		if (kernel_thread_start(gpu_dcvs_thread, NULL, &t) == KERN_SUCCESS) {
 			thread_deallocate(t);
+		} else {
+			gpu_dcvs_running = false;
 		}
 	}
 }
@@ -343,6 +361,7 @@ gpu_times(void)
 void
 darwin_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
+	lck_mtx_lock(&gpu_times_lock);
 	gpu_times();
 	*microseconds = gpu_ticks * 10 / 192;
 	*submissions = gpu_timed_count;
@@ -350,6 +369,7 @@ darwin_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 	bzero(gpu_timed_by, sizeof(gpu_timed_by));
 	gpu_ticks = 0;
 	gpu_timed_count = 0;
+	lck_mtx_unlock(&gpu_times_lock);
 }
 
 /*
@@ -431,7 +451,9 @@ darwin_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (room < wanted) {
 		return 0;
 	}
+	lck_mtx_lock(&gpu_times_lock);
 	gpu_times();
+	lck_mtx_unlock(&gpu_times_lock);
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
@@ -628,10 +650,13 @@ darwin_gpu_recover(void)
 	 * submit"), and it is the only answer that lets the waiters go. Their times go with them:
 	 * a submission that did not run is not counted among those the core worked on.
 	 */
+	lck_mtx_lock(&gpu_times_lock);
 	bzero((void *)adreno_core_scratch.memory, 4096);
 	*(volatile uint32_t *)(adreno_core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
 	adreno_to_memory(adreno_core_scratch.memory, 4096);
 	gpu_timed = gpu_fence;
+	gpu_dcvs_ticks = 0;
+	lck_mtx_unlock(&gpu_times_lock);
 	printf("adreno: gpu: THE 3D CORE IS RECOVERED (%u time%s in this run); submissions up to %u are given up as done\n",
 	    gpu_recoveries, gpu_recoveries == 1 ? "" : "s", gpu_fence);
 	return true;
