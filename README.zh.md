@@ -40,7 +40,7 @@ iOS 将设备识别为 iPhone X（`iPhone10,3`）。**最新发布版本：[munc
 | 蜂窝网络 | 部分可用 | X55 单卡，配合 iOS 原生 CommCenter，在内存启动和 DSU 保留数据模式（`dsu_data=1`）下均支持 LTE 图标、信号格、“设置 > 蜂窝网络”以及移动数据（`munch_cc_kernel_data=1`）。通话与短信暂不可用；双卡（`munch_dsds=1`）默认关闭且未在此数据通路下测试。建议冷启动 |
 | 定位与天气 | 可用 | X55 GPS 接入定位服务（地图、指南针），兼容内存启动和 DSU 保留数据模式（首次 HFS+ 初始化等待时间提升至 90 秒）；天气应用通过 Open-Meteo 适配器提供数据 |
 | NFC | 部分可用 | NXP SN100 正常应答且读卡器可就绪（`nfc=2`），支持 Core NFC 读卡会话（`corenfc`）；实体卡片读取尚未在真机验证 |
-| 锁屏密码 | 可用 | 支持设置、修改与解锁密码（`MUNCH_PASSCODE=1` 镜像），在保留数据模式下支持持久化 `keybag_load`、`no-effaceable-storage` 对齐与锁屏保护 |
+| 锁屏密码 | 未测试 | 仅限内存启动的可选构建（`MUNCH_PASSCODE=1` + `munch_passcode=1`，默认 `dev` 工具包未包含，且在 DSU 保留数据模式下禁用）；**尚未在 POCO F4 实机测试** |
 | 自动锁定 | 可用 | 遵循设置中的自动锁定时间；锁屏前无变暗过渡 |
 | 温控 | 部分可用 | 发热时超大核与 GPU 会降频；105 °C 保护停机尚未触发验证 |
 | 应用、Sileo 与文件 | 可用 | 内置离线 IPA（`System Check 1.11`、`Map 2.0`、`LocalSend 1.19.0`）、Wi-Fi 推送（`apps-push.ps1`）、默认开启 `sysapps_rescan=1`（`sysapps_rescan=0` 关闭）、Sileo（`JB=1`，含 `/var/jb/prep.sh` 启动准备 `rc.jb`）、内存盘支持“文件 -> 我的 iPhone”以及时钟闹钟（`mobiletimerd`） |
@@ -78,6 +78,7 @@ iOS 将设备识别为 iPhone X（`iPhone10,3`）。**最新发布版本：[munc
 - **计算 DSP（cDSP）：** `cdsp=1` 默认关闭；`assemble.sh` 已支持可选 `CDSP=1`，并可通过 `devices/munch/kit/extract-cdsp.sh` 以只读方式从 Android 提取 `cdsp.*` 与 `fastrpc_shell_unsigned_3`，但尚未在真机上验证运行。
 - **蜂窝通话、短信与双卡：** 单卡移动数据在内存和 DSU 保留数据模式下可用；通话、短信和 `munch_dsds=1` 暂不可用或未验证。
 - **`boot_a` 免电脑双启动：** 已移植并通过构建检查，但**尚未在 POCO F4 真机上测试**（[docs/munch/dualboot.md](docs/munch/dualboot.md)）。
+- **锁屏密码：** 可选的纯内存启动支持（`MUNCH_PASSCODE=1` + `munch_passcode=1`）未包含在默认工具包中，在 DSU 保留数据模式下被禁用，且**尚未在 POCO F4 真机测试**。
 - **不支持隔空投送（AirDrop）：** QCA6390 固件不支持监听模式，无法在其上实现 Apple AWDL 协议。请改用局域网 [LocalSend](https://github.com/localsend/localsend)。
 - **面容 ID、安全隔区与 Apple 服务：** 无安全隔区与面容 ID 硬件支持。实验性可选 `APPLEID=1` 用户空间挂钩（见 [tools/appleid/README.md](tools/appleid/README.md)）依赖本机私有的 `identity.json`（`munch_anisetted`、`munch_nacd`），仅供使用备用账号测试，不保证兼容全部 Apple 服务；本仓库不包含任何 Apple 密钥、证书或凭据。
 - **已知视觉瑕疵：** 锁屏音乐面板会闪烁（MediaRemoteUI 重启）；快速滑动时偶尔出现撕裂线；锁屏后后台任务可能导致小核发热。

@@ -49,7 +49,7 @@ iOS sees the phone as an iPhone X (`iPhone10,3`). **Latest release:
 | Cellular | partial | X55, one SIM, with iOS's own CommCenter on both RAM boot and DSU keep-data (`dsu_data=1`): LTE icon, signal bars, Settings > Cellular, and mobile data (`munch_cc_kernel_data=1`). Calls and SMS do not work yet. Dual SIM (`munch_dsds=1`) is off by default and untested with this data path. Cold start is recommended |
 | Location, Weather | works | X55 GPS feeds Location Services (Maps, compass) on both RAM boot and DSU keep-data (90 s first-boot HFS+ init wait); Weather uses Open-Meteo |
 | NFC | partial | NXP SN100 answers and the reader comes up (`nfc=2`); Core NFC reader sessions (`corenfc`); reading real cards not yet verified on this phone |
-| Passcode | works | set, change and unlock with a passcode (`MUNCH_PASSCODE=1` image), with persistent `keybag_load`, `no-effaceable-storage` alignment, and lockscreen guard on keep-data boots |
+| Passcode | untested | opt-in RAM-only build (`MUNCH_PASSCODE=1` + `munch_passcode=1`, not included in default `dev` kits and disabled on DSU keep-data boots); **not tested on POCO F4** |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | prime core and GPU slow down when hot; the 105 °C stop is not yet seen |
 | Apps, Sileo, Files | works | Offline bundled IPAs (`System Check 1.11`, `Map 2.0`, `LocalSend 1.19.0`), Wi-Fi push (`apps-push.ps1`), `sysapps_rescan=1` on by default (`sysapps_rescan=0` off), Sileo (`JB=1`) with `/var/jb/prep.sh` boot prep (`rc.jb`), `Files -> On My iPhone` on `ramfs`, and Clock alarms (`mobiletimerd`) |
@@ -101,6 +101,8 @@ All `metal_*` switches are documented in [docs/boot-args.md](docs/boot-args.md).
   `munch_dsds=1` are not working or untested yet.
 - **Untethered dual boot from `boot_a`:** ported and build-checked, but **not tested on POCO F4 hardware**
   ([docs/munch/dualboot.md](docs/munch/dualboot.md)).
+- **Passcode:** opt-in RAM-only support (`MUNCH_PASSCODE=1` + `munch_passcode=1`) is not included in default kits, is
+  disabled on DSU keep-data boots, and is **not tested on POCO F4**.
 - **AirDrop: not supported.** The QCA6390 firmware has no monitor mode, so Apple's AWDL protocol cannot be built on it.
   Use [LocalSend](https://github.com/localsend/localsend) over Wi-Fi instead.
 - **Face ID, Secure Enclave & Apple services:** no Secure Enclave or Face ID hardware support. Experimental opt-in
