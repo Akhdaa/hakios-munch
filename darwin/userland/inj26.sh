@@ -149,8 +149,48 @@ $DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-edgeback-app.dyl
 	-I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
 	-o "$O/libdarwin-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"
+# Phase 11 (opt-in in root26-darwin.sh): IPA installer, Safari downloads fix, CFU cleaners, App Store stack
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-installer.dylib \
+	-framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc \
+	-o "$O/libdarwin-installer.dylib" "$RN/../components/installer/sb_installer.m"
+${DYN/xnu-clang/xnu-clang++} -std=c++17 -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-downloads.dylib \
+	-framework Foundation -lobjc \
+	-o "$O/libdarwin-downloads.dylib" "$RN/../components/store/libdarwin-downloads.mm"
+$DYN -fblocks -dynamiclib -install_name /darwin/lib/libdarwin-accountpane.dylib \
+	-framework CoreFoundation -framework Foundation -framework UIKit -lobjc \
+	-o "$O/libdarwin-accountpane.dylib" "$RN/../components/apple-id/src/inject_accountpane.c"
+$DYN -fblocks -dynamiclib -install_name /darwin/lib/libdarwin-appleaccount.dylib \
+	-framework CoreFoundation -framework Foundation -lobjc \
+	-o "$O/libdarwin-appleaccount.dylib" "$RN/../components/apple-id/src/inject_appleaccount.c"
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-followup.dylib \
+	-framework Foundation -lobjc \
+	-o "$O/libdarwin-followup.dylib" "$RN/../components/apple-id/src/followup.m"
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-storeget.dylib \
+	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
+	-o "$O/libdarwin-storeget.dylib" \
+	"$RN/../components/store/darwin_get.m" "$RN/../components/store/darwin_account.m" \
+	"$RN/../components/store/darwin_key.m" "$RN/../components/store/storeget_ctor.m" \
+	"$RN/../components/store/appstore_corner_fix.c"
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-bgassets.dylib \
+	-framework Foundation -framework Security -lobjc -Wl,-undefined,dynamic_lookup \
+	-o "$O/libdarwin-bgassets.dylib" "$RN/../components/store/bgassets.m"
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-storepages.dylib \
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
+	-o "$O/libdarwin-storepages.dylib" "$RN/../components/store/storepages.m"
+# Plain arm64 (NOT arm64e, NO pac_strip): loaded into arm64 Go binaries ipatool/unfairplay
+FULLFSYNC_TMP=$(mktemp -d)
+xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 -dynamiclib \
+	-install_name /darwin/lib/libdarwin-fullfsync.dylib \
+	-o "$FULLFSYNC_TMP/libdarwin-fullfsync.dylib" "$RN/../components/store/fullfsync.c"
 for f in "$O"/*.dylib "$O/DarwinAudio"; do
+	case "$(basename "$f")" in
+		libdarwin-fullfsync.dylib|libunixnu_apple_auth_store.dylib|libvulkan_freedreno.dylib|libOSMesa.8.dylib) continue ;;
+	esac
 	pac_strip "$f"
 	"$LDID" -S "$f"
 	echo "  $(basename "$f"): $(file -b "$f" | cut -c1-60)"
 done
+"$LDID" -S "$FULLFSYNC_TMP/libdarwin-fullfsync.dylib"
+mv "$FULLFSYNC_TMP/libdarwin-fullfsync.dylib" "$O/"
+rmdir "$FULLFSYNC_TMP"
+echo "  libdarwin-fullfsync.dylib: $(file -b "$O/libdarwin-fullfsync.dylib" | cut -c1-60)"

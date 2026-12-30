@@ -96,6 +96,10 @@ $DYN -framework CoreFoundation -framework IOKit -o "$OBJ/keybag_load" "$US/src/k
 pac_strip "$OBJ/keybag_load"
 "$LDID" -S "$OBJ/keybag_load"
 
+# Phase 11A: IPA installer root daemon (always built to catch regressions; staged only with INSTALLER=1)
+$DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
+pac_strip "$OBJ/installerd"
+"$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
 mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
@@ -151,6 +155,32 @@ if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls
 	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+# Keep default RAM-only root26-darwin.apfs under the 63 MiB fastboot buffer cap: strip opt-in Phase 11 dylibs unless enabled.
+if [ "${INSTALLER:-0}" != "1" ]; then
+	rm -f "$T/lib/libdarwin-installer.dylib" "$T/lib/libdarwin-downloads.dylib"
+fi
+if [ "${APPLE_AUTH_STORE:-0}" != "1" ]; then
+	rm -f "$T/lib/libunixnu_apple_auth_store.dylib" "$T/lib/libdarwin-accountpane.dylib" \
+	      "$T/lib/libdarwin-appleaccount.dylib" "$T/lib/libdarwin-followup.dylib"
+fi
+if [ "${STORE_GET:-0}" != "1" ]; then
+	rm -f "$T/lib/libdarwin-storeget.dylib" "$T/lib/libdarwin-bgassets.dylib" "$T/lib/libdarwin-fullfsync.dylib"
+fi
+if [ "${STORE_PAGES:-0}" != "1" ]; then
+	rm -f "$T/lib/libdarwin-storepages.dylib"
+fi
+# Opt-in Phase 11A: installerd + procursus arm64 ldid
+if [ "${INSTALLER:-0}" = "1" ]; then
+	cp "$OBJ/installerd" "$T/bin/installerd"
+	chmod 755 "$T/bin/installerd"
+	if [ -f "$OBJ/arm64-bin/ldid" ]; then
+		cp "$OBJ/arm64-bin/ldid" "$T/bin/ldid"
+		chmod 755 "$T/bin/ldid"
+	fi
+	if [ -d "$OBJ/arm64-apps" ]; then
+		cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
+	fi
+fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/darwin-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -333,6 +363,32 @@ rm -f "$ENT"
 # Settings does nothing, no app gets a position), and mkimage26 only puts /usr/libexec/locationd (40 MB) in the
 # image when a job names it. Its Mach services stay on demand (--rest), so it runs only when an app asks.
 (cd "$US" && ALLOW="audio bluetooth locationd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+if [ "${INSTALLER:-0}" = "1" ]; then
+	cat > "$J/com.ioshyper.installerd.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ioshyper.installerd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/darwin/bin/installerd</string>
+		<string>serve</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>UserName</key>
+	<string>root</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>
+PLIST
+	echo "  job com.ioshyper.installerd"
+fi
 for job in "$J"/*audiomxd* "$J"/*bluetoothd*; do
 	if [ -e "$job" ]; then echo "  job $(basename "$job")"; fi
 done
@@ -631,6 +687,46 @@ NACSH
 	chmod 755 "$T/bin/nac-bridge-init.sh"
 	APPLE_AUTH_RC=1
 fi
+# Opt-in Phase 11A: INSTALLER=1 (SpringBoard + picker + Safari Downloads crash fix)
+if [ "${INSTALLER:-0}" = "1" ]; then
+	[ -f "$T/lib/libdarwin-installer.dylib" ] && echo "/darwin/lib/libdarwin-installer.dylib SpringBoard" >> "$T/etc/inject.conf"
+	[ -f "$T/lib/libdarwin-downloads.dylib" ] && echo "/darwin/lib/libdarwin-downloads.dylib com.apple.DocumentManagerCore.Downloads" >> "$T/etc/inject.conf"
+fi
+# Opt-in Phase 11B: APPLE_AUTH_STORE=1 (UniXNU/AppleAuthStore via kernel ios-auth-compat=1 ios-store-compat=1 + unixnu-anisetted :6969 + CFU cleaners)
+APPLE_AUTH_STORE_RC=""
+if [ "${APPLE_AUTH_STORE:-0}" = "1" ]; then
+	if [ -f "$OBJ/unixnu-anisetted" ]; then
+		cp "$OBJ/unixnu-anisetted" "$T/bin/unixnu-anisetted"
+		chmod 755 "$T/bin/unixnu-anisetted"
+		cat > "$T/bin/unixnu-anisetted-keepalive.sh" <<'UANISH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 3
+tries=0
+while [ $tries -lt 10 ]; do
+	/darwin/bin/unixnu-anisetted >> /var/unixnu-anisetted.log 2>&1
+	tries=$((tries + 1))
+	sleep 5
+done
+UANISH
+		chmod 755 "$T/bin/unixnu-anisetted-keepalive.sh"
+		APPLE_AUTH_STORE_RC=1
+	fi
+	mkdir -p "$T/var/db/unixnu-auth/fairplay"
+	printf 'http://127.0.0.1:6969\n' > "$T/var/db/unixnu-auth/anisette_url.txt"
+	printf 'd\t755\t0\t0\t/private/var/db/unixnu-auth\nd\t700\t0\t0\t/private/var/db/unixnu-auth/fairplay\nf\t644\t0\t0\t/private/var/db/unixnu-auth/anisette_url.txt\t/var/db/unixnu-auth/anisette_url.txt\n' >> "$T/etc/var.skel"
+	[ -f "$T/lib/libdarwin-accountpane.dylib" ] && echo "/darwin/lib/libdarwin-accountpane.dylib Preferences" >> "$T/etc/inject.conf"
+	[ -f "$T/lib/libdarwin-appleaccount.dylib" ] && echo "/darwin/lib/libdarwin-appleaccount.dylib appleaccountd" >> "$T/etc/inject.conf"
+	[ -f "$T/lib/libdarwin-followup.dylib" ] && echo "/darwin/lib/libdarwin-followup.dylib SpringBoard Preferences appleaccountd accountsd akd" >> "$T/etc/inject.conf"
+fi
+# Opt-in Phase 11C: STORE_GET=1 (App Store Get/Cloud/Update + key row + Background Assets) and STORE_PAGES=1
+if [ "${STORE_GET:-0}" = "1" ]; then
+	[ -f "$T/lib/libdarwin-storeget.dylib" ] && echo "/darwin/lib/libdarwin-storeget.dylib AppStore" >> "$T/etc/inject.conf"
+	[ -f "$T/lib/libdarwin-bgassets.dylib" ] && echo "/darwin/lib/libdarwin-bgassets.dylib backgroundassets.user" >> "$T/etc/inject.conf"
+fi
+if [ "${STORE_PAGES:-0}" = "1" ]; then
+	[ -f "$T/lib/libdarwin-storepages.dylib" ] && echo "/darwin/lib/libdarwin-storepages.dylib AppStore" >> "$T/etc/inject.conf"
+fi
 # The kernel matches executable names, not the build template's @apps token.
 python3 - "$T/etc/inject.conf" "$IOS/rootfs" <<'PY'
 import pathlib, plistlib, sys
@@ -743,7 +839,7 @@ check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBund
 exit 0
 SIRIPL
 chmod 755 "$T/bin/siri-plugin-list.sh"
-{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; [ "${PASSCODE:-0}" = "1" ] && echo "/darwin/bin/keybag_load"; [ -n "${APPLE_AUTH_RC:-}" ] && echo "/var/jb/bin/sh /darwin/bin/nac-bridge-init.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /darwin/bin/anisetted-keepalive.sh &"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /darwin/bin/nacd-keepalive.sh &"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/var/jb/bin/sh /darwin/bin/siri-plugin-list.sh"; [ "${PASSCODE:-0}" = "1" ] && echo "/darwin/bin/keybag_load"; [ -n "${APPLE_AUTH_RC:-}" ] && echo "/var/jb/bin/sh /darwin/bin/nac-bridge-init.sh"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /darwin/bin/anisetted-keepalive.sh &"; [ -n "${APPLE_AUTH_STORE_RC:-}" ] && [ -f "$T/bin/unixnu-anisetted" ] && echo "/var/jb/bin/sh /darwin/bin/unixnu-anisetted-keepalive.sh &"; [ -n "${APPLE_AUTH_RC:-}" ] && [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /darwin/bin/nacd-keepalive.sh &"; echo "/darwin/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/darwin/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

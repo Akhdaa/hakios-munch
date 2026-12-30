@@ -945,6 +945,27 @@ def main():
             print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
         else:
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
+    # SYSTEM_EXTRA=DIR: copy extra root files/tools (e.g. /usr/local/bin/{ipatool,unfairplay}) into system.apfs
+    # preserving file modes; opt-in only (does nothing when unset or empty).
+    sys_extra = os.environ.get('SYSTEM_EXTRA')
+    if sys_extra and os.path.isdir(sys_extra):
+        extra_files = 0
+        for d, dirs, names in os.walk(sys_extra):
+            dirs.sort()
+            rel = os.path.relpath(d, sys_extra)
+            dst_dir = WORK if rel == '.' else os.path.join(WORK, rel)
+            os.makedirs(dst_dir, exist_ok=True)
+            for name in sorted(names):
+                src_f = os.path.join(d, name)
+                dst_f = os.path.join(dst_dir, name)
+                if os.path.lexists(dst_f):
+                    os.unlink(dst_f)
+                if os.path.islink(src_f):
+                    os.symlink(os.readlink(src_f), dst_f)
+                else:
+                    shutil.copy2(src_f, dst_f)
+                extra_files += 1
+        print(f'mkimage26: SYSTEM_EXTRA copied {extra_files} file(s) from {sys_extra}')
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} '
           f'.lproj directories, {"stock /sbin/launchd" if stock_init else "stage0 init"}, cache from {CACHE}')
     apfs_cmd = [sys.executable, APFS, '-z', '-o', out[0]]
