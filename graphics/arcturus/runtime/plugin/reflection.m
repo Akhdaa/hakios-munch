@@ -334,14 +334,14 @@ hm_refl_texture(const char *name)
 		{ "depthcube", MTLTextureTypeCube, YES }, { "depthcube_array", MTLTextureTypeCubeArray, YES },
 	};
 	DarwinReflTexture *t = [[[DarwinReflTexture alloc] init] autorelease];
-	const char *lt = name != NULL ? strchr(name, '<') : NULL;
-	const size_t head = lt != NULL ? (size_t)(lt - name) : (name != NULL ? strlen(name) : 0);
 
 	t->_textureType = MTLTextureType2D;
 	t->_textureDataType = MTLDataTypeFloat;
 	t->_access = MTLArgumentAccessReadOnly;
 	if (name == NULL) return t;
 	if (strncmp(name, "metal::", 7) == 0) name += 7;
+	const char *lt = strchr(name, '<');
+	const size_t head = lt != NULL ? (size_t)(lt - name) : strlen(name);
 	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
 		if (strlen(kinds[i].name) == head && strncmp(kinds[i].name, name, head) == 0) {
 			t->_textureType = kinds[i].type;
