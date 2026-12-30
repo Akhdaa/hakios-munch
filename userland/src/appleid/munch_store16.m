@@ -11,6 +11,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
@@ -20,6 +23,25 @@
 #include <string.h>
 #include <time.h>
 #include <os/log.h>
+
+/* Privacy-safe console line helper (never prints emails, DSIDs, passwords, or tokens). */
+static void store_console_log(const char *fmt, ...) {
+    char body[384];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    char line[448];
+    int m = snprintf(line, sizeof(line), "store16[%s]: %s\n", getprogname() ?: "?", body);
+    if (m <= 0) return;
+    if (m >= (int)sizeof(line)) m = (int)sizeof(line) - 1;
+    int fd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)write(fd, line, (size_t)m);
+        close(fd);
+    }
+}
 
 static NSData *loopback_http_port_to(uint16_t port, const char *method, const char *path, const char *content_type, NSData *body, long *status_out, int timeout_sec) {
     if (status_out) *status_out = 0;
@@ -299,7 +321,105 @@ static BOOL hook_prov_finish(id self, SEL cmd, id result, uint32_t sessionID, NS
 static pthread_mutex_t g_token_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_token_cv = PTHREAD_COND_INITIALIZER;
 static char g_api_token[1536] = "";
-static NSString *g_default_storefront = @"143441-1,29";
+
+/* Dynamic storefront state: falls back to US 143441-1,29 only until the user's real
+ * storefront is observed from a signed-in ACAccount or X-Set-Apple-Store-Front. */
+static NSString *const kFallbackStorefront = @"143441-1,29";
+static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString *g_storefront = nil;
+static BOOL g_storefront_authoritative = NO;
+static time_t g_sf_last_check = 0;
+static time_t g_sf_mtime = 0;
+static off_t g_sf_size = -1;
+
+static BOOL store_valid_storefront(NSString *sf) {
+    if (![sf isKindOfClass:NSString.class]) return NO;
+    NSString *t = [sf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (t.length < 6 || t.length > 32) return NO;
+    for (NSUInteger i = 0; i < 6; i++) {
+        unichar c = [t characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    for (NSUInteger i = 6; i < t.length; i++) {
+        unichar c = [t characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || c == '-' || c == ',' || c == ' ')) return NO;
+    }
+    return YES;
+}
+
+static NSString *store_clean_storefront(NSString *sf) {
+    if (![sf isKindOfClass:NSString.class]) return nil;
+    NSString *t = [sf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange semi = [t rangeOfString:@";"];
+    if (semi.location != NSNotFound) t = [t substringToIndex:semi.location];
+    t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return store_valid_storefront(t) ? t : nil;
+}
+
+static void store_load_storefront_locked(void) {
+    time_t now = time(NULL);
+    if (g_sf_last_check != 0 && now == g_sf_last_check) return;
+    g_sf_last_check = now;
+    static const char *const kPaths[2] = {
+        "/private/var/tmp/nabu_storefront.txt",
+        "/private/var/nabu_auth/storefront.txt",
+    };
+    for (int i = 0; i < 2; i++) {
+        struct stat st;
+        if (stat(kPaths[i], &st) != 0 || st.st_size <= 0 || st.st_size > 128) continue;
+        if (g_storefront.length && st.st_mtime == g_sf_mtime && st.st_size == g_sf_size) return;
+        NSString *p = [NSString stringWithUTF8String:kPaths[i]];
+        NSString *raw = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        NSString *clean = store_clean_storefront(raw);
+        if (clean.length) {
+            g_storefront = [clean copy];
+            g_storefront_authoritative = YES;
+            g_sf_mtime = st.st_mtime;
+            g_sf_size = st.st_size;
+            return;
+        }
+    }
+}
+
+static NSString *store_current_storefront(BOOL *auth_out) {
+    pthread_mutex_lock(&g_sf_mu);
+    store_load_storefront_locked();
+    NSString *sf = g_storefront.length ? g_storefront : kFallbackStorefront;
+    BOOL auth = g_storefront_authoritative && g_storefront.length > 0;
+    pthread_mutex_unlock(&g_sf_mu);
+    if (auth_out) *auth_out = auth;
+    return sf;
+}
+
+static void store_record_storefront(NSString *raw, BOOL authoritative, const char *src) {
+    NSString *clean = store_clean_storefront(raw);
+    if (!clean.length) return;
+    BOOL changed = NO;
+    pthread_mutex_lock(&g_sf_mu);
+    store_load_storefront_locked();
+    if (!g_storefront.length ||
+        (authoritative && (!g_storefront_authoritative || ![g_storefront isEqualToString:clean])) ||
+        (!g_storefront_authoritative && ![g_storefront isEqualToString:clean])) {
+        g_storefront = [clean copy];
+        if (authoritative) g_storefront_authoritative = YES;
+        changed = YES;
+    }
+    pthread_mutex_unlock(&g_sf_mu);
+    if (changed) {
+        NSData *d = [[clean stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+        if ([d writeToFile:@"/private/var/tmp/nabu_storefront.txt" atomically:YES]) {
+            (void)chmod("/private/var/tmp/nabu_storefront.txt", 0666);
+        }
+        if (authoritative) {
+            if ([d writeToFile:@"/private/var/nabu_auth/storefront.txt" atomically:YES]) {
+                (void)chmod("/private/var/nabu_auth/storefront.txt", 0644);
+            }
+        }
+        os_log(OS_LOG_DEFAULT, "NABU STORE16 storefront=%{public}s auth=%{public}d src=%{public}s proc=%{public}s",
+               clean.UTF8String, authoritative ? 1 : 0, src ?: "?", getprogname());
+        store_console_log("storefront=%s auth=%d src=%s", clean.UTF8String, authoritative ? 1 : 0, src ?: "?");
+    }
+}
 
 static void capture_api_token(NSData *data) {
     if (![data isKindOfClass:NSData.class] || data.length < 40 || data.length > 65536) return;
@@ -470,8 +590,8 @@ static NSData *hook_mescal_fp_sign(id self, SEL cmd, id data, NSError *__autorel
     return orig_mescal_fp_sign ? orig_mescal_fp_sign(self, cmd, data, err) : nil;
 }
 
-/* AMSMescalFairPlay stub lifecycle + SSVFairPlaySAPSession / SSVFairPlaySubscriptionController /
- * AMSKeybag kbsync + AMSPurchaseRequestEncoder thinning strip (ported from tiann/iauth). */
+/* 20F66 AMSMescalFairPlay lifecycle fallback, SSVFairPlay SAP/Subscription guards,
+ * AMSFairPlayContext/AMSKeybag guards, AMSKeybag kbsync, and purchase thinning strip. */
 static const void *kFpStubKey = &kFpStubKey;
 typedef id (*store_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
 typedef id (*fp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger, NSError *__autoreleasing *) __attribute__((ns_returns_retained));
@@ -571,6 +691,18 @@ static BOOL hook_ssv_sub_fail3(id self, SEL cmd, id a, id b, NSError *__autorele
     if (err) *err = [NSError errorWithDomain:@"SSErrorDomain" code:100 userInfo:nil];
     return NO;
 }
+static BOOL hook_ssv_sub_gen_bag(id self, SEL cmd, unsigned long long uid, unsigned int txType, id mid,
+                                 NSData *__autoreleasing *outBag, NSError *__autoreleasing *err) {
+    (void)self; (void)cmd; (void)uid; (void)txType; (void)mid;
+    if (outBag) *outBag = nil;
+    if (err) *err = [NSError errorWithDomain:@"SSErrorDomain" code:100 userInfo:nil];
+    return NO;
+}
+static uint32_t hook_fp_ctx_unavailable(id self, SEL cmd, NSError *__autoreleasing *err) {
+    (void)self; (void)cmd;
+    if (err) *err = [NSError errorWithDomain:@"AMSErrorDomain" code:12 userInfo:nil];
+    return 0u;
+}
 __attribute__((ns_returns_retained))
 static id hook_ssv_sap_ctx_init(__attribute__((ns_consumed)) id self, SEL cmd, NSInteger ver) {
     (void)self; (void)cmd; (void)ver;
@@ -593,11 +725,17 @@ static NSData *fetch_kbsync_for_acct(id acctID) {
     NSString *b64 = [dict[@"kbsync"] isKindOfClass:NSString.class] ? dict[@"kbsync"] : nil;
     if (st != 200 || !b64.length) {
         os_log(OS_LOG_DEFAULT, "NABU STORE16 kbsync failed st=%{public}ld", st);
+        store_console_log("kbsync failed st=%ld", st);
         return nil;
     }
     NSData *kb = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
     if (kb.length > 0) {
+        static _Atomic uint32_t s_kb_cnt = 0;
+        uint32_t c = atomic_fetch_add(&s_kb_cnt, 1u) + 1u;
         os_log(OS_LOG_DEFAULT, "NABU STORE16 kbsync ok=1 bytes=%{public}lu", (unsigned long)kb.length);
+        if (c <= 6u || (c % 25u) == 0u) {
+            store_console_log("kbsync ok=1 #%u bytes=%lu", c, (unsigned long)kb.length);
+        }
     }
     return kb;
 }
@@ -703,16 +841,62 @@ static id hook_fetch_media_token(id self, SEL cmd) {
     return ours;
 }
 
+static id resolve_storefront_for_account(id account, id origVal, const char *src) {
+    BOOL has_auth = NO;
+    NSString *cur = store_current_storefront(&has_auth);
+    NSString *clean = [origVal isKindOfClass:NSString.class] ? store_clean_storefront((NSString *)origVal) : nil;
+    uint64_t dsid = extract_dsid(account);
+    if (clean.length) {
+        if (dsid > 0ULL && dsid != UINT64_MAX && dsid != (UINT64_MAX - 1ULL)) {
+            store_record_storefront(clean, YES, src);
+            return origVal;
+        }
+        if (has_auth && [clean isEqualToString:kFallbackStorefront] && ![cur isEqualToString:kFallbackStorefront]) {
+            return cur;
+        }
+        return origVal;
+    }
+    return cur;
+}
+
+static id resolve_bag_storefront(id origVal) {
+    BOOL has_auth = NO;
+    NSString *cur = store_current_storefront(&has_auth);
+    NSString *clean = [origVal isKindOfClass:NSString.class] ? store_clean_storefront((NSString *)origVal) : nil;
+    if (clean.length) {
+        if (has_auth && [clean isEqualToString:kFallbackStorefront] && ![cur isEqualToString:kFallbackStorefront]) {
+            return cur;
+        }
+        return origVal;
+    }
+    return cur;
+}
+
 static id (*orig_sf_0)(id, SEL);
-static id hook_sf_0(id self, SEL cmd) { id v = orig_sf_0 ? orig_sf_0(self, cmd) : nil; return v ?: g_default_storefront; }
+static id hook_sf_0(id self, SEL cmd) {
+    id v = orig_sf_0 ? orig_sf_0(self, cmd) : nil;
+    return resolve_storefront_for_account(self, v, "acct");
+}
 static id (*orig_sf_1)(id, SEL, id);
-static id hook_sf_1(id self, SEL cmd, id a) { id v = orig_sf_1 ? orig_sf_1(self, cmd, a) : nil; return v ?: g_default_storefront; }
+static id hook_sf_1(id self, SEL cmd, id a) {
+    id v = orig_sf_1 ? orig_sf_1(self, cmd, a) : nil;
+    return resolve_storefront_for_account(self, v, "acct-media");
+}
 static id (*orig_sf_2)(id, SEL);
-static id hook_sf_2(id self, SEL cmd) { id v = orig_sf_2 ? orig_sf_2(self, cmd) : nil; return v ?: g_default_storefront; }
+static id hook_sf_2(id self, SEL cmd) {
+    id v = orig_sf_2 ? orig_sf_2(self, cmd) : nil;
+    return resolve_bag_storefront(v);
+}
 static id (*orig_sf_bag_fixed)(id, SEL, id);
-static id hook_sf_bag_fixed(id self, SEL cmd, id a) { id v = orig_sf_bag_fixed ? orig_sf_bag_fixed(self, cmd, a) : nil; return v ?: g_default_storefront; }
+static id hook_sf_bag_fixed(id self, SEL cmd, id a) {
+    id v = orig_sf_bag_fixed ? orig_sf_bag_fixed(self, cmd, a) : nil;
+    return resolve_bag_storefront(v);
+}
 static id (*orig_sf_bag_active)(id, SEL, id);
-static id hook_sf_bag_active(id self, SEL cmd, id a) { id v = orig_sf_bag_active ? orig_sf_bag_active(self, cmd, a) : nil; return v ?: g_default_storefront; }
+static id hook_sf_bag_active(id self, SEL cmd, id a) {
+    id v = orig_sf_bag_active ? orig_sf_bag_active(self, cmd, a) : nil;
+    return resolve_bag_storefront(v);
+}
 
 static id (*orig_acct_for_media)(id, SEL, id, BOOL);
 static id hook_acct_for_media(id self, SEL cmd, id mediaType, BOOL updateSf) {
@@ -721,6 +905,12 @@ static id hook_acct_for_media(id self, SEL cmd, id mediaType, BOOL updateSf) {
 }
 static id (*orig_update_sf)(id, SEL, id);
 static id hook_update_sf(id self, SEL cmd, id account) {
+    if (account && [account respondsToSelector:sel_registerName("ams_storefront")]) {
+        id sf = ((id(*)(id, SEL))objc_msgSend)(account, sel_registerName("ams_storefront"));
+        if ([sf isKindOfClass:NSString.class] && extract_dsid(account) > 0ULL) {
+            store_record_storefront((NSString *)sf, YES, "update-local");
+        }
+    }
     Class bpCls = objc_getClass("AMSBinaryPromise");
     if (bpCls) return ((id(*)(id, SEL))objc_msgSend)((id)bpCls, sel_registerName("promiseWithSuccess"));
     return orig_update_sf ? orig_update_sf(self, cmd, account) : nil;
@@ -799,16 +989,35 @@ static NSString *store_cached_guid(void) {
     return sg.length ? sg : nil;
 }
 
-static NSURLRequest *rewrite_store_request_if_needed(NSURLRequest *req, BOOL *is_auth_out) {
-    if (is_auth_out) *is_auth_out = NO;
+enum {
+    STORE_REQ_OTHER = 0,
+    STORE_REQ_AUTH = 1,
+    STORE_REQ_BUY = 2,
+    STORE_REQ_DAAP = 3,
+};
+
+static void maybe_fix_storefront_header(NSMutableURLRequest *m) {
+    BOOL has_auth = NO;
+    NSString *cur = store_current_storefront(&has_auth);
+    if (!has_auth || [cur isEqualToString:kFallbackStorefront]) return;
+    NSString *existing = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+    NSString *clean = store_clean_storefront(existing);
+    if (clean.length && [clean isEqualToString:kFallbackStorefront]) {
+        [m setValue:cur forHTTPHeaderField:@"X-Apple-Store-Front"];
+    }
+}
+
+static NSURLRequest *rewrite_store_request_if_needed(NSURLRequest *req, int *kind_out) {
+    if (kind_out) *kind_out = STORE_REQ_OTHER;
     if (!req || ![req isKindOfClass:NSURLRequest.class]) return req;
     NSURL *u = req.URL;
     NSString *host = u.host.lowercaseString;
+    NSString *path = u.path ?: @"";
     if (!u || !host.length) return req;
     if ([host isEqualToString:@"auth.itunes.apple.com"]) {
-        if (is_auth_out) *is_auth_out = YES;
+        if (kind_out) *kind_out = STORE_REQ_AUTH;
         if (store_want_auth_rewrite() && [req.HTTPMethod isEqualToString:@"POST"] &&
-            [u.path isEqualToString:@"/auth/v1/native"]) {
+            [path isEqualToString:@"/auth/v1/native"]) {
             NSURLComponents *c = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
             NSURL *nu = nil;
             if (c) {
@@ -822,6 +1031,7 @@ static NSURLRequest *rewrite_store_request_if_needed(NSURLRequest *req, BOOL *is
                 NSString *lu = nil;
                 store_fetch_local_meta(NULL, &lu);
                 if (lu.length) [m setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+                maybe_fix_storefront_header(m);
                 os_log(OS_LOG_DEFAULT, "NABU STORE16 auth-rewrite fast=1 ua=dt1 lu=%{public}d proc=%{public}s",
                        lu.length > 0 ? 1 : 0, getprogname());
                 return m;
@@ -829,16 +1039,56 @@ static NSURLRequest *rewrite_store_request_if_needed(NSURLRequest *req, BOOL *is
         }
         return req;
     }
-    if (store_want_auth_rewrite() && [req.HTTPMethod isEqualToString:@"POST"] &&
-        ([host isEqualToString:@"buy.itunes.apple.com"] || [host hasSuffix:@"-buy.itunes.apple.com"]) &&
-        ([u.path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
-         [u.path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"])) {
+    BOOL is_buy_host = [host isEqualToString:@"buy.itunes.apple.com"] ||
+                       [host hasSuffix:@"-buy.itunes.apple.com"] ||
+                       [host isEqualToString:@"buylite.itunes.apple.com"] ||
+                       [host hasSuffix:@"-buylite.itunes.apple.com"];
+    if (is_buy_host && [req.HTTPMethod isEqualToString:@"POST"] &&
+        ([path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
+         [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+         [path isEqualToString:@"/buy/v1/confirmBuy"])) {
+        if (kind_out) *kind_out = STORE_REQ_BUY;
+        if (store_want_auth_rewrite()) {
+            NSMutableURLRequest *m = [req mutableCopy];
+            BOOL already = [[m valueForHTTPHeaderField:@"User-Agent"] isEqualToString:kMacAppStoreUA];
+            [m setValue:kMacAppStoreUA forHTTPHeaderField:@"User-Agent"];
+            NSDictionary *hdrs = m.allHTTPHeaderFields;
+            unsigned stripped = 0;
+            for (id k in hdrs) {
+                if (is_thinning_hdr(k)) {
+                    [m setValue:nil forHTTPHeaderField:(NSString *)k];
+                    stripped++;
+                }
+            }
+            maybe_fix_storefront_header(m);
+            if (!already || stripped > 0) {
+                NSString *sf = [m valueForHTTPHeaderField:@"X-Apple-Store-Front"] ?: @"none";
+                os_log(OS_LOG_DEFAULT, "NABU STORE16 buy-rewrite ua=dt1 stripped=%{public}u proc=%{public}s",
+                       stripped, getprogname());
+                store_console_log("buy-req path=%s ua=dt1 stripped=%u sf=%s",
+                                  path.UTF8String, stripped, sf.UTF8String);
+            }
+            return m;
+        }
+        return req;
+    }
+    if (([path rangeOfString:@"daap" options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+        ([path rangeOfString:@"purchase-history" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+        if (kind_out) *kind_out = STORE_REQ_DAAP;
         NSMutableURLRequest *m = [req mutableCopy];
-        [m setValue:kMacAppStoreUA forHTTPHeaderField:@"User-Agent"];
-        [m setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];
-        [m setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
-        os_log(OS_LOG_DEFAULT, "NABU STORE16 buy-rewrite ua=dt1 proc=%{public}s", getprogname());
+        maybe_fix_storefront_header(m);
         return m;
+    }
+    if ([host containsString:@"apple.com"]) {
+        NSString *existing = [req valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+        BOOL has_auth = NO;
+        NSString *cur = store_current_storefront(&has_auth);
+        if (has_auth && existing.length && [store_clean_storefront(existing) isEqualToString:kFallbackStorefront] &&
+            ![cur isEqualToString:kFallbackStorefront]) {
+            NSMutableURLRequest *m = [req mutableCopy];
+            [m setValue:cur forHTTPHeaderField:@"X-Apple-Store-Front"];
+            return m;
+        }
     }
     return req;
 }
@@ -866,91 +1116,155 @@ static id hook_ss_unique_id(id self, SEL cmd) {
     return orig_ss_unique_id ? orig_ss_unique_id(self, cmd) : nil;
 }
 
-static void log_auth_result(id result, NSError *err) {
-    static _Atomic uintptr_t s_last_auth_res = 0;
+static NSString *response_header_ci(NSHTTPURLResponse *hr, NSString *name) {
+    if (![hr isKindOfClass:NSHTTPURLResponse.class]) return nil;
+    for (id k in hr.allHeaderFields) {
+        if ([k isKindOfClass:NSString.class] && [(NSString *)k caseInsensitiveCompare:name] == NSOrderedSame) {
+            id v = hr.allHeaderFields[k];
+            if ([v isKindOfClass:NSString.class]) return (NSString *)v;
+        }
+    }
+    return nil;
+}
+
+static void inspect_store_result(id result, NSError *err, int req_kind, NSURL *req_url) {
+    static _Atomic uintptr_t s_last_res = 0;
     if (result) {
         uintptr_t cur = (uintptr_t)(__bridge void *)result;
-        if (atomic_exchange(&s_last_auth_res, cur) == cur) return;
+        if (atomic_exchange(&s_last_res, cur) == cur) return;
     }
     NSData *data = (result && [result respondsToSelector:sel_registerName("data")])
         ? ((id(*)(id, SEL))objc_msgSend)(result, sel_registerName("data")) : nil;
     NSURLResponse *resp = (result && [result respondsToSelector:sel_registerName("response")])
         ? ((id(*)(id, SEL))objc_msgSend)(result, sel_registerName("response")) : nil;
-    long st = [resp isKindOfClass:NSHTTPURLResponse.class] ? (long)[(NSHTTPURLResponse *)resp statusCode] : 0L;
-    int has_sf = 0;
-    if ([resp isKindOfClass:NSHTTPURLResponse.class]) {
-        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
-        for (id k in hr.allHeaderFields) {
-            if ([k isKindOfClass:NSString.class] && [(NSString *)k caseInsensitiveCompare:@"x-set-apple-store-front"] == NSOrderedSame) {
-                has_sf = 1;
-                break;
+    NSURL *u = resp.URL ?: req_url;
+    NSString *host = u.host.lowercaseString ?: @"";
+    NSString *path = u.path ?: @"";
+    NSString *us = u.absoluteString ?: @"";
+    if (req_kind == STORE_REQ_OTHER) {
+        if ([host isEqualToString:@"auth.itunes.apple.com"]) {
+            req_kind = STORE_REQ_AUTH;
+        } else if (([host isEqualToString:@"buy.itunes.apple.com"] || [host hasSuffix:@"-buy.itunes.apple.com"] ||
+                    [host isEqualToString:@"buylite.itunes.apple.com"] || [host hasSuffix:@"-buylite.itunes.apple.com"]) &&
+                   ([path isEqualToString:@"/WebObjects/MZBuy.woa/wa/buyProduct"] ||
+                    [path isEqualToString:@"/WebObjects/MZFinance.woa/wa/buyProduct"] ||
+                    [path isEqualToString:@"/buy/v1/confirmBuy"])) {
+            req_kind = STORE_REQ_BUY;
+        } else if ([path rangeOfString:@"daap" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                   [path rangeOfString:@"purchase-history" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            req_kind = STORE_REQ_DAAP;
+        }
+    }
+    if (strcmp(getprogname(), "accountsd") != 0 &&
+        ([us containsString:@"apiToken"] || [us containsString:@"token"])) {
+        capture_api_token(data);
+    }
+    NSHTTPURLResponse *hr = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
+    long st = hr ? (long)hr.statusCode : 0L;
+    NSString *hdrSf = response_header_ci(hr, @"x-set-apple-store-front");
+    if (hdrSf.length) {
+        BOOL authoritative = (req_kind == STORE_REQ_AUTH || req_kind == STORE_REQ_BUY || req_kind == STORE_REQ_DAAP);
+        store_record_storefront(hdrSf, authoritative, authoritative ? "hdr-auth" : "hdr-bag");
+    }
+    if (req_kind == STORE_REQ_AUTH) {
+        NSString *ft = @"none";
+        int has_dsid = 0, has_pwd_tok = 0, has_dialog = 0, has_sf = hdrSf.length > 0 ? 1 : 0;
+        if ([data isKindOfClass:NSData.class] && data.length > 0 && data.length < 262144) {
+            id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+            if (!obj) obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            if ([obj isKindOfClass:NSDictionary.class]) {
+                NSDictionary *dict = (NSDictionary *)obj;
+                id v = dict[@"failureType"];
+                if (v) ft = [[v description] substringToIndex:MIN([[v description] length], (NSUInteger)32)];
+                has_dsid = (dict[@"dsPersonId"] != nil);
+                has_pwd_tok = (dict[@"passwordToken"] != nil);
+                has_dialog = (dict[@"dialog"] != nil);
+                id sfVal = dict[@"storeFront"] ?: dict[@"storefront"];
+                if ([sfVal isKindOfClass:NSString.class] && [(NSString *)sfVal length] > 0) {
+                    has_sf = 1;
+                    store_record_storefront((NSString *)sfVal, YES, "auth-body");
+                }
             }
         }
-    }
-    NSString *ft = @"none";
-    int has_dsid = 0, has_pwd_tok = 0, has_dialog = 0;
-    if ([data isKindOfClass:NSData.class] && data.length > 0 && data.length < 262144) {
-        id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
-        if (!obj) obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-        if ([obj isKindOfClass:NSDictionary.class]) {
-            NSDictionary *dict = (NSDictionary *)obj;
-            id v = dict[@"failureType"];
-            if (v) ft = [[v description] substringToIndex:MIN([[v description] length], (NSUInteger)32)];
-            has_dsid = (dict[@"dsPersonId"] != nil);
-            has_pwd_tok = (dict[@"passwordToken"] != nil);
-            has_dialog = (dict[@"dialog"] != nil);
-            if (!has_sf && dict[@"storeFront"] != nil) has_sf = 1;
+        os_log(OS_LOG_DEFAULT, "NABU STORE16 auth-resp status=%{public}ld bytes=%{public}lu err=%{public}ld failure=%{public}s has_dsid=%{public}d has_pwd_tok=%{public}d has_sf=%{public}d has_dialog=%{public}d",
+               st, (unsigned long)([data isKindOfClass:NSData.class] ? data.length : 0UL), (long)err.code,
+               ft.UTF8String ?: "none", has_dsid, has_pwd_tok, has_sf, has_dialog);
+        store_console_log("auth-resp st=%ld bytes=%lu err=%ld fail=%s dsid=%d tok=%d sf=%d dlg=%d",
+                          st, (unsigned long)([data isKindOfClass:NSData.class] ? data.length : 0UL), (long)err.code,
+                          ft.UTF8String ?: "none", has_dsid, has_pwd_tok, has_sf, has_dialog);
+    } else if (req_kind == STORE_REQ_BUY) {
+        NSString *ft = @"none";
+        unsigned long songs = 0;
+        int has_dialog = 0, has_keybag = 0;
+        if ([data isKindOfClass:NSData.class] && data.length > 0 && data.length < 524288) {
+            id obj = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:NULL];
+            if (!obj) obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            if ([obj isKindOfClass:NSDictionary.class]) {
+                NSDictionary *dict = (NSDictionary *)obj;
+                id v = dict[@"failureType"];
+                if (v) ft = [[v description] substringToIndex:MIN([[v description] length], (NSUInteger)32)];
+                id sl = dict[@"songList"];
+                if ([sl isKindOfClass:NSArray.class]) songs = (unsigned long)[(NSArray *)sl count];
+                has_dialog = (dict[@"dialog"] != nil);
+                has_keybag = (dict[@"keybag"] != nil);
+                id sfVal = dict[@"storeFront"] ?: dict[@"storefront"];
+                if ([sfVal isKindOfClass:NSString.class] && [(NSString *)sfVal length] > 0) {
+                    store_record_storefront((NSString *)sfVal, YES, "buy-body");
+                }
+            }
+        }
+        os_log(OS_LOG_DEFAULT, "NABU STORE16 buy-resp status=%{public}ld bytes=%{public}lu err=%{public}ld failure=%{public}s songs=%{public}lu dlg=%{public}d kb=%{public}d",
+               st, (unsigned long)([data isKindOfClass:NSData.class] ? data.length : 0UL), (long)err.code,
+               ft.UTF8String ?: "none", songs, has_dialog, has_keybag);
+        store_console_log("buy-resp st=%ld bytes=%lu err=%ld fail=%s songs=%lu dlg=%d kb=%d",
+                          st, (unsigned long)([data isKindOfClass:NSData.class] ? data.length : 0UL), (long)err.code,
+                          ft.UTF8String ?: "none", songs, has_dialog, has_keybag);
+    } else if (req_kind == STORE_REQ_DAAP) {
+        static _Atomic uint32_t s_daap_cnt = 0;
+        uint32_t c = atomic_fetch_add(&s_daap_cnt, 1u) + 1u;
+        if (c <= 10u || st != 200 || err != nil) {
+            store_console_log("daap-resp #%u path=%s st=%ld bytes=%lu err=%ld",
+                              c, path.UTF8String, st,
+                              (unsigned long)([data isKindOfClass:NSData.class] ? data.length : 0UL),
+                              (long)err.code);
         }
     }
-    os_log(OS_LOG_DEFAULT, "NABU STORE16 auth-resp status=%{public}ld bytes=%{public}lu err=%{public}ld failure=%{public}s has_dsid=%{public}d has_pwd_tok=%{public}d has_sf=%{public}d has_dialog=%{public}d",
-           st, (unsigned long)([data isKindOfClass:NSData.class] ? data.length : 0UL), (long)err.code,
-           ft.UTF8String ?: "none", has_dsid, has_pwd_tok, has_sf, has_dialog);
-}
-
-static void inspect_ams_promise(id promise, NSURL *url) {
-    if (!promise || ![promise respondsToSelector:sel_registerName("addFinishBlock:")]) return;
-    NSString *us = url.absoluteString;
-    BOOL want_tok = (us && ([us containsString:@"apiToken"] || [us containsString:@"token"]));
-    void (^fb)(id, id) = ^(id result, id error) {
-        (void)error;
-        if (want_tok && result && [result respondsToSelector:sel_registerName("data")]) {
-            NSData *d = ((id(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
-            capture_api_token(d);
-        }
-    };
-    ((void(*)(id, SEL, id))objc_msgSend)(promise, sel_registerName("addFinishBlock:"), fb);
 }
 
 static id (*orig_ams_dt_prom)(id, SEL, id);
 static id hook_ams_dt_prom(id self, SEL cmd, id req) {
-    BOOL is_auth = NO;
-    NSURLRequest *eff = rewrite_store_request_if_needed(req, &is_auth);
+    int kind = STORE_REQ_OTHER;
+    NSURLRequest *eff = rewrite_store_request_if_needed(req, &kind);
+    NSURL *u = [eff respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL)) : nil;
     id p = orig_ams_dt_prom ? orig_ams_dt_prom(self, cmd, eff) : nil;
-    if (is_auth && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
-        void (^fb)(id, id) = ^(id r, id e) { log_auth_result(r, [e isKindOfClass:NSError.class] ? (NSError *)e : nil); };
+    if (p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+        void (^fb)(id, id) = ^(id r, id e) {
+            inspect_store_result(r, [e isKindOfClass:NSError.class] ? (NSError *)e : nil, kind, u);
+        };
         ((void(*)(id, SEL, id))objc_msgSend)(p, sel_registerName("addFinishBlock:"), fb);
-    }
-    if (strcmp(getprogname(), "accountsd") != 0 && [eff respondsToSelector:@selector(URL)]) {
-        NSURL *u = ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL));
-        inspect_ams_promise(p, u);
     }
     return p;
 }
 
 static id (*orig_ams_dt_pprom)(id, SEL, id);
 static id hook_ams_dt_pprom(id self, SEL cmd, id reqProm) {
-    id p = orig_ams_dt_pprom ? orig_ams_dt_pprom(self, cmd, reqProm) : nil;
-    if (strcmp(getprogname(), "accountsd") != 0 && p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
-        void (^fb)(id, id) = ^(id result, id error) {
-            (void)error;
-            if (result && [result respondsToSelector:sel_registerName("response")] && [result respondsToSelector:sel_registerName("data")]) {
-                NSURLResponse *resp = ((id(*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
-                NSString *us = resp.URL.absoluteString;
-                if (us && [us containsString:@"apiToken"]) {
-                    NSData *d = ((id(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
-                    capture_api_token(d);
-                }
-            }
+    id effProm = reqProm;
+    if (reqProm && [reqProm respondsToSelector:sel_registerName("thenWithBlock:")]) {
+        Class pCls = objc_getClass("AMSPromise");
+        if (pCls) {
+            id (^mapBlock)(id) = ^id(id req) {
+                int kind = STORE_REQ_OTHER;
+                NSURLRequest *eff = rewrite_store_request_if_needed(req, &kind);
+                return ((id(*)(id, SEL, id))objc_msgSend)((id)pCls, sel_registerName("promiseWithResult:"), eff ?: req);
+            };
+            id mapped = ((id(*)(id, SEL, id))objc_msgSend)(reqProm, sel_registerName("thenWithBlock:"), mapBlock);
+            if (mapped) effProm = mapped;
+        }
+    }
+    id p = orig_ams_dt_pprom ? orig_ams_dt_pprom(self, cmd, effProm) : nil;
+    if (p && [p respondsToSelector:sel_registerName("addFinishBlock:")]) {
+        void (^fb)(id, id) = ^(id r, id e) {
+            inspect_store_result(r, [e isKindOfClass:NSError.class] ? (NSError *)e : nil, STORE_REQ_OTHER, nil);
         };
         ((void(*)(id, SEL, id))objc_msgSend)(p, sel_registerName("addFinishBlock:"), fb);
     }
@@ -959,19 +1273,13 @@ static id hook_ams_dt_pprom(id self, SEL cmd, id reqProm) {
 
 static id (*orig_ams_dt_sp)(id, SEL, id, unsigned long long, void(^)(id, NSError *));
 static id hook_ams_dt_sp(id self, SEL cmd, id req, unsigned long long sp, void(^comp)(id, NSError *)) {
-    BOOL is_accountsd = (strcmp(getprogname(), "accountsd") == 0);
-    BOOL is_auth = NO;
-    NSURLRequest *eff = rewrite_store_request_if_needed(req, &is_auth);
+    int kind = STORE_REQ_OTHER;
+    NSURLRequest *eff = rewrite_store_request_if_needed(req, &kind);
     NSURL *u = [eff respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL)) : nil;
-    BOOL want_tok = (!is_accountsd && u.absoluteString && [u.absoluteString containsString:@"apiToken"]);
-    if ((is_auth || want_tok) && comp) {
+    if (comp) {
         void (^cb)(id, NSError *) = [comp copy];
         return orig_ams_dt_sp ? orig_ams_dt_sp(self, cmd, eff, sp, ^(id r, NSError *e) {
-            if (is_auth) log_auth_result(r, e);
-            if (want_tok && r && [r respondsToSelector:sel_registerName("data")]) {
-                NSData *d = ((id(*)(id, SEL))objc_msgSend)(r, sel_registerName("data"));
-                capture_api_token(d);
-            }
+            inspect_store_result(r, e, kind, u);
             cb(r, e);
         }) : nil;
     }
@@ -980,19 +1288,13 @@ static id hook_ams_dt_sp(id self, SEL cmd, id req, unsigned long long sp, void(^
 
 static id (*orig_ams_dt)(id, SEL, id, void(^)(id, NSError *));
 static id hook_ams_dt(id self, SEL cmd, id req, void(^comp)(id, NSError *)) {
-    BOOL is_accountsd = (strcmp(getprogname(), "accountsd") == 0);
-    BOOL is_auth = NO;
-    NSURLRequest *eff = rewrite_store_request_if_needed(req, &is_auth);
+    int kind = STORE_REQ_OTHER;
+    NSURLRequest *eff = rewrite_store_request_if_needed(req, &kind);
     NSURL *u = [eff respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(eff, @selector(URL)) : nil;
-    BOOL want_tok = (!is_accountsd && u.absoluteString && [u.absoluteString containsString:@"apiToken"]);
-    if ((is_auth || want_tok) && comp) {
+    if (comp) {
         void (^cb)(id, NSError *) = [comp copy];
         return orig_ams_dt ? orig_ams_dt(self, cmd, eff, ^(id r, NSError *e) {
-            if (is_auth) log_auth_result(r, e);
-            if (want_tok && r && [r respondsToSelector:sel_registerName("data")]) {
-                NSData *d = ((id(*)(id, SEL))objc_msgSend)(r, sel_registerName("data"));
-                capture_api_token(d);
-            }
+            inspect_store_result(r, e, kind, u);
             cb(r, e);
         }) : nil;
     }
@@ -1046,6 +1348,8 @@ static void try_install_ams(void) {
     n += hook_method("AMSKeybag", "importKeybagWithData:error:", NO, (IMP)hook_kb_import, NULL);
     n += hook_method("AMSKeybag", "importKeybagData:outError:", NO, (IMP)hook_kb_import, NULL);
     n += hook_method("AMSKeybag", "importDiversityBagWithData:error:", NO, (IMP)hook_kb_import, NULL);
+    n += hook_method("AMSKeybag", "fairplayContextWithError:", NO, (IMP)hook_fp_ctx_unavailable, NULL);
+    n += hook_method("AMSFairPlayContext", "fairplayContextIDWithError:", NO, (IMP)hook_fp_ctx_unavailable, NULL);
     if (strcmp(getprogname(), "accountsd") != 0) {
         n += hook_method("AMSMediaTokenService", "fetchMediaToken", NO, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token);
         n += hook_method("ACAccount", "ams_storefront", NO, (IMP)hook_sf_0, (IMP *)&orig_sf_0);
@@ -1062,7 +1366,7 @@ static void try_install_ams(void) {
     n += hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", NO, (IMP)hook_dt1_string, NULL);
     n += hook_method("AMSDevice", "deviceGUID", YES, (IMP)hook_ams_device_guid, (IMP *)&orig_ams_device_guid);
     n += hook_method("AMSDevice", "uniqueDeviceId", YES, (IMP)hook_ams_unique_id, (IMP *)&orig_ams_unique_id);
-    os_log(OS_LOG_DEFAULT, "NABU STORE16 installed=%{public}u revision=11 proc=%{public}s", n, getprogname());
+    os_log(OS_LOG_DEFAULT, "NABU STORE16 installed=%{public}u revision=12 proc=%{public}s", n, getprogname());
 }
 
 /* Fast-fail NSPPrivateAccessTokenFetcher (ported from printlndarling/hakios-thyme inject_mescal.m)
@@ -1239,7 +1543,7 @@ static void try_install_accountsd_hooks(void) {
 
 static void try_install_ss_device(void) {
     static int h_ss_dt, h_ss_uid, h_ssv_sig, h_ssv_isig, h_ssv_comp, h_ssv_primed;
-    static int h_ssv_sub1, h_ssv_sub2, h_ssv_sub3, h_ssv_sub4, h_ssv_sub5, h_ssv_ctx;
+    static int h_ssv_sub1, h_ssv_sub2, h_ssv_sub3, h_ssv_sub4, h_ssv_sub5, h_ssv_sub6, h_ssv_ctx;
     unsigned added = 0;
     if (!h_ss_dt && hook_method("SSDevice", "_fairPlayDeviceTypeString", NO, (IMP)hook_dt1_string, NULL)) { h_ss_dt = 1; added++; }
     if (!h_ss_uid && hook_method("SSDevice", "uniqueDeviceIdentifier", NO, (IMP)hook_ss_unique_id, (IMP *)&orig_ss_unique_id)) { h_ss_uid = 1; added++; }
@@ -1252,6 +1556,7 @@ static void try_install_ss_device(void) {
     if (!h_ssv_sub3 && hook_method("SSVFairPlaySubscriptionController", "stopSubscriptionLease:", NO, (IMP)hook_ssv_sub_fail1, NULL)) { h_ssv_sub3 = 1; added++; }
     if (!h_ssv_sub4 && hook_method("SSVFairPlaySubscriptionController", "importSubscriptionKeyBagData:returningError:", NO, (IMP)hook_ssv_sub_fail2, NULL)) { h_ssv_sub4 = 1; added++; }
     if (!h_ssv_sub5 && hook_method("SSVFairPlaySubscriptionController", "importSubscriptionKeyBagData:leaseInfoData:returningError:", NO, (IMP)hook_ssv_sub_fail3, NULL)) { h_ssv_sub5 = 1; added++; }
+    if (!h_ssv_sub6 && hook_method("SSVFairPlaySubscriptionController", "generateSubscriptionBagRequestWithAccountUniqueIdentifier:transactionType:machineIDData:returningSubscriptionBagData:error:", NO, (IMP)hook_ssv_sub_gen_bag, NULL)) { h_ssv_sub6 = 1; added++; }
     if (!h_ssv_ctx && hook_method("SSVFairPlaySAPContext", "initWithSAPVersion:", NO, (IMP)hook_ssv_sap_ctx_init, NULL)) { h_ssv_ctx = 1; added++; }
     if (added > 0) {
         os_log(OS_LOG_DEFAULT, "NABU STORE16 ss-device hooks=%{public}u proc=%{public}s", added, getprogname());
