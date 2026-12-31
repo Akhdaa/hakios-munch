@@ -1208,6 +1208,89 @@ standalone_gpt_and_root_rw(void)
 	CHECK(fake_disk_write("ufs_darwin_var", 0, blk, 4096, &resid) == 0 && resid == 0, "darwin_var direct write");
 }
 
+/* native DSU extent parsing (ufs_lp_parse) and multi-extent native reads (ufs_read_dsu_native) */
+static void
+dsu_native_extents(void)
+{
+	static uint8_t lp[8192];
+	static struct ufs_lp_extent parsed[4];
+	static struct ufs_dsu_extent exts[2];
+	static uint8_t data[3 * 4096];
+	const char *why = NULL;
+	uint8_t *h = lp + 4096, *t = h + 128, *parts = t, *ex = t + 52;
+	uint32_t v;
+	uint64_t v64;
+
+	loader("");
+	darwin_ufs_init();
+
+	/* Build minimal lp_metadata with 1 partition ("system_gsi") and 2 linear extents on block device 0 */
+	memset(lp, 0, sizeof(lp));
+	v = UFS_LP_GEOMETRY; memcpy(lp, &v, 4);
+	v = UFS_LP_HEADER;   memcpy(h, &v, 4);
+	v = 128;             memcpy(h + 8, &v, 4);
+	v = 52 + 2 * 24;     memcpy(h + 44, &v, 4);
+	v = 0;               memcpy(h + 80, &v, 4);
+	v = 1;               memcpy(h + 84, &v, 4);
+	v = 52;              memcpy(h + 88, &v, 4);
+	v = 52;              memcpy(h + 92, &v, 4);
+	v = 2;               memcpy(h + 96, &v, 4);
+	v = 24;              memcpy(h + 100, &v, 4);
+	strcpy((char *)parts, "system_gsi");
+	v = 0; memcpy(parts + 40, &v, 4);
+	v = 2; memcpy(parts + 44, &v, 4);
+	/* extent 0: 16 sectors (2 blocks) at sector 80; extent 1: 16 sectors (2 blocks) at sector 16 */
+	v64 = 16; memcpy(ex + 0, &v64, 8);
+	v = 0;    memcpy(ex + 8, &v, 4);
+	v64 = 80; memcpy(ex + 12, &v64, 8);
+	v = 0;    memcpy(ex + 20, &v, 4);
+	v64 = 16; memcpy(ex + 24 + 0, &v64, 8);
+	v = 0;    memcpy(ex + 24 + 8, &v, 4);
+	v64 = 16; memcpy(ex + 24 + 12, &v64, 8);
+	v = 0;    memcpy(ex + 24 + 20, &v, 4);
+
+	CHECK(ufs_lp_parse(lp, sizeof(lp), 1000, parsed, &why) == 2, "valid lp_metadata parses 2 extents: %s", why ? why : "ok");
+	CHECK(parsed[0].sector == 80 && parsed[0].count == 16 && parsed[1].sector == 16 && parsed[1].count == 16,
+	    "parsed sector/count match");
+
+	/* Reject non-device-0 extent */
+	v = 1; memcpy(ex + 20, &v, 4);
+	CHECK(ufs_lp_parse(lp, sizeof(lp), 1000, parsed, &why) == 0, "non-device-0 extent rejected");
+	v = 0; memcpy(ex + 20, &v, 4);
+
+	/* Reject out-of-userdata extent */
+	CHECK(ufs_lp_parse(lp, sizeof(lp), 90, parsed, &why) == 0, "extent exceeding userdata rejected");
+
+	/* Wire 2 non-contiguous extents onto DARWIN's unit offset and read 3 blocks across the seam via ufs_read_native */
+	exts[0].image_at = 0;
+	exts[0].unit_at = DARWIN_ON_ITS_UNIT + 10ULL * 4096;
+	exts[0].len = 2ULL * 4096;
+	exts[1].image_at = 2ULL * 4096;
+	exts[1].unit_at = DARWIN_ON_ITS_UNIT + 2ULL * 4096;
+	exts[1].len = 2ULL * 4096;
+	ufs_dsu_ext = exts;
+	ufs_dsu_n = 2;
+	ufs_dsu_part = DARWIN;
+	ufs_dsu_bytes = 4ULL * 4096;
+	ufs_dsu_lun = 0;
+	ufs_dsu_native = true;
+	ufs_lun[DARWIN] = 0;
+	ufs_native_on = true;
+	native_error = 0;
+	native_reads = 0;
+	asked_n = 0;
+
+	/* Read 3 blocks starting at block 1: 1 block from extent 0 (DARWIN block 11) + 2 blocks from extent 1 (DARWIN blocks 2..3) */
+	CHECK(ufs_read_native(DARWIN, 4096, data, 3 * 4096) == 0, "cross-extent native DSU read succeeds");
+	CHECK(native_reads == 2 && asked_n == 0, "two native reads, zero mailbox requests: %u, %u", native_reads, asked_n);
+	CHECK(is_disk(DARWIN, 11 * 4096, data, 4096), "first block came from extent 0 (block 11)");
+	CHECK(is_disk(DARWIN, 2 * 4096, data + 4096, 2 * 4096), "next two blocks came from extent 1 (blocks 2..3)");
+	CHECK(ufs_read_native(DARWIN, 3 * 4096, data, 2 * 4096) == EINVAL, "read past DSU image end rejected");
+	ufs_dsu_ext = NULL;
+	ufs_dsu_n = 0;
+	ufs_dsu_native = false;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1227,7 +1310,7 @@ main(int argc, char **argv)
 		{ "a_request_that_waits", a_request_that_waits, 1 }, { "reference_names", reference_names, 1 }, { "the_writes_own_checks", the_writes_own_checks, 1 },
 		{ "reads_short_of_a_block", reads_short_of_a_block, 1 }, { "reads_that_follow", reads_that_follow, 1 }, { "its_devices", its_devices, 1 },
 		{ "the_report", the_report, 1 }, { "the_report_read_only", the_report_read_only, 1 }, { "one_past_the_last", one_past_the_last, 1 },
-		{ "standalone_gpt_and_root_rw", standalone_gpt_and_root_rw, 1 },
+		{ "standalone_gpt_and_root_rw", standalone_gpt_and_root_rw, 1 }, { "dsu_native_extents", dsu_native_extents, 1 },
 	};
 
 	if (argc < 2) {

@@ -67,6 +67,7 @@
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+#define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
 #define BLOCK_PART_RAW_GPT 4u                          /* GPT slice on raw UEFI Block I/O */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
@@ -212,6 +213,32 @@ static bool ufs_native_mapped;
 static uint32_t ufs_native_luns;                /* how many units are mapped (LUN 0..n-1) */
 static volatile bool ufs_native_on;
 static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
+
+/*
+ * Native DSU extent reader (ported from melvincarroz/ios-hyper): when the loader exposes a
+ * DSU image (BLOCK_PART_DSU) and ufs_native=1 is enabled, read system_gsi extents from Android
+ * lp_metadata in the metadata partition before switching transfer lists, verify every copy
+ * agrees and every extent is linear, on block device 0, inside userdata, and non-overlapping,
+ * then serve reads of /dev/ufs_dsu directly through ufshc_read() on userdata's LUN.
+ */
+#define UFS_DSU_MAX_EXTENTS 65536
+#define UFS_LP_GEOMETRY     0x616c4467u
+#define UFS_LP_HEADER       0x414c5030u
+struct ufs_dsu_extent {
+	uint64_t image_at;                      /* byte offset in the DSU image */
+	uint64_t unit_at;                       /* byte offset on userdata's logical unit */
+	uint64_t len;
+};
+struct ufs_lp_extent {
+	uint64_t sector, count;                 /* 512-byte sectors in userdata */
+};
+static struct ufs_dsu_extent *ufs_dsu_ext;
+static uint32_t ufs_dsu_n;
+static uint32_t ufs_dsu_alloc_n;
+static uint32_t ufs_dsu_part = BLOCK_MAX_PARTS;
+static uint64_t ufs_dsu_bytes;
+static uint8_t ufs_dsu_lun = 0xff;
+static bool ufs_dsu_native;
 
 static LCK_GRP_DECLARE(ufs_lck_grp, "darwin-ufs");
 static LCK_MTX_DECLARE(ufs_lock, &ufs_lck_grp);
@@ -610,12 +637,64 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 	return error;
 }
 
+/*
+ * Bytes [offset, offset + len) of the DSU image through its verified extents: binary-search the
+ * starting extent, then read each contiguous piece directly from userdata's LUN via ufshc_read.
+ */
+static int
+ufs_read_dsu_native(uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	uint32_t lo = 0, hi = ufs_dsu_n;
+
+	if (!ufs_dsu_native || ufs_dsu_n == 0 || offset > ufs_dsu_bytes || len > ufs_dsu_bytes - offset) {
+		return EINVAL;
+	}
+	if (len == 0) {
+		return 0;
+	}
+	while (hi - lo > 1) {
+		uint32_t mid = lo + (hi - lo) / 2;
+
+		if (ufs_dsu_ext[mid].image_at <= offset) {
+			lo = mid;
+		} else {
+			hi = mid;
+		}
+	}
+	for (; len > 0; lo++) {
+		const struct ufs_dsu_extent *e;
+		uint64_t in, piece;
+		int error;
+
+		if (lo >= ufs_dsu_n) {
+			return EIO;
+		}
+		e = &ufs_dsu_ext[lo];
+		if (offset < e->image_at || offset - e->image_at >= e->len) {
+			return EIO;
+		}
+		in = offset - e->image_at;
+		piece = e->len - in < len ? e->len - in : len;
+		error = ufshc_read(ufs_dsu_lun, e->unit_at + in, dst, piece);
+		if (error != 0) {
+			return error;
+		}
+		offset += piece;
+		dst += piece;
+		len -= piece;
+	}
+	return 0;
+}
+
 /* The same, through this kernel's own driver: the partition's unit, from where it begins there */
 static int
 ufs_read_native(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	if (part >= ufs_parts || ufs_lun[part] == 0xff) {
 		return ENXIO;
+	}
+	if (part == ufs_dsu_part && ufs_dsu_native) {
+		return ufs_read_dsu_native(offset, dst, len);
 	}
 	return ufshc_read(ufs_lun[part], ufs_lun_offset[part] + offset, dst, len);
 }
@@ -1692,6 +1771,286 @@ darwin_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
  * is the same as block 1 of that LUN read here; no other LUN is read. The loader's reads are made
  * first, with UEFI's list in; then this kernel's list goes in (with its proof) and stays in.
  */
+/* ---- native DSU extent discovery (Android lp_metadata in metadata partition) ---- */
+
+static uint32_t
+ufs_dsu_le32(const uint8_t *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static uint64_t
+ufs_dsu_le64(const uint8_t *p)
+{
+	uint64_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static uint32_t
+ufs_lp_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors, struct ufs_lp_extent *out, const char **why)
+{
+	const uint8_t *h = p + 4096, *t;
+	uint32_t header_size, tables_size, po, pn, ps, eo, en, es;
+
+	if (room < 4096 + 256 || ufs_dsu_le32(h) != UFS_LP_HEADER) {
+		return 0;
+	}
+	header_size = ufs_dsu_le32(h + 8);
+	tables_size = ufs_dsu_le32(h + 44);
+	if (header_size < 128 || header_size > 256 || tables_size > room - 4096 - header_size) {
+		*why = "its tables are longer than the window read";
+		return 0;
+	}
+	t = h + header_size;
+	po = ufs_dsu_le32(h + 80), pn = ufs_dsu_le32(h + 84), ps = ufs_dsu_le32(h + 88);
+	eo = ufs_dsu_le32(h + 92), en = ufs_dsu_le32(h + 96), es = ufs_dsu_le32(h + 100);
+	if (ps < 52 || es < 24 || (uint64_t)po + (uint64_t)pn * ps > tables_size ||
+	    (uint64_t)eo + (uint64_t)en * es > tables_size) {
+		*why = "its tables do not fit in it";
+		return 0;
+	}
+	for (uint32_t i = 0; i < pn; i++) {
+		const uint8_t *e = t + po + (uint64_t)i * ps;
+		uint32_t first, n;
+
+		if (memcmp(e, "system_gsi", sizeof("system_gsi")) != 0) {
+			continue;
+		}
+		first = ufs_dsu_le32(e + 40);
+		n = ufs_dsu_le32(e + 44);
+		if (n == 0 || n > UFS_DSU_MAX_EXTENTS || (uint64_t)first + n > en) {
+			*why = n > UFS_DSU_MAX_EXTENTS ? "system_gsi has more extents than are taken" :
+			    "system_gsi's extent list is not right";
+			return 0;
+		}
+		for (uint32_t x = 0; x < n; x++) {
+			const uint8_t *ex = t + eo + (uint64_t)(first + x) * es;
+			uint64_t count = ufs_dsu_le64(ex), sector = ufs_dsu_le64(ex + 12);
+
+			if (ufs_dsu_le32(ex + 8) != 0 /* linear */ || ufs_dsu_le32(ex + 20) != 0 /* block device 0 */ ||
+			    count > userdata_sectors || sector > userdata_sectors - count) {
+				*why = "an extent is not linear, not on userdata, or not inside it";
+				return 0;
+			}
+			out[x].sector = sector;
+			out[x].count = count;
+		}
+		return n;
+	}
+	return 0;
+}
+
+static int
+ufs_extent_order(const void *a, const void *b)
+{
+	const struct ufs_dsu_extent *x = a, *y = b;
+
+	return x->unit_at < y->unit_at ? -1 : x->unit_at > y->unit_at ? 1 : 0;
+}
+
+static bool
+ufs_dsu_find(int (*rd)(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len))
+{
+	uint32_t meta = ufs_entry("metadata"), data = ufs_entry("userdata"), first_n = 0;
+	uint64_t window = ufs_buffer_size, step, meta_bytes, data_sectors, found = 0, seen = 0, total = 0, base;
+	struct ufs_lp_extent *got = NULL, *first = NULL;
+	struct ufs_dsu_extent *ext = NULL;
+	const char *why = NULL;
+	uint32_t m = 0, unaligned = 0;
+	uint8_t *w = NULL;
+	bool good = false;
+
+	ufs_dsu_part = BLOCK_MAX_PARTS;
+	ufs_dsu_native = false;
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if (ufs_page->part[i].flags & BLOCK_PART_DSU) {
+			ufs_dsu_part = i;
+		}
+	}
+	if (ufs_dsu_part == BLOCK_MAX_PARTS) {
+		return true;            /* no DSU image: nothing to map */
+	}
+	if (meta == BLOCK_MAX_PARTS || data == BLOCK_MAX_PARTS) {
+		printf("ufs: dsu: no %s partition: the image's extents are not known here\n",
+		    meta == BLOCK_MAX_PARTS ? "metadata" : "userdata");
+		return false;
+	}
+	if (ufs_page->part[data].block_size != 4096 || ufs_page->part[ufs_dsu_part].block_size != 4096 ||
+	    (ufs_page->part[data].flags & (BLOCK_PART_UNIT | BLOCK_PART_DSU)) != 0 || ufs_page->part[data].unit >= 8 ||
+	    ufs_page->part[data].start_lba > UINT64_MAX / 4096 / 2 || window < 4096) {
+		printf("ufs: dsu: userdata is not a partition of 4096-byte blocks on a known unit\n");
+		return false;
+	}
+	step = window / 8;
+	if (step < 4096) {
+		step = 4096;
+	}
+	step -= step % 4096;
+	meta_bytes = ufs_part_bytes(meta);
+	data_sectors = ufs_part_bytes(data) / 512;
+	w = kalloc_data(window, Z_WAITOK);
+	got = kalloc_data(UFS_DSU_MAX_EXTENTS * sizeof(*got), Z_WAITOK);
+	first = kalloc_data(UFS_DSU_MAX_EXTENTS * sizeof(*first), Z_WAITOK);
+	if (w == NULL || got == NULL || first == NULL) {
+		why = "no memory";
+		goto out;
+	}
+	for (uint64_t at = 0, last = 0; !last && at < meta_bytes; at += step) {
+		uint64_t n = meta_bytes - at < window ? meta_bytes - at : window;
+
+		n -= n % 4096;
+		if (n == 0) {
+			break;
+		}
+		last = at + n == meta_bytes;
+		if (rd(meta, at, w, n) != 0) {
+			why = "a read of the metadata partition failed";
+			found = 0;
+			goto out;
+		}
+		for (uint64_t b = 0; b + 4096 <= n && (b < step || last); b += 4096) {
+			uint32_t k;
+
+			if (ufs_dsu_le32(w + b) != UFS_LP_GEOMETRY) {
+				continue;
+			}
+			seen++;
+			k = ufs_lp_parse(w + b, n - b, data_sectors, got, &why);
+			if (k == 0) {
+				continue;
+			}
+			if (found++ == 0) {
+				memcpy(first, got, k * sizeof(*got));
+				first_n = k;
+			} else if (k != first_n || memcmp(first, got, k * sizeof(*got)) != 0) {
+				why = "two different copies of the metadata";
+				found = 0;
+				goto out;
+			}
+		}
+	}
+	if (found == 0) {
+		if (why == NULL) {
+			why = "no lp_metadata with a system_gsi";
+		}
+		goto out;
+	}
+	for (uint32_t x = 0; x < first_n; x++) {
+		total += first[x].count * 512;
+	}
+	if (total < ufs_part_bytes(ufs_dsu_part) || total - ufs_part_bytes(ufs_dsu_part) >= 4096) {
+		why = "its extents do not add up to the loader's entry for the image";
+		found = 0;
+		goto out;
+	}
+	ext = kalloc_data(first_n * sizeof(*ext), Z_WAITOK);
+	if (ext == NULL) {
+		why = "no memory";
+		found = 0;
+		goto out;
+	}
+	base = ufs_page->part[data].start_lba * 4096;
+	total = 0;
+	for (uint32_t x = 0; x < first_n; x++) {
+		if (first[x].count == 0) {
+			continue;
+		}
+		ext[m].image_at = total;
+		ext[m].unit_at = base + first[x].sector * 512;
+		ext[m].len = first[x].count * 512;
+		unaligned += (first[x].sector % 8) != 0 || (first[x].count % 8) != 0;
+		total += ext[m].len;
+		m++;
+	}
+	if (m > 1) {
+		struct ufs_dsu_extent *sorted = kalloc_data(m * sizeof(*sorted), Z_WAITOK);
+
+		if (sorted == NULL) {
+			why = "no memory";
+			found = 0;
+			goto out;
+		}
+		memcpy(sorted, ext, m * sizeof(*sorted));
+		for (uint32_t gap = m / 2; gap > 0; gap /= 2) {
+			for (uint32_t i = gap; i < m; i++) {
+				struct ufs_dsu_extent t = sorted[i];
+				uint32_t j = i;
+
+				for (; j >= gap && ufs_extent_order(&sorted[j - gap], &t) > 0; j -= gap) {
+					sorted[j] = sorted[j - gap];
+				}
+				sorted[j] = t;
+			}
+		}
+		for (uint32_t x = 1; x < m && why == NULL; x++) {
+			if (sorted[x - 1].unit_at + sorted[x - 1].len > sorted[x].unit_at) {
+				why = "two of its extents overlap on the unit";
+			}
+		}
+		kfree_data(sorted, m * sizeof(*sorted));
+		if (why != NULL) {
+			found = 0;
+			goto out;
+		}
+	}
+	if (ufs_dsu_ext != NULL) {
+		kfree_data(ufs_dsu_ext, ufs_dsu_alloc_n * sizeof(*ufs_dsu_ext));
+	}
+	ufs_dsu_ext = ext;
+	ufs_dsu_alloc_n = first_n;
+	ufs_dsu_n = m;
+	ufs_dsu_bytes = ufs_part_bytes(ufs_dsu_part);
+	good = m != 0;
+	printf("ufs: dsu: %s, the DSU image: %u extents in userdata (%llu copies of the metadata, all the same; %llu geometry "
+	    "blocks seen), %llu bytes, the first at byte %llu of userdata's unit; %u not on 4 KB boundaries\n",
+	    ufs_page->part[ufs_dsu_part].name, m, found, seen, ufs_dsu_bytes, m ? ext[0].unit_at : 0, unaligned);
+out:
+	if (!good) {
+		printf("ufs: dsu: the image's extents are not known here: %s (%llu geometry blocks seen)\n",
+		    why ? why : "none", seen);
+		if (ext != NULL && ufs_dsu_ext != ext) {
+			kfree_data(ext, first_n * sizeof(*ext));
+		}
+	}
+	if (w != NULL) {
+		kfree_data(w, window);
+	}
+	if (got != NULL) {
+		kfree_data(got, UFS_DSU_MAX_EXTENTS * sizeof(*got));
+	}
+	if (first != NULL) {
+		kfree_data(first, UFS_DSU_MAX_EXTENTS * sizeof(*first));
+	}
+	return good;
+}
+
+static bool
+ufs_dsu_map(void)
+{
+	uint32_t data = ufs_entry("userdata");
+
+	if (ufs_dsu_part == BLOCK_MAX_PARTS) {
+		return true;
+	}
+	if (ufs_dsu_ext == NULL || ufs_dsu_n == 0 || data == BLOCK_MAX_PARTS || ufs_lun[data] == 0xff) {
+		printf("ufs: native: %s (the DSU image): userdata is not on a unit read here, or its extents are not known\n",
+		    ufs_page->part[ufs_dsu_part].name);
+		return false;
+	}
+	ufs_dsu_lun = ufs_lun[data];
+	ufs_lun_offset[ufs_dsu_part] = 0;
+	ufs_dsu_native = true;
+	ufs_lun[ufs_dsu_part] = ufs_dsu_lun;
+	printf("ufs: native: %s (the DSU image) is read through its %u extents on LUN %u, userdata's\n",
+	    ufs_page->part[ufs_dsu_part].name, ufs_dsu_n, ufs_dsu_lun);
+	return true;
+}
+
 static bool
 ufs_native_map(bool all_units)
 {
@@ -1700,6 +2059,7 @@ ufs_native_map(bool all_units)
 	bool good = mine != NULL && theirs != NULL;
 
 	memset(ufs_lun, 0xff, sizeof(ufs_lun));
+	ufs_dsu_native = false;
 	for (uint32_t i = 0; good && i < ufs_parts && n < BLOCK_MAX_UNITS; i++) {
 		volatile struct loader_block_part *e = &ufs_page->part[i];
 
@@ -1744,7 +2104,7 @@ ufs_native_map(bool all_units)
 		for (uint32_t i = 0; i < ufs_parts; i++) {
 			volatile struct loader_block_part *e = &ufs_page->part[i];
 
-			if (e->unit < 8 && (mask & (1u << e->unit)) && e->block_size == 4096) {
+			if (e->unit < 8 && (mask & (1u << e->unit)) && e->block_size == 4096 && (e->flags & BLOCK_PART_DSU) == 0) {
 				ufs_lun[i] = (uint8_t)e->unit;
 				ufs_lun_offset[i] = e->start_lba * 4096;
 			}
@@ -1910,7 +2270,7 @@ ufs_native_check(void)
 	}
 	/* the partitions there are images of, whole */
 	for (part = 0; going && part < ufs_parts; part++) {
-		if ((ufs_page->part[part].flags & BLOCK_PART_UNIT) || ufs_lun[part] == 0xff) {
+		if ((ufs_page->part[part].flags & (BLOCK_PART_UNIT | BLOCK_PART_DSU)) || ufs_lun[part] == 0xff) {
 			continue;
 		}
 		for (unsigned r = 0; going && r < sizeof(ufs_references) / sizeof(ufs_references[0]); r++) {
@@ -1942,6 +2302,29 @@ ufs_native_check(void)
 			s[k] = (struct ufs_span){ part, (seed >> 16) % (bytes - (2 << 20)), 1 + (seed >> 40) % (512 << 10) };
 		}
 		going = going && ufs_compare_batch(s, 32, "unaligned pieces", false);
+	}
+	/* the DSU image through its extents: first 64 MB and 64 KB across up to 256 extent seams */
+	if (going && ufs_dsu_native && ufs_dsu_n != 0) {
+		struct ufs_span s[256];
+		uint32_t seams = ufs_dsu_n - 1, k = 0;
+
+		going = ufs_compare(ufs_dsu_part, 0, ufs_dsu_bytes < (64ULL << 20) ? ufs_dsu_bytes : (64ULL << 20), 0,
+		    "first 64 MB, through its extents");
+		for (uint32_t i = 0; going && i < 256 && i < seams; i++) {
+			uint32_t x = 1 + (seams <= 256 ? i : (uint32_t)((uint64_t)i * seams / 256));
+			uint64_t at = ufs_dsu_ext[x].image_at, from = at > (32u << 10) ? at - (32u << 10) : 0;
+
+			if (from >= ufs_dsu_bytes) {
+				continue;
+			}
+			s[k++] = (struct ufs_span){ ufs_dsu_part, from,
+			    ufs_dsu_bytes - from < (64u << 10) ? ufs_dsu_bytes - from : (64u << 10) };
+		}
+		if (going && k != 0) {
+			going = ufs_compare_batch(s, k, "seams between extents", false);
+		}
+		printf("ufs: native check: %s through its %u extents: %s\n", ufs_page->part[ufs_dsu_part].name, ufs_dsu_n,
+		    going ? "the same both ways" : "NOT THE SAME, or a read failed");
 	}
 	kfree_data(h, 4096);
 	printf("ufs: native check %s: %llu spans, %llu bytes, %llu NOT THE SAME, %llu failed reads; through the loader %llu ms, "
@@ -2715,7 +3098,9 @@ darwin_ufs_init(void)
 				ufs_native_in(false);
 				printf("ufs: native: dry run: the list stays in for the end of the run\n");
 			}
-		} else if (ufs_native_map(true)) {
+		} else if (!ufs_dsu_find(ufs_read_mailbox)) {
+			printf("ufs: this kernel's own UFS driver is not used (DSU extents unavailable): through the loader\n");
+		} else if (ufs_native_map(true) && ufs_dsu_map()) {
 			ufs_native_mapped = true;
 			if (compare != 0) {
 				/* right here, in bsd_init's thread, and then back to the loader */
@@ -2733,6 +3118,10 @@ darwin_ufs_init(void)
 			printf("ufs: the partitions (LUN 0-%u) are read by this kernel's own UFS driver, its list in the "
 			    "controller (kern.darwin.ufs_native=0: through the loader)\n", ufs_native_luns - 1);
 		} else {
+			if (ufshc_list_in()) {
+				ufs_native_out("DSU image could not be mapped natively");
+				memset(ufs_lun, 0xff, sizeof(ufs_lun));
+			}
 			printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
 		}
 	}

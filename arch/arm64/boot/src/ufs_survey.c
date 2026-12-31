@@ -21,7 +21,7 @@ static const struct {
 	{ "tz", 3710976 }, { "hyp", 3653632 }, { "dsp", 67108864 }, { "modem", 214265856 },
 };
 
-static uint8_t ufs_buffer[1024 * 1024] __attribute__((aligned(4096)));
+static uint8_t ufs_buffer[2 * 1024 * 1024] __attribute__((aligned(4096)));
 
 static uint64_t
 ufs_fnv(uint64_t h, const uint8_t *p, uint64_t n)

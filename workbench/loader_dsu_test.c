@@ -629,6 +629,27 @@ long_patch(void)
 	CHECK(written_outside == 0, "%u blocks were written outside the image's extent", written_outside);
 }
 
+/* >4096 extents (~124 KiB metadata) placed late in a window still parses whole and is seen once */
+static void
+many_extents_across_window(void)
+{
+	static struct piece many[5000];
+	efi_block_io *data = NULL;
+
+	for (unsigned i = 0; i < 5000; i++) {
+		many[i].sector = 0x100000ULL + (uint64_t)i * 64;
+		many[i].count = 16;
+		many[i].kind = 0;
+	}
+	phone();
+	metadata(metadata_bytes + 0x1c000, "system_gsi", many, 5000);
+	CHECK(dsu_find(&data) == 1 && data == &userdata_io, "5000 extents across window boundary: %s", said);
+	CHECK(dsu_extents == 5000 && dsu_bytes == 5000ULL * 16 * 512, "all 5000 extents taken: %u, %llu",
+	    dsu_extents, (unsigned long long)dsu_bytes);
+	CHECK(strstr(said, "lp_metadata at") != NULL && strstr(strstr(said, "lp_metadata at") + 1, "lp_metadata at") == NULL,
+	    "large copy seen once: %s", said);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -638,6 +659,7 @@ main(int argc, char **argv)
 		{ "read_through_extents", read_through_extents }, { "written_through_extents", written_through_extents },
 		{ "only_inside_the_image", only_inside_the_image }, { "not_written_is_said", not_written_is_said }, { "long_patch", long_patch },
 		{ "whole_blocks_before_writing", whole_blocks_before_writing }, { "only_through_uefis_list", only_through_uefis_list },
+		{ "many_extents_across_window", many_extents_across_window },
 	};
 
 	if (argc < 2) {
