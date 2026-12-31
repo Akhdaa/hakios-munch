@@ -112,6 +112,14 @@ metal_installed_app(char path[PATH_MAX])
 	if (strcmp(path, "/Applications/Weather.app/Weather") == 0) {
 		return true;
 	}
+	/*
+	 * Photos' editor (NeutrinoCore / CoreImage) aborts (SIGABRT) when entering Edit mode without a Metal device.
+	 * Allowing MobileSlideShow through the app allow-list lets metal_apps=* provide AliothMetalDevice while
+	 * keeping -com.apple.mobileslideshow available as an opt-out.
+	 */
+	if (strcmp(path, "/Applications/MobileSlideShow.app/MobileSlideShow") == 0) {
+		return true;
+	}
 	if (strncmp(path, containers, sizeof(containers) - 1) != 0 &&
 	    strncmp(path, legacy, sizeof(legacy) - 1) != 0) {
 		return false;

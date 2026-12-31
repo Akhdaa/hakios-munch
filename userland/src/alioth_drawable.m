@@ -296,6 +296,22 @@ rwd_surface_id(void *iosurface)
 	return get_id != NULL ? get_id(iosurface) : 0;
 }
 
+static size_t
+rwd_surface_bpe(void *iosurface)
+{
+	static size_t (*get_bpe)(void *);
+	static int looked;
+
+	if (iosurface == NULL) {
+		return 0;
+	}
+	if (!looked) {
+		*(void **)&get_bpe = dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerElement");
+		looked = 1;
+	}
+	return get_bpe != NULL ? get_bpe(iosurface) : 0;
+}
+
 /*
  * (the K40's) One plane of a surface of several -- a video frame's: 4:2:0 is luma, then chroma interleaved at half the
  * size -- as IOSurface itself describes it, by name like IOSurfaceGetID above: where the plane begins from the surface's
@@ -358,14 +374,11 @@ rwd_surface_fits_adreno(const struct rwd_surface *surface, unsigned bytes_per_pi
 			char *why, size_t why_size)
 {
 	/*
-	 * a6xx's minimum pitchalign is 6 -- fd_resource_from_handle sets
-	 * MAX2(fdl_cpp_shift + log2(gmem_align_w), 6) and gmem_align_w is 16 for this
-	 * generation, which gives 2 + 4 = 6 for a four-byte pixel -- so a row has to be a
-	 * multiple of 64 bytes. Named as the number rather than the shift, because the number
-	 * is what the kernel's MINISURF_ROW_ALIGN also is, and the agreement between the two
-	 * trees is the whole reason this is expected to pass.
+	 * a6xx's pitchalign in fd_resource_from_handle is MAX2(fdl_cpp_shift + log2(gmem_align_w), 6)
+	 * with gmem_align_w == 16: 64 bytes for 1/2/4-byte pixels, 128 bytes for 8-byte pixels
+	 * (MTLPixelFormatRGBA16Float), 256 bytes for 16-byte pixels.
 	 */
-	const unsigned align = 64;
+	const unsigned align = bytes_per_pixel * 16 > 64 ? bytes_per_pixel * 16 : 64;
 	uint64_t least;
 
 	if (surface == NULL || bytes_per_pixel == 0) {
@@ -509,6 +522,27 @@ rwd_gray_on(void)
 	return rwd_gray_state;
 }
 
+/*
+ * CoreImage wraps 4-bpp 8-bit IOSurfaces as BGRA8Unorm (80/81) or RGBA8Unorm
+ * (70/71) and applies channel swizzling inside its own shader (e.g. Photos Edit
+ * allocates kCVPixelFormatType_32ARGB = 0x00000020 via NeutrinoCore and imports
+ * it as MTLPixelFormat 80). Import these raw 4-bpp pairs without swizzling.
+ */
+static const struct rwd_format rwd_ci_reinterp_formats[] = {
+	{  80, 0x00000020u, 4, 0, "MTLPixelFormatBGRA8Unorm (CoreImage 32ARGB)" },
+	{  81, 0x00000020u, 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB (CoreImage 32ARGB)" },
+	{  70, 0x00000020u, 4, 0, "MTLPixelFormatRGBA8Unorm (CoreImage 32ARGB)" },
+	{  71, 0x00000020u, 4, 0, "MTLPixelFormatRGBA8Unorm_sRGB (CoreImage 32ARGB)" },
+	{  80, 'ABGR',      4, 0, "MTLPixelFormatBGRA8Unorm (CoreImage ABGR)" },
+	{  81, 'ABGR',      4, 0, "MTLPixelFormatBGRA8Unorm_sRGB (CoreImage ABGR)" },
+	{  70, 'ABGR',      4, 0, "MTLPixelFormatRGBA8Unorm (CoreImage ABGR)" },
+	{  71, 'ABGR',      4, 0, "MTLPixelFormatRGBA8Unorm_sRGB (CoreImage ABGR)" },
+	{  80, 'RGBA',      4, 0, "MTLPixelFormatBGRA8Unorm (CoreImage RGBA)" },
+	{  81, 'RGBA',      4, 0, "MTLPixelFormatBGRA8Unorm_sRGB (CoreImage RGBA)" },
+	{  70, 'BGRA',      4, 0, "MTLPixelFormatRGBA8Unorm (CoreImage BGRA)" },
+	{  71, 'BGRA',      4, 0, "MTLPixelFormatRGBA8Unorm_sRGB (CoreImage BGRA)" },
+};
+
 /* a row of either table that pairs this Metal format with this surface FourCC (the grey ones only with the switch):
  * its bytes a pixel and 0, or -1 */
 static int
@@ -518,6 +552,13 @@ rwd_format_pair(unsigned metal_pixel_format, uint32_t surface_fourcc, unsigned *
 		if (rwd_formats[i].metal == metal_pixel_format && rwd_formats[i].fourcc == surface_fourcc &&
 		    !rwd_formats[i].substituted) {
 			*bytes_per_pixel = rwd_formats[i].bytes_per_pixel;
+			return 0;
+		}
+	}
+	for (size_t i = 0; i < sizeof(rwd_ci_reinterp_formats) / sizeof(rwd_ci_reinterp_formats[0]); i++) {
+		if (rwd_ci_reinterp_formats[i].metal == metal_pixel_format &&
+		    rwd_ci_reinterp_formats[i].fourcc == surface_fourcc) {
+			*bytes_per_pixel = rwd_ci_reinterp_formats[i].bytes_per_pixel;
 			return 0;
 		}
 	}
@@ -836,14 +877,42 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	}
 	rwd_padded_note(id, surface.width, surface.height, want);
 	/* (12-13) or another row that pairs the same Metal format with this surface's FourCC -- 30 with 'LA88' as with
-	 * 'LA08', 10 with 'L008' as with 'A008' (the grey rows only with metal_gray_surfaces=1) */
-	if (surface.pixelFormat != fourcc && rwd_format_pair(want->pixel_format, surface.pixelFormat, &bytes_per_pixel) != 0) {
-		rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is "
-		    "'%c%c%c%c'", id, (char)(surface.pixelFormat >> 24),
-		    (char)(surface.pixelFormat >> 16), (char)(surface.pixelFormat >> 8),
-		    (char)surface.pixelFormat, want->pixel_format, (char)(fourcc >> 24),
-		    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
-		return NULL;
+	 * 'LA08', 10 with 'L008' as with 'A008' (the grey rows only with metal_gray_surfaces=1).
+	 * Core Image also allocates formatless IOSurfaces (pixelFormat == 0) specifying only bytesPerElement (e.g. 8 for
+	 * MTLPixelFormatRGBA16Float): accept those when the surface's bytes-per-element matches the Metal format. */
+	if (surface.pixelFormat == 0) {
+		size_t bpe = rwd_surface_bpe(iosurface);
+
+		if (bpe != bytes_per_pixel) {
+			rwd_say(why, why_size, "surface %u has no pixel format (0x0, %zu bytes/element) and Metal "
+			    "format %u needs %u bytes/pixel", id, bpe, want->pixel_format, bytes_per_pixel);
+			return NULL;
+		}
+	} else if (surface.pixelFormat != fourcc) {
+		size_t bpe = rwd_surface_bpe(iosurface);
+
+		if (rwd_format_pair(want->pixel_format, surface.pixelFormat, &bytes_per_pixel) != 0) {
+			unsigned char c0 = (unsigned char)(surface.pixelFormat >> 24);
+			unsigned char c1 = (unsigned char)(surface.pixelFormat >> 16);
+			unsigned char c2 = (unsigned char)(surface.pixelFormat >> 8);
+			unsigned char c3 = (unsigned char)surface.pixelFormat;
+
+			if (c0 >= 0x20 && c0 < 0x7f && c1 >= 0x20 && c1 < 0x7f && c2 >= 0x20 && c2 < 0x7f && c3 >= 0x20 && c3 < 0x7f) {
+				rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is '%c%c%c%c'", id,
+				    c0, c1, c2, c3, want->pixel_format, (char)(fourcc >> 24),
+				    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
+			} else {
+				rwd_say(why, why_size, "surface %u is 0x%08x and Metal format %u is '%c%c%c%c'", id,
+				    surface.pixelFormat, want->pixel_format, (char)(fourcc >> 24),
+				    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
+			}
+			return NULL;
+		}
+		if (bpe != 0 && bpe != bytes_per_pixel) {
+			rwd_say(why, why_size, "surface %u is 0x%08x (%zu bytes/element) and Metal format %u needs %u bytes/pixel",
+			    id, surface.pixelFormat, bpe, want->pixel_format, bytes_per_pixel);
+			return NULL;
+		}
 	}
 	if (rwd_surface_fits_adreno(&surface, bytes_per_pixel, why, why_size) != 0) {
 		return NULL;

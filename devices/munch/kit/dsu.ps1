@@ -35,7 +35,8 @@ function Install-Dsu([int64]$Size, [int64]$Data) {
     $owned = $false
     $launched = $false
     try {
-        $null = Invoke-DsuAdb @('shell', "umask 077; mkdir $work")
+        $null = Invoke-DsuAndroid "rm -rf $work"
+        $null = Invoke-DsuAdb @('shell', "umask 077; mkdir -p $work")
         $owned = $true
         $null = Invoke-DsuAdb @('push', $DsuImage, $image) 1800
         $expected = (Get-FileHash -LiteralPath $DsuImage -Algorithm SHA256).Hash
@@ -104,7 +105,7 @@ try {
                 $copySize = if ($copy) { $copy.Length } else { 'the length of the package system.apfs' }
                 Write-Host "PLAN: /data/local/tmp/hakios-dsu-install/system.apfs offset 0 length $copySize."
                 Write-Host "PLAN: system_gsi offset 0 length $DsuSystemBytes; userdata_gsi offset 0 length $dataSize."
-                Write-Host 'Android gsid allocates the files and updates /metadata/gsi/dsu/dsu. Keep 10 GiB free after installation.'
+                Write-Host 'Android gsid allocates the files and updates /metadata/gsi/dsu. Keep 10 GiB free after installation.'
             }
             'remove' { Write-Host 'PLAN: gsi_tool wipe removes both DSU images in full and their Android DSU metadata.' }
             'reset-data' { Write-Host 'PLAN: gsi_tool wipe-data zeroes the first 4096 bytes of userdata_gsi (offset 0).' }
@@ -116,13 +117,17 @@ try {
     $state = Get-DsuStatus
     switch ($Command) {
         'status' {
-            if ($state.Normal) { Write-Host 'No DSU is installed.'; break }
+            if ($state.Normal) { Remove-DsuBindingCache; Write-Host 'No DSU is installed.'; break }
             if ($state.Running) { Write-Host 'Android is running a DSU. Reboot into regular Android before using the kit.'; break }
             if ($state.Enabled) { Write-Host 'DSU is enabled for an Android boot. Disable it before rebooting.' }
             Assert-DsuInstalled $state -AllowEnabled
             $sizes = Get-DsuImageSizes
             Write-Host "system_gsi: $($sizes.system_gsi) bytes; userdata_gsi: $($sizes.userdata_gsi) bytes."
-            if ($state.Disabled) { Write-Host 'DSU is disabled for Android boot.' }
+            if ($state.Disabled) {
+                Write-Host 'DSU is disabled for Android boot.'
+                Save-DsuBindingCache (Get-DsuBinding) $sizes
+                Write-Host 'Saved DSU cold-boot binding (dsu-binding.json).'
+            }
         }
         'install' {
             if (!$state.Normal) { throw 'Install requires an empty Android DSU slot.' }
@@ -131,6 +136,8 @@ try {
             Write-Host "system_gsi offset 0 length $DsuSystemBytes; userdata_gsi offset 0 length $dataSize."
             Write-Host 'Android allocates both DSU files and writes their metadata. The images are plaintext on storage.'
             Install-Dsu $size $dataSize
+            Save-DsuBindingCache (Get-DsuBinding) (Get-DsuImageSizes)
+            Write-Host 'Saved DSU cold-boot binding (dsu-binding.json).'
         }
         'remove' {
             Assert-DsuInstalled $state -AllowEnabled
@@ -141,9 +148,33 @@ try {
             Confirm-Dsu 'REMOVE'
             Assert-DsuInstalled (Get-DsuStatus) -AllowEnabled
             if (Compare-Object $binding (Get-DsuBinding)) { throw 'DSU map changed; remove stopped.' }
-            $null = Invoke-DsuAndroid 'gsi_tool wipe' 300
+            $wipeWarn = $false
+            try {
+                $null = Invoke-DsuAndroid 'gsi_tool wipe' 300
+            } catch {
+                $wipeErr = $_
+                # Decrypted ROMs (e.g. with gsid-fix-magisk) have no /metadata/vold/metadata_encryption;
+                # gsid deletes both DSU images and lp_metadata, then exits 70 (EX_SOFTWARE) trying to
+                # clean metadata_encryption_dir. Accept the wipe when gsi_tool status is already normal
+                # and no system_gsi/userdata_gsi files remain under /data/gsi/dsu.
+                $after = $null
+                try { $after = Get-DsuStatus } catch { }
+                $leftover = ''
+                if ($after -and $after.Normal) {
+                    try {
+                        $leftover = Invoke-DsuAndroid 'for d in /data/gsi/dsu/dsu /data/gsi/dsu; do for n in system_gsi userdata_gsi; do for f in "$d/$n.img" "$d/$n.img".*; do if [ -e "$f" ]; then echo "$f"; fi; done; done; done' 30
+                    } catch { $leftover = 'check-failed' }
+                }
+                if (!$after -or !$after.Normal -or $leftover) { throw $wipeErr }
+                $wipeWarn = $true
+            }
             if (!(Get-DsuStatus).Normal) { throw 'Check Android DSU status before rebooting.' }
-            Write-Host 'DSU removed.'
+            Remove-DsuBindingCache
+            if ($wipeWarn) {
+                Write-Host 'DSU removed (gsid returned a post-wipe metadata cleanup error on this ROM, but gsi_tool status is normal and both DSU images are gone).'
+            } else {
+                Write-Host 'DSU removed.'
+            }
         }
         'reset-data' {
             Assert-DsuInstalled $state

@@ -35,15 +35,19 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 #include "adhoc_sign.h"
@@ -1504,6 +1508,8 @@ static NSString *installed_list;
 //             boots' console logs logsave kept, default 2; fetch-phone-log.ps1), or "DONE 0" (none here)
 //   computer: "END"
 #define APPS_PORT 48620
+#define APPS_MCAST_GROUP "239.255.72.75"
+#define APPS_BEACON_SEC 5
 static NSString *apps_token;
 
 static BOOL
@@ -1773,6 +1779,176 @@ push_session(int fd)
 			break;      /* (END) */
 		}
 	}
+}
+
+static int
+active_lan_ipv4(struct in_addr *out_ip, struct in_addr *out_bcast)
+{
+	struct ifaddrs *list = NULL, *ifa;
+	int found = 0;
+
+	if (getifaddrs(&list) != 0) {
+		return 0;
+	}
+	for (ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
+		if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) {
+			continue;
+		}
+		if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING) ||
+		    (ifa->ifa_flags & IFF_LOOPBACK) != 0) {
+			continue;
+		}
+		struct in_addr ip = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+		uint32_t host = ntohl(ip.s_addr);
+
+		if ((host >> 24) == 127 || (host >> 16) == ((169u << 8) | 254u) || host == 0) {
+			continue;
+		}
+		struct in_addr bcast = { .s_addr = 0 };
+
+		if ((ifa->ifa_flags & IFF_BROADCAST) != 0 && ifa->ifa_broadaddr != NULL &&
+		    ifa->ifa_broadaddr->sa_family == AF_INET) {
+			bcast = ((struct sockaddr_in *)ifa->ifa_broadaddr)->sin_addr;
+		}
+		if (!found || (ifa->ifa_name != NULL && strcmp(ifa->ifa_name, "en0") == 0)) {
+			*out_ip = ip;
+			*out_bcast = bcast;
+			found = 1;
+			if (ifa->ifa_name != NULL && strcmp(ifa->ifa_name, "en0") == 0) {
+				break;
+			}
+		}
+	}
+	freeifaddrs(list);
+	return found;
+}
+
+static int64_t
+apps_monotonic_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void *
+announce_for_computer(__unused void *arg)
+{
+	static const char hello[] = "hakios-apps 1\n";
+	int s = socket(AF_INET, SOCK_DGRAM, 0), on = 1;
+	unsigned char loop = 0;
+	struct sockaddr_in bind_addr = {
+		.sin_len = sizeof(bind_addr), .sin_family = AF_INET,
+		.sin_port = htons(APPS_PORT), .sin_addr.s_addr = htonl(INADDR_ANY),
+	};
+	struct sockaddr_in mcast_addr = {
+		.sin_len = sizeof(mcast_addr), .sin_family = AF_INET,
+		.sin_port = htons(APPS_PORT),
+	};
+	uint32_t joined_ip = 0;
+	int64_t next_beacon_ms = 0, last_reply_ms = 0;
+
+	if (s < 0) {
+		printf("ipainstall: udp discovery socket: %s\n", strerror(errno));
+		return NULL;
+	}
+	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+#ifdef SO_REUSEPORT
+	setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
+#endif
+	setsockopt(s, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
+	setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+	setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+	if (bind(s, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+		printf("ipainstall: udp port %d: %s\n", APPS_PORT, strerror(errno));
+		close(s);
+		return NULL;
+	}
+	inet_pton(AF_INET, APPS_MCAST_GROUP, &mcast_addr.sin_addr);
+	for (;;) {
+		int64_t now_ms = apps_monotonic_ms();
+		struct in_addr ip = { 0 }, bcast = { 0 };
+		int has_lan = active_lan_ipv4(&ip, &bcast);
+
+		if (has_lan && ip.s_addr != joined_ip) {
+			if (joined_ip != 0) {
+				struct ip_mreq drop = {
+					.imr_multiaddr = mcast_addr.sin_addr,
+					.imr_interface.s_addr = joined_ip,
+				};
+
+				setsockopt(s, IPPROTO_IP, IP_DROP_MEMBERSHIP, &drop, sizeof(drop));
+			}
+			struct ip_mreq join = {
+				.imr_multiaddr = mcast_addr.sin_addr,
+				.imr_interface = ip,
+			};
+
+			if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &join, sizeof(join)) == 0) {
+				setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &ip, sizeof(ip));
+				joined_ip = ip.s_addr;
+			} else {
+				joined_ip = 0;
+			}
+		}
+		if (now_ms >= next_beacon_ms) {
+			if (has_lan) {
+				sendto(s, hello, sizeof(hello) - 1, 0, (struct sockaddr *)&mcast_addr, sizeof(mcast_addr));
+				if (bcast.s_addr != 0) {
+					struct sockaddr_in baddr = {
+						.sin_len = sizeof(baddr), .sin_family = AF_INET,
+						.sin_port = htons(APPS_PORT), .sin_addr = bcast,
+					};
+
+					sendto(s, hello, sizeof(hello) - 1, 0, (struct sockaddr *)&baddr, sizeof(baddr));
+				}
+			}
+			next_beacon_ms = now_ms + (int64_t)APPS_BEACON_SEC * 1000LL;
+		}
+		int64_t wait_ms = next_beacon_ms - apps_monotonic_ms();
+		if (wait_ms < 25) {
+			wait_ms = 25;
+		}
+		if (wait_ms > (int64_t)APPS_BEACON_SEC * 1000LL) {
+			wait_ms = (int64_t)APPS_BEACON_SEC * 1000LL;
+		}
+		fd_set rfds;
+		struct timeval tv = {
+			.tv_sec = (time_t)(wait_ms / 1000),
+			.tv_usec = (suseconds_t)((wait_ms % 1000) * 1000),
+		};
+
+		FD_ZERO(&rfds);
+		FD_SET(s, &rfds);
+		int rc = select(s + 1, &rfds, NULL, NULL, &tv);
+		if (rc < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			usleep(100000);
+			continue;
+		}
+		if (rc > 0 && FD_ISSET(s, &rfds)) {
+			char buf[64];
+			struct sockaddr_in peer;
+			socklen_t peerlen = sizeof(peer);
+			ssize_t n = recvfrom(s, buf, sizeof(buf), 0, (struct sockaddr *)&peer, &peerlen);
+
+			if (n >= 8 && strncmp(buf, "DISCOVER", 8) == 0 &&
+			    (!has_lan || peer.sin_addr.s_addr != ip.s_addr)) {
+				int64_t reply_now = apps_monotonic_ms();
+
+				if (reply_now - last_reply_ms >= 200) {
+					sendto(s, hello, sizeof(hello) - 1, 0, (struct sockaddr *)&peer, peerlen);
+					last_reply_ms = reply_now;
+				}
+			}
+		}
+	}
+	return NULL;
 }
 
 static void *
@@ -2650,7 +2826,10 @@ main(int argc, char *argv[])
 			install_dir(@(argv[2]));
 			apps_token = boot_arg("apps_token");
 			if (apps_token.length >= 16) {
+				pthread_t announcer;
+
 				pthread_create(&listener, NULL, listen_for_computer, NULL);
+				pthread_create(&announcer, NULL, announce_for_computer, NULL);
 			}
 			serve(@(argv[3]));
 			return 0;

@@ -669,7 +669,7 @@ if [ -d "$bundled_apps" ]; then mkdir -p "$KIT_CACHE_DIR/bundled-apps" && cp -al
 		fi
 	fi
 	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch USB_IPHONE="${USB_IPHONE:-0}" PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 APPLEID="$appleid" INCLUDE_WIFI_NETWORK="$wifi_file" \
-		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
+		CDSP="${CDSP:-1}" MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
 		${seed_flags[@]+"${seed_flags[@]}"} ${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }

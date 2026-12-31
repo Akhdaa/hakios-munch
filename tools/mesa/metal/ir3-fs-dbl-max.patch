@@ -71,9 +71,10 @@ unless the variable is set (alioth_metal.m's boot-arg metal_fs_dbl_max=N sets it
   * Shader disk-cache implementation.
   *
 @@ -48,7 +61,8 @@
-       return;
-    char stamp[24];
-    snprintf(stamp, sizeof(stamp), "hakios-%08x", library_time);
+    /* Use the build stamp rather than the dylib's mtime: mkapfs.py sets a fixed timestamp on every
+     * file in the image, so st_mtime would map different builds onto the same cache directory. */
+    char stamp[32];
+    snprintf(stamp, sizeof(stamp), "hakios-%.16s", HAKIOS_MESA_BUILD_ID);
 -   compiler->disk_cache = disk_cache_create(fd_dev_name(compiler->dev_id), stamp, ir3_shader_debug_hash_key());
 +   compiler->disk_cache = disk_cache_create(fd_dev_name(compiler->dev_id), stamp, ir3_shader_debug_hash_key() ^
 +                                        hakios_fs_dbl_key());

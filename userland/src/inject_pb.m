@@ -11,11 +11,11 @@
  * and N6's directory made in var.skel was gone again, 11-22).
  *
  * Default and boot-arg reader from xiongnemo/hakios-alioth b0b440c.
- * pb_store=0 disables the default isolation of PosterBoard wallpaper data on ramfs.
+ * pb_store=0 disables the default isolation of PosterBoard wallpaper data.
  *
  * When the store URL is the shared directory, PosterBoard uses its own subdirectory
  * (com.apple.PosterBoard, 0700). Other store URLs are returned unchanged.
- * The hook and its diagnostics are limited to ramfs. A store setup error returns no shared store URL.
+ * Applies on both RAM (ramfs) and DSU keep-data (HFS+) volumes. A store setup error returns no shared store URL.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -26,20 +26,11 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 static NSURL *(*original_base_store_url)(id, SEL);
-
-static bool
-on_ramfs(const char *path)
-{
-	struct statfs fs;
-
-	return path != NULL && statfs(path, &fs) == 0 && strcmp(fs.f_fstypename, "ramfs") == 0;
-}
 
 static void
 say(const char *format, ...)
@@ -65,11 +56,8 @@ say(const char *format, ...)
 	}
 	/*
 	 * PosterBoard's console output may be absent from the kernel log, so also record the
-	 * hook's diagnostics in a private file on ramfs.
+	 * hook's diagnostics in a private file in /var/tmp (cleared on every boot).
 	 */
-	if (!on_ramfs("/var/tmp")) {
-		return;
-	}
 	int file = open("/var/tmp/libhakios.pb.txt", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
 
 	if (file >= 0) {
@@ -114,10 +102,6 @@ base_store_url(id service, SEL selector)
 	NSError *error = nil;
 	struct stat status;
 
-	if (!on_ramfs(path.fileSystemRepresentation)) {
-		return nil;
-	}
-
 	if (![NSFileManager.defaultManager createDirectoryAtURL:store withIntermediateDirectories:NO
 	    attributes:@{NSFilePosixPermissions: @0700} error:&error] &&
 	    !(error.code == NSFileWriteFileExistsError && [error.domain isEqualToString:NSCocoaErrorDomain])) {
@@ -125,8 +109,8 @@ base_store_url(id service, SEL selector)
 		return nil;
 	}
 	if (lstat(store.fileSystemRepresentation, &status) != 0 || !S_ISDIR(status.st_mode) ||
-	    status.st_uid != geteuid() || (status.st_mode & 0777) != 0700 || !on_ramfs(store.fileSystemRepresentation)) {
-		say("pb_store=1: private store is not a mode-0700 directory owned by PosterBoard on ramfs\n");
+	    status.st_uid != geteuid() || (status.st_mode & 0777) != 0700) {
+		say("pb_store=1: private store is not a mode-0700 directory owned by PosterBoard\n");
 		return nil;
 	}
 	if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) == 0) {
@@ -175,7 +159,7 @@ __attribute__((constructor))
 static void
 pb_init(void)
 {
-	if (strcmp(getprogname(), "PosterBoard") != 0 || !boot_arg_on("pb_store", true) || !on_ramfs("/private/var")) {
+	if (strcmp(getprogname(), "PosterBoard") != 0 || !boot_arg_on("pb_store", true)) {
 		return;
 	}
 	say("pb_store=1: loaded\n");

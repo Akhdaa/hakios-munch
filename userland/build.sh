@@ -249,7 +249,7 @@ if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
 /redwood/lib/libhakios.anisette16.dylib akd
 /redwood/lib/libhakios.keychain16.dylib akd accountsd appleaccountd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored cdpd cloudd com.apple.sbd ProtectedCloudKeySyncing bird cloudphotod ckdiscretionaryd dataaccessd calaccessd mstreamd
 /redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService dataaccessd calaccessd mstreamd
-/redwood/lib/libhakios.store16.dylib accountsd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored
+/redwood/lib/libhakios.store16.dylib accountsd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd appstorecomponentsd
 /redwood/lib/libhakios.compat16.dylib AppStore appstored amsaccountsd installd
 /redwood/lib/libhakios.icloud16.dylib cdpd cloudd findmydeviced
 /redwood/lib/libhakios.apns16.dylib apsd
@@ -1169,6 +1169,11 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	# the local Files provider's root; /private/var is a fresh ramfs, so make it on every boot.
 	grep -q '	/private/var/mobile/Documents$' root/etc/var.skel ||
 		printf 'd\t755\t501\t501\t/private/var/mobile/Documents\n' >> root/etc/var.skel
+	# ScreenTimeAgent persistence directory (parent first since init uses mkdir, not mkdir -p).
+	grep -q '	/private/var/mobile/Library/Application Support$' root/etc/var.skel ||
+		printf 'd\t755\t501\t501\t/private/var/mobile/Library/Application Support\n' >> root/etc/var.skel
+	grep -q '	/private/var/mobile/Library/Application Support/com.apple.remotemanagementd$' root/etc/var.skel ||
+		printf 'd\t700\t501\t501\t/private/var/mobile/Library/Application Support/com.apple.remotemanagementd\n' >> root/etc/var.skel
 	# Metal's compiled shader stages (HakiosMetalCA.m: HM_CACHE_DIR): in /var/db so that var_store keeps them (it
 	# leaves tmp out), open to every user like tmp, since the window server may not be root
 	printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> root/etc/var.skel

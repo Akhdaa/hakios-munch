@@ -708,8 +708,11 @@ main(void)
 		say("this kernel has no kern.hakios.conslog: nothing to keep\n");
 		return 0;
 	}
-	if (statfs("/private/var", &fs) != 0 || strcmp(fs.f_fstypename, "ramfs") != 0) {
-		say("logsave requires RAM-backed /private/var\n");
+	bool var_ok = statfs("/private/var", &fs) == 0 &&
+	    (strcmp(fs.f_fstypename, "ramfs") == 0 ||
+	    (boot_value("dsu_data") == 1 && strcmp(fs.f_fstypename, "hfs") == 0));
+	if (!var_ok) {
+		say("logsave requires RAM-backed or DSU /private/var\n");
 		return 0;
 	}
 	mkdir("/private/var/log", 0755);
