@@ -7366,6 +7366,7 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
    const struct air_to_nir_options options = {
       .constants = constants,
       .num_constants = num_constants,
+      .interface_only = true,
    };
    struct air_shader_info info = { 0 };
    const char *error;
@@ -8163,6 +8164,17 @@ build_vertex_state(const struct air_shader_info *vinfo,
       const struct air_resource *r = &vinfo->resources[i];
       if (r->kind != AIR_RESOURCE_CONSTANT_BUFFER && r->kind != AIR_RESOURCE_DEVICE_BUFFER)
          continue;
+      if (r->argbuf_set != ~0u) {
+         if (r->argbuf_set < RWA_MAX_VERTEX_BUFFERS && (out->stream_mask & (1u << r->argbuf_set))) {
+            say(why, why_size, "buffer index %u is a vertex stream in this descriptor and "
+                               "%s reads it as argument buffer [[buffer(%u)]] (%s): Metal has one table "
+                               "behind -setVertexBuffer:offset:atIndex: and an index can be "
+                               "a stream or an argument, not both", r->argbuf_set, vname,
+                r->argbuf_set, r->name ? r->name : "unnamed");
+            return false;
+         }
+         continue;
+      }
       if (r->index < RWA_MAX_VERTEX_BUFFERS && (out->stream_mask & (1u << r->index))) {
          say(why, why_size, "buffer index %u is a vertex stream in this descriptor and "
                             "%s reads it as [[buffer(%u)]] (%s): Metal has one table "

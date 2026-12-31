@@ -445,6 +445,12 @@ struct air_to_nir_options {
     * predicate the module's air.static_init does not decide is a refusal. False: as before.
     */
    bool specialize;
+
+   /* Eagerly allocate bindings for every declared argument-buffer member instead
+    * of lazily binding only members read by the body. Used by rwa_module_argbufs
+    * so MTLArgumentEncoder exposes the full declared set layout.
+    */
+   bool interface_only;
 };
 
 /* (the K40's, 11-17) the kernel inputs of grid_inputs, 32-bit words at these byte offsets: the launch's first

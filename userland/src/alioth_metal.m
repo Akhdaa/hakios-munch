@@ -3691,6 +3691,7 @@ static NSUInteger alioth_texel_bytes(NSUInteger format);     /* (with the blit e
 /* (2026-12-07, R-9 G3) MTLPixelFormatYCBCR8_420_2P, in Metal's private block 500-629, and whether this process serves it
  * (as an RGBA8 copy: -[AliothMetalDevice aliothYCbCrTextureFor:surface:plane:] says how) */
 #define ALIOTH_YCBCR8_420_2P    500u
+#define ALIOTH_RGB8_420_2P      540u
 static BOOL alioth_ycbcr_on(void);
 
 /* (the K40's, 11-16) one of freedreno's trace lines (metal_fd_trace=1, tools/mesa/metal/fd6-msrtt-trace.patch) */
@@ -5831,7 +5832,7 @@ alioth_keep_release(struct alioth_keep *k)
 /* (2026-12-07, R-9 G3) this RGBA8 texture is the copy of a 4:2:0 IOSurface ('420v'/'420f') CoreAnimation asked for as
  * MTLPixelFormatYCBCR8_420_2P: converted now, and again by -aliothYCbCrUpdate once the surface's seed has moved
  * (-[AliothMetalCommandBuffer aliothYCbCrRefresh], before a buffer that reads it is run). NO: not converted. */
-- (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full;
+- (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full askedFormat:(NSUInteger)askedFormat;
 - (BOOL)aliothYCbCrUpdate;      /* NO: the surface could not be read (the copy keeps what it had) */
 - (void)aliothSetAskedFormat:(NSUInteger)format;        /* what -pixelFormat answers from now on (500 over RGBA8) */
 /* (12-09, W9 A3.2) metal_nocopy=1: this texture is the GPU's copy of `bytes` (rows of `row` bytes, `texel` bytes a texel)
@@ -5912,6 +5913,7 @@ alioth_keep_release(struct alioth_keep *k)
 	NSUInteger _dirtyFrom, _dirtyTo;
 	uint64_t _mirrorSerial[2];
 	CFMutableSetRef _mirrorTextures;
+	unsigned _mirrorTextureCount;
 	uint64_t _accounted;      /* (2026-12-10, W10 P7.1) its bytes in alioth_allocated, given back at -dealloc */
 	id _heap;                 /* (W10 P7.1, metal_honest_caps=1) the heap it was made from, retained; nil */
 	uint64_t _heapBytes;      /* ... and what the heap counted for it (its own measure), given back */
@@ -5922,6 +5924,7 @@ alioth_keep_release(struct alioth_keep *k)
 			length:(NSUInteger)length;
 /* (12-09, metal_nocopy=1) this buffer made the GPU's copy of `bytes` (its length), which -contents answers from now on */
 - (BOOL)aliothMirror:(void *)bytes managed:(BOOL)managed deallocator:(void (^)(void *, NSUInteger))deallocator;
+- (BOOL)aliothIsNoCopy;
 - (BOOL)aliothIsMirror;
 - (void *)aliothGPUContents;    /* the memory the GPU reads: _contents, a mirror's GPU copy too */
 - (void)aliothMirrorAdd:(id)texture;
@@ -6160,8 +6163,11 @@ alioth_mirror_texture(id device, MTLTextureDescriptor *d, char *base, NSUInteger
 	NSUInteger w = [d width], h = MAX([d height], (NSUInteger)1);
 	BOOL zs = format >= 250 && format <= 262;       /* (Depth16Unorm .. X24_Stencil8: no texels to copy as bytes) */
 
-	if (base == NULL || texel == 0 || zs || format == ALIOTH_YCBCR8_420_2P || [d mipmapLevelCount] > 1 ||
-	    [d sampleCount] > 1 || [d depth] > 1 || [d arrayLength] > 1 || w == 0 ||
+	if (row == 0 && (type == MTLTextureType1D || type == MTLTextureTypeTextureBuffer)) {
+		row = w * texel;
+	}
+	if (base == NULL || texel == 0 || zs || format == ALIOTH_YCBCR8_420_2P || format == ALIOTH_RGB8_420_2P ||
+	    [d mipmapLevelCount] > 1 || [d sampleCount] > 1 || [d depth] > 1 || [d arrayLength] > 1 || w == 0 ||
 	    (type != MTLTextureType2D && type != MTLTextureType1D && type != MTLTextureTypeTextureBuffer) ||
 	    row < w * texel || offset > length || (h - 1) * row + w * texel > length - offset) {
 		RW_AGAIN("metal_nocopy: a texture over %s refused -- pixel format %lu (%lu bytes a texel), %lux%lu, type %lu, %lu "
@@ -7056,7 +7062,8 @@ alioth_metal_plugin_strict_once(void)
 	 * and answers 500 -- what CoreAnimation's update_surface makes for an image it wants mipmapped, copies the imported
 	 * texture into (-copyFromTexture:...) and gives mipmaps (-generateMipmapsForTexture:). Off, refused as before.
 	 */
-	BOOL ycbcr = shape.pixel_format == ALIOTH_YCBCR8_420_2P && alioth_ycbcr_on();
+	NSUInteger asked_ycbcr = shape.pixel_format;
+	BOOL ycbcr = (asked_ycbcr == ALIOTH_YCBCR8_420_2P || asked_ycbcr == ALIOTH_RGB8_420_2P) && alioth_ycbcr_on();
 
 	if (ycbcr) {
 		shape.pixel_format = MTLPixelFormatRGBA8Unorm;
@@ -7118,7 +7125,7 @@ alioth_metal_plugin_strict_once(void)
 		return nil;
 	}
 	if (made != nil && ycbcr) {
-		[made aliothSetAskedFormat:ALIOTH_YCBCR8_420_2P];
+		[made aliothSetAskedFormat:asked_ycbcr];
 	}
 	alioth_census_made(made, descriptor, NO);       /* (S2.1, metal_stats=1: the swizzle set, so it is said) */
 	return made;
@@ -8181,7 +8188,7 @@ alioth_ycbcr_clamp(int v)
  */
 static void
 alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, size_t crow, size_t cw, size_t ch,
-		     unsigned w, unsigned y0, unsigned rows, int matrix, BOOL full, uint8_t *out)
+		     unsigned w, unsigned y0, unsigned rows, int matrix, BOOL full, BOOL raw_rgb, uint8_t *out)
 {
 	/* Kr, Kb by matrix: -, BT.601, BT.709, BT.2020, SMPTE 240M */
 	static const double k[5][2] = { { 0.299, 0.114 }, { 0.299, 0.114 }, { 0.2126, 0.0722 }, { 0.2627, 0.0593 },
@@ -8201,6 +8208,15 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 
 		for (unsigned i = 0; i < w; i++) {
 			const size_t c = MIN((size_t)(i / 2), cw - 1) * 2;
+
+			if (raw_rgb) {
+				/* RGB8_420_2P (540): raw planes packed as (R=Cr, G=Y, B=Cb, A=255), no matrix. */
+				o[4 * i] = cl[c + 1];
+				o[4 * i + 1] = yl[i];
+				o[4 * i + 2] = cl[c];
+				o[4 * i + 3] = 255;
+				continue;
+			}
 			const int cb = cl[c] - 128, cr = cl[c + 1] - 128, yy = (yl[i] - yo) * ys + 32768;
 
 			o[4 * i] = alioth_ycbcr_clamp((yy + rcr * cr) >> 16);
@@ -8218,16 +8234,19 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	char why[256] = { 0 };
 	int matrix = 1;
 	BOOL full = NO;
+	NSUInteger asked = [d pixelFormat];
+	const char *fname = asked == ALIOTH_RGB8_420_2P ? "MTLPixelFormatRGB8_420_2P (540)"
+							: "MTLPixelFormatYCBCR8_420_2P (500)";
 	MTLTextureDescriptor *own;
 	AliothMetalTexture *copy;
 
 	if (s == NULL || alioth_ycbcr_check(s, p, [d width], [d height], &matrix, &full, why, sizeof(why)) != 0) {
-		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500) over IOSurface: %s\n", s == NULL ? "none given" : why);
+		RW_AGAIN("no texture of %s over IOSurface: %s\n", fname, s == NULL ? "none given" : why);
 		return nil;
 	}
 	if ([d textureType] != MTLTextureType2D || [d mipmapLevelCount] > 1 || [d sampleCount] > 1) {
-		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500): type %lu, %lu levels, %lu samples asked for; the copy "
-			 "is one 2D level of one sample\n", (unsigned long)[d textureType], (unsigned long)[d mipmapLevelCount],
+		RW_AGAIN("no texture of %s: type %lu, %lu levels, %lu samples asked for; the copy "
+			 "is one 2D level of one sample\n", fname, (unsigned long)[d textureType], (unsigned long)[d mipmapLevelCount],
 			 (unsigned long)[d sampleCount]);
 		return nil;
 	}
@@ -8236,13 +8255,13 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	[own setUsage:MTLTextureUsageShaderRead];
 	copy = [self newTextureWithDescriptor:own];
 	if (copy == nil) {
-		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500): its %lux%lu RGBA8 copy could not be made\n",
-			 (unsigned long)[d width], (unsigned long)[d height]);
+		RW_AGAIN("no texture of %s: its %lux%lu RGBA8 copy could not be made\n",
+			 fname, (unsigned long)[d width], (unsigned long)[d height]);
 		return nil;
 	}
-	if (![copy aliothYCbCrSurface:s matrix:matrix full:full]) {
+	if (![copy aliothYCbCrSurface:s matrix:matrix full:full askedFormat:asked]) {
 		[copy release];
-		RW_AGAIN("no texture of MTLPixelFormatYCBCR8_420_2P (500): the surface's planes could not be read\n");
+		RW_AGAIN("no texture of %s: the surface's planes could not be read\n", fname);
 		return nil;
 	}
 	{
@@ -8250,10 +8269,15 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 
 		if (told < 4) {
 			told++;
-			rw_print("MTLPixelFormatYCBCR8_420_2P (500) over a %lux%lu '%s' IOSurface: an RGBA8 copy, %s %s range\n",
-			    (unsigned long)[d width], (unsigned long)[d height], full ? "420f" : "420v",
-			    matrix == 2 ? "BT.709" : matrix == 3 ? "BT.2020" : matrix == 4 ? "SMPTE 240M" : "BT.601",
-			    full ? "full" : "video");
+			if (asked == ALIOTH_RGB8_420_2P) {
+				rw_print("%s over a %lux%lu '%s' IOSurface: an RGBA8 copy, raw (Cr, Y, Cb, 255)\n",
+				    fname, (unsigned long)[d width], (unsigned long)[d height], full ? "420f" : "420v");
+			} else {
+				rw_print("%s over a %lux%lu '%s' IOSurface: an RGBA8 copy, %s %s range\n",
+				    fname, (unsigned long)[d width], (unsigned long)[d height], full ? "420f" : "420v",
+				    matrix == 2 ? "BT.709" : matrix == 3 ? "BT.2020" : matrix == 4 ? "SMPTE 240M" : "BT.601",
+				    full ? "full" : "video");
+			}
 		}
 	}
 	return copy;
@@ -8315,7 +8339,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	}
 	/* (2026-12-07, R-9 G3) MTLPixelFormatYCBCR8_420_2P with metal_ycbcr=1 or ca_metal=1: an RGBA8 copy of the surface's
 	 * two planes (-aliothYCbCrTextureFor:...); off, refused below as before */
-	if ([d pixelFormat] == ALIOTH_YCBCR8_420_2P && alioth_ycbcr_on()) {
+	if (([d pixelFormat] == ALIOTH_YCBCR8_420_2P || [d pixelFormat] == ALIOTH_RGB8_420_2P) && alioth_ycbcr_on()) {
 		return [self aliothYCbCrTextureFor:d surface:s plane:p];
 	}
 	memset(&shape, 0, sizeof(shape));
@@ -8817,7 +8841,7 @@ alioth_rwa_buffer(id b)
 	/* (12-10, W10 P4.3) out of the argument buffers' sets before anything of it goes: an argument buffer's own set, a
 	 * mirror out of every set (a command buffer's run may be looking through them) */
 	alioth_arg_forget_holder(self);
-	if (_caller != NULL) {
+	if (_caller != NULL || _mirrorTextures != NULL) {
 		alioth_arg_forget_mirror(self);
 	}
 	/* (2026-12-10, W10 P7.1) its bytes out of the device's count, and back to its heap (metal_honest_caps=1) */
@@ -8828,12 +8852,12 @@ alioth_rwa_buffer(id b)
 	}
 	if (_mesa != NULL) {
 		mesa.buffer_destroy(_mesa);
+		if (_mirrorTextures != NULL) {
+			CFRelease(_mirrorTextures);
+		}
 		if (_caller != NULL) {
 			/* (12-09, metal_nocopy=1) a mirror: no texture is over it any more (each retains it); the caller's pages
 			 * go to their deallocator, as Metal does when the buffer goes */
-			if (_mirrorTextures != NULL) {
-				CFRelease(_mirrorTextures);
-			}
 			__atomic_fetch_sub(&alioth_mirrors, 1, __ATOMIC_RELAXED);
 			if (_callerFree != NULL) {
 				_callerFree(_caller, _length);
@@ -8865,7 +8889,8 @@ alioth_rwa_buffer(id b)
 - (uint64_t)gpuAddress      { return _iova; }
 - (NSUInteger)allocatedSize { return _length; }
 - (void *)aliothGPUContents { return _contents; }
-- (BOOL)aliothIsMirror      { return _caller != NULL; }
+- (BOOL)aliothIsNoCopy      { return _caller != NULL; }
+- (BOOL)aliothIsMirror      { return _caller != NULL || __atomic_load_n(&_mirrorTextureCount, __ATOMIC_RELAXED) != 0; }
 
 /* The memory is write-combined and the GPU reads it through no cache of ours, so there is
  * nothing to push out; saying so is not the same as doing nothing by accident. (12-09,
@@ -8949,8 +8974,12 @@ alioth_rwa_buffer(id b)
 - (void)aliothMirrorAdd:(id)texture
 {
 	pthread_mutex_lock(&alioth_mirror_lock);
-	if (_mirrorTextures != NULL) {
+	if (_mirrorTextures == NULL) {
+		_mirrorTextures = CFSetCreateMutable(NULL, 0, NULL);
+	}
+	if (_mirrorTextures != NULL && !CFSetContainsValue(_mirrorTextures, texture)) {
 		CFSetAddValue(_mirrorTextures, texture);
+		__atomic_fetch_add(&_mirrorTextureCount, 1, __ATOMIC_RELAXED);
 	}
 	pthread_mutex_unlock(&alioth_mirror_lock);
 }
@@ -8958,8 +8987,9 @@ alioth_rwa_buffer(id b)
 - (void)aliothMirrorRemove:(id)texture
 {
 	pthread_mutex_lock(&alioth_mirror_lock);
-	if (_mirrorTextures != NULL) {
+	if (_mirrorTextures != NULL && CFSetContainsValue(_mirrorTextures, texture)) {
 		CFSetRemoveValue(_mirrorTextures, texture);
+		__atomic_fetch_sub(&_mirrorTextureCount, 1, __ATOMIC_RELAXED);
 	}
 	pthread_mutex_unlock(&alioth_mirror_lock);
 }
@@ -9061,8 +9091,9 @@ alioth_rwa_buffer(id b)
 {
 	/* (12-09, W9 A3.2) metal_nocopy=1, over a no-copy buffer: a texture standing for the caller's texels at `offset`,
 	 * kept in step with them as the buffer is (AliothMirror) -- Core Image's -render:toBitmap: destination */
-	if (_caller != NULL) {
-		return alioth_mirror_texture(_owner, descriptor, (char *)_caller, _length, offset, bytesPerRow, self, nil);
+	if (_caller != NULL || (_contents != NULL && _mesa != NULL)) {
+		return alioth_mirror_texture(_owner, descriptor, (char *)(_caller != NULL ? _caller : _contents),
+					     _length, offset, bytesPerRow, self, nil);
 	}
 	(void)descriptor; (void)offset; (void)bytesPerRow;
 	RW_ONCE("aliothmetal: a texture over a buffer was asked for; the contract lays a texture "
@@ -9430,10 +9461,18 @@ alioth_present_after_gpu(void)
 	char why[256] = { 0 };
 	const unsigned origin[3] = { 0, 0, 0 }, size[3] = { _shape.width, MAX(_shape.height, 1u), 1 };
 
-	if (_mirrorBytes != NULL && mesa.texture_write([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
+	if (_mirrorBytes == NULL) {
+		return;
+	}
+	if (_mirrorBuffer != nil && ![(AliothMetalBuffer *)_mirrorBuffer aliothIsNoCopy] &&
+	    mesa.buffer_wait != NULL && mesa.buffer_wait([_mirrorBuffer mesaBuffer], 0, why, sizeof(why)) != 0) {
+		RW_AGAIN("metal_nocopy: a buffer's GPU writes could not be waited for before texture upload (%s)\n", why);
+		why[0] = 0;
+	}
+	if (mesa.texture_write([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
 	    sizeof(why)) != 0) {
 		RW_AGAIN("metal_nocopy: a mirrored texture was not filled from the caller's memory: %s\n", why);
-	} else if (_mirrorBytes != NULL) {
+	} else {
 		alioth_mirror_count(2, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
 }
@@ -9445,10 +9484,18 @@ alioth_present_after_gpu(void)
 	const unsigned origin[3] = { 0, 0, 0 }, size[3] = { _shape.width, MAX(_shape.height, 1u), 1 };
 
 	(void)wait;
-	if (_mirrorBytes != NULL && mesa.texture_read([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
+	if (_mirrorBytes == NULL) {
+		return;
+	}
+	if (_mirrorBuffer != nil && ![(AliothMetalBuffer *)_mirrorBuffer aliothIsNoCopy] &&
+	    mesa.buffer_wait != NULL && mesa.buffer_wait([_mirrorBuffer mesaBuffer], 1, why, sizeof(why)) != 0) {
+		RW_AGAIN("metal_nocopy: a buffer's GPU work could not be waited for before texture writeback (%s)\n", why);
+		why[0] = 0;
+	}
+	if (mesa.texture_read([self mesaTexture], 0, 0, origin, size, _mirrorBytes, _mirrorRow, why,
 	    sizeof(why)) != 0) {
 		RW_AGAIN("metal_nocopy: a mirrored texture was not written back into the caller's memory: %s\n", why);
-	} else if (_mirrorBytes != NULL) {
+	} else {
 		alioth_mirror_count(4, (uint64_t)size[0] * _mirrorTexel * size[1]);
 	}
 }
@@ -9488,7 +9535,7 @@ alioth_present_after_gpu(void)
  * (2026-12-07, R-9 G3) The copy of a 4:2:0 surface (-[AliothMetalDevice aliothYCbCrTextureFor:...] says why there is one):
  * converted now; the surface kept, so that -aliothYCbCrUpdate converts it again when its seed moves.
  */
-- (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full
+- (BOOL)aliothYCbCrSurface:(void *)surface matrix:(int)matrix full:(BOOL)full askedFormat:(NSUInteger)askedFormat
 {
 	if (surface == NULL || _ycbcrSurface != NULL || _shape.pixel_format != MTLPixelFormatRGBA8Unorm ||
 	    _shape.mip_levels > 1 || _shape.type != MTLTextureType2D || !alioth_ycbcr_calls()) {
@@ -9498,7 +9545,7 @@ alioth_present_after_gpu(void)
 	_ycbcrMatrix = matrix;
 	_ycbcrFull = full;
 	_ycbcrSeed = alioth_ycbcr_io.seed(surface) + 1;  /* (not the surface's seed: the first update converts) */
-	_askedFormat = ALIOTH_YCBCR8_420_2P;
+	_askedFormat = askedFormat;
 	__atomic_fetch_add(&alioth_ycbcr_live, 1, __ATOMIC_RELAXED);
 	return [self aliothYCbCrUpdate];
 }
@@ -9553,7 +9600,8 @@ alioth_present_after_gpu(void)
 			for (unsigned y = 0; y < h; y += strip) {
 				const unsigned n = MIN(strip, h - y);
 
-				alioth_ycbcr_convert(luma, lrow, chroma, crow, cw, ch, w, y, n, _ycbcrMatrix, _ycbcrFull, rows);
+				alioth_ycbcr_convert(luma, lrow, chroma, crow, cw, ch, w, y, n, _ycbcrMatrix, _ycbcrFull,
+						     _askedFormat == ALIOTH_RGB8_420_2P, rows);
 				[self replaceRegion:MTLRegionMake2D(0, y, w, n) mipmapLevel:0 withBytes:rows bytesPerRow:(NSUInteger)w * 4];
 			}
 			__atomic_store_n(&_ycbcrSeed, seed, __ATOMIC_RELAXED);
@@ -12614,7 +12662,7 @@ alioth_texel_bytes(NSUInteger format)
 		return 8;
 	case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint:
 		return 16;
-	case ALIOTH_YCBCR8_420_2P:
+	case ALIOTH_YCBCR8_420_2P: case ALIOTH_RGB8_420_2P:
 		/* (2026-12-07, R-9 G3) a texture of this format holds RGBA8 here when metal_ycbcr/ca_metal serves it */
 		return alioth_ycbcr_on() ? 4 : 0;
 	default:

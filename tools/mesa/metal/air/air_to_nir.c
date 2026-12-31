@@ -2155,52 +2155,66 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
  * known, and before plan_globals, so that a shader's own `constexpr sampler`
  * still lands after the samplers the API binds.
  */
+/* Lowest free binding index in the Gallium table KIND occupies.
+ *
+ * Constant buffers (UBOs) and device buffers (SSBOs) are separate Gallium
+ * tables (set_constant_buffer vs set_shader_buffers), so keeping them apart
+ * and reusing gaps below high direct Metal buffer indices (e.g. [[buffer(30)]])
+ * keeps argument-buffer members within Gallium's 32-slot limit.
+ */
+static unsigned
+lowest_free_binding_index(struct air_ctx *c, enum air_resource_kind kind)
+{
+   uint64_t used = 0;
+   unsigned max_hi = 64;
+   for (unsigned i = 0; i < c->info->num_resources; i++) {
+      const struct air_resource *r = &c->info->resources[i];
+      bool same = (kind == AIR_RESOURCE_TEXTURE || kind == AIR_RESOURCE_IMAGE)
+                     ? (r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE)
+                     : (r->kind == kind);
+      if (!same)
+         continue;
+      if (r->index < 64)
+         used |= 1ull << r->index;
+      else
+         max_hi = MAX2(max_hi, r->index + 1);
+   }
+   for (unsigned i = 0; i < 64; i++) {
+      if (!(used & (1ull << i)))
+         return i;
+   }
+   return max_hi;
+}
+
+static bool
+argbuf_bind_member(struct air_ctx *c, struct air_argbuf *ab, struct air_argbuf_member *m)
+{
+   if (m->index != ~0u)
+      return true;
+   m->index = lowest_free_binding_index(c, m->kind);
+   struct air_resource *r = add_resource(c, m->kind, m->index, 0, m->read, m->write,
+                                         ab->param, m->node);
+   if (!r)
+      return false;   /* add_resource has said why */
+   r->argbuf_set = ab->metal_index;
+   r->argbuf_id = m->metal_id;
+   return true;
+}
+
 static void
 allocate_argbuf_indices(struct air_ctx *c)
 {
-   unsigned next_buffer = 0, next_texture = 0, next_sampler = 0;
-   for (unsigned i = 0; i < c->info->num_resources; i++) {
-      const struct air_resource *r = &c->info->resources[i];
-      switch (r->kind) {
-      case AIR_RESOURCE_CONSTANT_BUFFER:
-      case AIR_RESOURCE_DEVICE_BUFFER:
-         next_buffer = MAX2(next_buffer, r->index + 1);
-         break;
-      case AIR_RESOURCE_TEXTURE:
-      case AIR_RESOURCE_IMAGE:
-         next_texture = MAX2(next_texture, r->index + 1);
-         break;
-      case AIR_RESOURCE_SAMPLER:
-         next_sampler = MAX2(next_sampler, r->index + 1);
-         break;
-      default:
-         break;
-      }
-   }
-
+   /* Bind every declared member eagerly only when the caller asks for the full
+    * argument-buffer layout (rwa_module_argbufs). Pipeline compilation binds
+    * only the members the shader body actually reads (argbuf_load).
+    */
+   if (!c->options || !c->options->interface_only)
+      return;
    for (unsigned s = 0; s < c->num_argbufs; s++) {
       struct air_argbuf *ab = &c->argbufs[s];
       for (unsigned k = 0; k < ab->num_members; k++) {
-         struct air_argbuf_member *m = &ab->members[k];
-         switch (m->kind) {
-         case AIR_RESOURCE_CONSTANT_BUFFER:
-         case AIR_RESOURCE_DEVICE_BUFFER:
-            m->index = next_buffer++;
-            break;
-         case AIR_RESOURCE_TEXTURE:
-         case AIR_RESOURCE_IMAGE:
-            m->index = next_texture++;
-            break;
-         default:
-            m->index = next_sampler++;
-            break;
-         }
-         struct air_resource *r = add_resource(c, m->kind, m->index, 0, m->read, m->write,
-                                               ab->param, m->node);
-         if (!r)
-            return;   /* add_resource has said why */
-         r->argbuf_set = ab->metal_index;
-         r->argbuf_id = m->metal_id;
+         if (!argbuf_bind_member(c, ab, &ab->members[k]))
+            return;
       }
    }
 }
@@ -2218,7 +2232,7 @@ allocate_argbuf_indices(struct air_ctx *c)
 static struct air_val *
 argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
 {
-   const struct air_argbuf *ab = &c->argbufs[ptr.binding];
+   struct air_argbuf *ab = &c->argbufs[ptr.binding];
    const char *abname = ab->name ? ab->name : "unnamed";
 
    uint64_t off = 0;
@@ -2232,7 +2246,7 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
       off = nir_src_as_uint(nir_src_for_ssa(ptr.offset));
    }
 
-   const struct air_argbuf_member *m = NULL;
+   struct air_argbuf_member *m = NULL;
    for (unsigned i = 0; i < ab->num_members; i++)
       if (ab->members[i].offset == off)
          m = &ab->members[i];
@@ -2246,9 +2260,11 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
     * `constantDataAtIndex:`. Every member of this set is a resource -- that is
     * what argbuf_members checked -- so this is a load of a descriptor's bytes,
     * which are the runtime's 8-byte handle and mean nothing to a driver that
-    * binds by index.
+    * binds by index. Exception: a 64-bit integer descriptor loaded to be fed
+    * into inttoptr (handled in translate_cast_value).
     */
-   if (type->kind != AIR_TYPE_POINTER) {
+   bool as_integer = type->kind == AIR_TYPE_INT && type->bits == 64;
+   if (type->kind != AIR_TYPE_POINTER && !as_integer) {
       air_error(c, "instruction: a load of a value out of the argument buffer %s, whose "
                    "member %s at byte %u is a resource and has no bytes to read",
                 abname, m->name ? m->name : "unnamed", (unsigned)off);
@@ -2261,7 +2277,7 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
     * module's type table -- and either one alone would bind a constant buffer
     * as a device buffer without a word if it were wrong.
     */
-   if (type->addrspace != m->addrspace) {
+   if (!as_integer && m->addrspace != 0 && type->addrspace != m->addrspace) {
       air_error(c, "instruction: a pointer in address space %u loaded from member %s of "
                    "the argument buffer %s, which the module's struct type puts in "
                    "address space %u", type->addrspace, m->name ? m->name : "unnamed",
@@ -2269,7 +2285,9 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
       return NULL;
    }
 
-   struct air_ptr p = { .binding = m->index, .pointee = type->elem };
+   if (!argbuf_bind_member(c, ab, m))
+      return NULL;
+   struct air_ptr p = { .binding = m->index, .pointee = as_integer ? NULL : type->elem };
    switch (m->kind) {
    case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
    case AIR_RESOURCE_DEVICE_BUFFER:   p.class = AIR_PTR_SSBO; break;
@@ -3943,17 +3961,66 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+static bool add_inline_sampler(struct air_ctx *c, const char *name, uint64_t word,
+                               uint64_t word1, unsigned *out_idx);
+
+/* A chosen pointer renamed to point at TYPE (a bitcast): both sides renamed.
+ * When pointee is NULL (opaque pointer), keep each side's existing pointee.
+ */
+static struct air_val *
+retype_choice(struct air_ctx *c, struct air_val *v, const struct air_type *pointee)
+{
+   if (v->kind == AIR_VAL_PTR) {
+      struct air_ptr p = v->ptr;
+      if (pointee)
+         p.pointee = pointee;
+      return air_val_ptr(c, p);
+   }
+   struct air_val *a = retype_choice(c, v->elems[0], pointee);
+   struct air_val *b = retype_choice(c, v->elems[1], pointee);
+   return air_val_ptr_select(c, v->def, a, b);
+}
+
 static struct air_val *
 translate_cast_value(struct air_ctx *c, unsigned sub, const struct air_type *dt,
                      const struct air_value *src)
 {
    const struct air_type *st = src->type;
 
+   if (sub == AIR_CAST_INTTOPTR && dt->kind == AIR_TYPE_POINTER) {
+      uint64_t word = 0;
+      if (air_const_uint(src, &word)) {
+         bool is_sampler_type = dt->elem && dt->elem->name &&
+                                strstr(dt->elem->name, "sampler") != NULL;
+         if ((dt->addrspace == 2 && word != 0) || is_sampler_type) {
+            unsigned idx = 0;
+            if (!add_inline_sampler(c, "inttoptr", word, 0, &idx))
+               return NULL;
+            struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = idx, .pointee = dt->elem };
+            return air_val_ptr(c, p);
+         }
+         if (word == 0) {
+            struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = dt->elem };
+            return air_val_ptr(c, p);
+         }
+         return air_error(c, "instruction: inttoptr of constant 0x%llx into address space %u",
+                          (unsigned long long)word, dt->addrspace), NULL;
+      }
+      struct air_val *v = air_get(c, src);
+      if (!v)
+         return NULL;
+      if (val_is_pointerish(v))
+         return retype_choice(c, v, dt->elem);
+      return air_error(c, "instruction: inttoptr of a non-constant integer"), NULL;
+   }
+
    if ((sub == AIR_CAST_BITCAST || sub == AIR_CAST_ADDRSPACECAST) &&
        dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, src);
       if (!v)
          return NULL;
+      if (v->kind == AIR_VAL_PTR_SELECT)
+         return retype_choice(c, v, dt->elem);
       if (v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a pointer cast (%u) of something that is not a pointer",
                           sub), NULL;
@@ -6480,6 +6547,44 @@ check_sampler_words(struct air_ctx *c, const char *name, uint64_t w, uint64_t w1
 /* (2026-12-22) A `constexpr sampler` global's words: an i64 is the one-word form (*w1 = 0), a [2 x i64] the two-word
  * form (AIR 2.7 on; nir_air.h) -- the global's type says which, as in metal2vulkan. A zeroinitializer is zeros. False
  * for anything else. */
+/* Register (or reuse) an inline constexpr sampler from its encoded word(s).
+ * Deduplicating identical (word, word1) pairs prevents repeated constant
+ * inttoptr sampler expressions from exhausting Adreno's sampler slots.
+ */
+static bool
+add_inline_sampler(struct air_ctx *c, const char *name, uint64_t word, uint64_t word1,
+                   unsigned *out_idx)
+{
+   struct air_shader_info *info = c->info;
+   uint16_t bias = (uint16_t)(word1 & 0xffff);
+   for (unsigned k = 0; k < info->num_resources; k++) {
+      const struct air_resource *r = &info->resources[k];
+      if (r->kind == AIR_RESOURCE_SAMPLER && r->inline_sampler &&
+          r->sampler_state == word && r->sampler.lod_bias == bias) {
+         *out_idx = r->index;
+         return true;
+      }
+   }
+   if (!check_sampler_words(c, name, word, word1))
+      return false;
+   unsigned next = lowest_free_binding_index(c, AIR_RESOURCE_SAMPLER);
+   info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
+                              info->num_resources + 1);
+   info->resources[info->num_resources++] = (struct air_resource) {
+      .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
+      .param = ~0u, .name = name,
+      .inline_sampler = true, .sampler_state = word,
+      .sampler = air_decode_sampler_words(word, word1),
+      /* not through add_resource, so the "no group" value has to be
+       * written here: a zeroed field would read as group 0, and a zeroed
+       * argbuf_set as "member 0 of the set at Metal index 0" */
+      .raster_order_group = -1,
+      .argbuf_set = ~0u, .argbuf_id = ~0u,
+   };
+   *out_idx = next;
+   return true;
+}
+
 static bool
 inline_sampler_words(const struct air_global *g, uint64_t *w0, uint64_t *w1)
 {
@@ -6628,19 +6733,6 @@ plan_globals(struct air_ctx *c)
          pl->class = AIR_PTR_FUNCTION_CONSTANT;
          pl->binding = idx;
       } else if (!strncmp(name, "__air_sampler_state", 19)) {
-         /* A sampler the shader declares itself. It needs a real index, not a
-          * sentinel: the Adreno's texture instruction holds the sampler in a
-          * four-bit field, and ~0u there asserts in ir3's encoder. The index
-          * goes after the API's samplers, and the runtime creates the sampler
-          * from the state word (docs/air.md section 7.7).
-          */
-         unsigned next = 0;
-         for (unsigned k = 0; k < c->info->num_resources; k++)
-            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
-               next = MAX2(next, c->info->resources[k].index + 1);
-         pl->class = AIR_PTR_SAMPLER;
-         pl->binding = next;
-
          /* (2026-12-22) one word or two (inline_sampler_words), and refused when a field holds what Apple's encoder
           * does not write (check_sampler_words) -- it was decoded as it stood before, address code 4 as
           * clamp_to_border and code 0 with an opaque border as clamp_to_zero, and the two-word form refused */
@@ -6649,22 +6741,11 @@ plan_globals(struct air_ctx *c)
             air_error(c, "interface: an inline sampler whose state is not a constant i64 or [2 x i64]");
             return;
          }
-         if (!check_sampler_words(c, name, word, word1))
+         unsigned idx = 0;
+         if (!add_inline_sampler(c, name, word, word1, &idx))
             return;
-         struct air_shader_info *info = c->info;
-         info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
-                                    info->num_resources + 1);
-         info->resources[info->num_resources++] = (struct air_resource) {
-            .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
-            .param = ~0u, .name = name,
-            .inline_sampler = true, .sampler_state = word,
-            .sampler = air_decode_sampler_words(word, word1),
-            /* not through add_resource, so the "no group" value has to be
-             * written here: a zeroed field would read as group 0, and a zeroed
-             * argbuf_set as "member 0 of the set at Metal index 0" */
-            .raster_order_group = -1,
-            .argbuf_set = ~0u, .argbuf_id = ~0u,
-         };
+         pl->class = AIR_PTR_SAMPLER;
+         pl->binding = idx;
       } else if (g->addrspace == 3) {
          /* a static threadgroup array */
          unsigned align = MAX2(g->align, air_type_abi_align(c->m, g->value_type));
