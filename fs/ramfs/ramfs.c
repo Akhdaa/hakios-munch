@@ -37,6 +37,31 @@ LCK_GRP_DECLARE(ramfs_lck_grp, "ramfs");
 /* ------------------------------------------------------------------------ */
 /* Nodes                                                                    */
 
+static void rf_unref(struct ramfs_flash *f, uint64_t b);
+
+void
+ramfs_mark(struct ramfs_node *node)
+{
+	struct ramfs_mount *rm = node->rn_mount;
+
+	rm->rm_dirty = true;
+	if (!node->rn_changed) {
+		TAILQ_INSERT_TAIL(&rm->rm_changed, node, rn_clink);
+		node->rn_changed = true;
+		rm->rm_nchanged++;
+	}
+}
+
+void
+ramfs_unmark(struct ramfs_node *node)
+{
+	if (node->rn_changed) {
+		TAILQ_REMOVE(&node->rn_mount->rm_changed, node, rn_clink);
+		node->rn_changed = false;
+		node->rn_mount->rm_nchanged--;
+	}
+}
+
 struct ramfs_node *
 ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap)
 {
@@ -302,7 +327,7 @@ static bool
 ramfs_slots_fit(struct ramfs_mount *rm, uint64_t had, uint64_t slots)
 {
 	uint64_t now = ramfs_slot_pages(rm->rm_slot_bytes);
-	uint64_t then = ramfs_slot_pages(rm->rm_slot_bytes - had * sizeof(void *) + slots * sizeof(void *));
+	uint64_t then = ramfs_slot_pages(rm->rm_slot_bytes - had * ramfs_slot_size(rm) + slots * ramfs_slot_size(rm));
 
 	return then <= now || rm->rm_pages + (then - now) <= rm->rm_max_pages;
 }
@@ -312,7 +337,7 @@ ramfs_slots_charge(struct ramfs_mount *rm, uint64_t had, uint64_t slots)
 {
 	uint64_t now = ramfs_slot_pages(rm->rm_slot_bytes);
 
-	rm->rm_slot_bytes = rm->rm_slot_bytes - had * sizeof(void *) + slots * sizeof(void *);
+	rm->rm_slot_bytes = rm->rm_slot_bytes - had * ramfs_slot_size(rm) + slots * ramfs_slot_size(rm);
 	rm->rm_pages = rm->rm_pages - now + ramfs_slot_pages(rm->rm_slot_bytes);
 }
 
@@ -336,7 +361,7 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 		}
 		for (want = have ? have : 4; want <= index; want *= 2) {
 		}
-		slots = kalloc_type(void *, want, Z_WAITOK | Z_ZERO);
+		slots = ramfs_slots_new(rm, want, Z_WAITOK);
 		if (slots == NULL) {
 			return;
 		}
@@ -344,14 +369,14 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 		if (node->rn_nslots == have && !ramfs_slots_fit(rm, have, want)) {
 			/* (no room for it: ramfs_store finds the same and says ENOSPC) */
 			lck_mtx_unlock(&rm->rm_lock);
-			kfree_type(void *, want, slots);
+			ramfs_slots_del(rm, slots, want);
 			return;
 		}
 		if (node->rn_nslots == have) {
 			ramfs_slots_charge(rm, have, want);
 			if (node->rn_pages != NULL) {
-				memcpy(slots, node->rn_pages, have * sizeof(void *));
-				kfree_type(void *, have, node->rn_pages);
+				ramfs_slots_copy(rm, slots, want, node, have);
+				ramfs_slots_del(rm, node->rn_pages, have);
 			}
 			node->rn_pages = slots;
 			node->rn_nslots = want;
@@ -361,7 +386,7 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 		if (slots == NULL) {
 			return;
 		}
-		kfree_type(void *, want, slots);        /* it grew meanwhile: look again */
+		ramfs_slots_del(rm, slots, want);       /* it grew meanwhile: look again */
 	}
 }
 
@@ -369,13 +394,25 @@ ramfs_reserve_slots(struct ramfs_mount *rm, struct ramfs_node *node, uint64_t in
 static void
 ramfs_free_pages(struct ramfs_node *node, uint64_t from)
 {
+	struct ramfs_mount *rm = node->rn_mount;
+
+	if (from < node->rn_nslots) {
+		ramfs_mark(node);
+	}
 	for (uint64_t i = from; i < node->rn_nslots; i++) {
 		if (node->rn_pages[i] != NULL) {
 			ramfs_page_free(node->rn_pages[i]);
 			node->rn_pages[i] = NULL;
 			node->rn_nalloc--;
-			node->rn_mount->rm_pages--;
+			rm->rm_pages--;
+			if (rm->rm_flash != NULL) {
+				rm->rm_fdirty--;
+			}
 			os_atomic_dec(&ramfs_pages_in_use, relaxed);
+		}
+		if (rm->rm_flash != NULL && RAMFS_BLKS(node)[i] != 0) {
+			rf_unref(rm->rm_flash, RAMFS_BLKS(node)[i]);
+			RAMFS_BLKS(node)[i] = 0;
 		}
 	}
 }
@@ -449,13 +486,14 @@ ramfs_node_free(struct ramfs_node *node)
 	node->rn_mount->rm_pages -= ramfs_xattr_pages(node->rn_xattr_bytes);
 	ramfs_free_pages(node, 0);
 	if (node->rn_pages != NULL) {
-		kfree_type(void *, node->rn_nslots, node->rn_pages);
+		ramfs_slots_del(node->rn_mount, node->rn_pages, node->rn_nslots);
 		ramfs_slots_charge(node->rn_mount, node->rn_nslots, 0);
 	}
 	if (node->rn_target != NULL) {
 		kfree_data(node->rn_target, node->rn_size + 1);
 	}
 	node->rn_mount->rm_nodes--;
+	ramfs_unmark(node);
 	lck_rw_destroy(&node->rn_io_lock, &ramfs_lck_grp);
 	kfree_type(struct ramfs_node, node);
 }
@@ -467,6 +505,7 @@ ramfs_touch(struct ramfs_node *node, bool modified)
 
 	nanotime(&now);
 	node->rn_ctime = now;
+	ramfs_mark(node);
 	if (modified) {
 		node->rn_mtime = now;
 		if (++node->rn_gencount == 0) {
@@ -540,6 +579,8 @@ ramfs_dir_remove(struct ramfs_node *dir, struct ramfs_dirent *de)
 	ramfs_touch(dir, true);
 	ramfs_dirent_free(de);
 }
+
+#include "ramfs_flash.h"
 
 /*
  * Get the vnode of a node that is known to exist (it was just found in a
@@ -637,7 +678,7 @@ ramfs_grow_slots(struct ramfs_node *node, uint64_t index, bool can_wait)
 		}
 		want *= 2;
 	}
-	if (want > SIZE_MAX / sizeof(void *)) {
+	if (want > SIZE_MAX / ramfs_slot_size(rm)) {
 		return EFBIG;
 	}
 	if (!ramfs_slots_fit(rm, node->rn_nslots, want)) {
@@ -646,29 +687,29 @@ ramfs_grow_slots(struct ramfs_node *node, uint64_t index, bool can_wait)
 	if (can_wait) {
 		lck_mtx_unlock(&rm->rm_lock);
 	}
-	slots = kalloc_type(void *, want, (can_wait ? Z_WAITOK : Z_NOWAIT) | Z_ZERO);
+	slots = ramfs_slots_new(rm, want, can_wait ? Z_WAITOK : Z_NOWAIT);
 	if (can_wait) {
 		lck_mtx_lock(&rm->rm_lock);
 	}
 	if (slots == NULL) {
 		printf("ramfs: slot allocation failed: inode %llu, index %llu, slots %llu, bytes %llu\n",
-		    node->rn_ino, index, want, want * sizeof(void *));
+		    node->rn_ino, index, want, want * ramfs_slot_size(rm));
 		return can_wait ? ENOMEM : ENOSPC;
 	}
 	/* Another writer may have grown the table while the lock was dropped.
 	 * The vnode keeps the node alive; copy the current table, never a snapshot. */
 	if (index < node->rn_nslots) {
-		kfree_type(void *, want, slots);
+		ramfs_slots_del(rm, slots, want);
 		return 0;
 	}
 	if (!ramfs_slots_fit(rm, node->rn_nslots, want)) {
-		kfree_type(void *, want, slots);        /* (the room was taken meanwhile) */
+		ramfs_slots_del(rm, slots, want);       /* (the room was taken meanwhile) */
 		return ENOSPC;
 	}
 	ramfs_slots_charge(rm, node->rn_nslots, want);
 	if (node->rn_pages != NULL) {
-		memcpy(slots, node->rn_pages, node->rn_nslots * sizeof(void *));
-		kfree_type(void *, node->rn_nslots, node->rn_pages);
+		ramfs_slots_copy(rm, slots, want, node, node->rn_nslots);
+		ramfs_slots_del(rm, node->rn_pages, node->rn_nslots);
 	}
 	node->rn_pages = slots;
 	node->rn_nslots = want;
@@ -719,25 +760,25 @@ ramfs_shrink_slots(struct ramfs_node *node)
 		while (want < need) {
 			want *= 2;
 		}
-		if (ramfs_slot_pages(want * sizeof(void *)) >= ramfs_slot_pages(have * sizeof(void *))) {
+		if (ramfs_slot_pages(want * ramfs_slot_size(rm)) >= ramfs_slot_pages(have * ramfs_slot_size(rm))) {
 			return;
 		}
 		lck_mtx_unlock(&rm->rm_lock);
-		slots = kalloc_type(void *, want, Z_WAITOK | Z_ZERO);
+		slots = ramfs_slots_new(rm, want, Z_WAITOK);
 		lck_mtx_lock(&rm->rm_lock);
 		if (slots == NULL || node->rn_nslots != have) {
 			/* (no memory for the smaller one: the big one stays, still charged) */
 			if (slots != NULL) {
-				kfree_type(void *, want, slots);
+				ramfs_slots_del(rm, slots, want);
 			}
 			return;
 		}
 		/* (the slots past `need` are empty: ramfs_resize freed their pages) */
-		memcpy(slots, node->rn_pages, want * sizeof(void *));
+		ramfs_slots_copy(rm, slots, want, node, want);
 	} else {
 		want = 0;
 	}
-	kfree_type(void *, have, node->rn_pages);
+	ramfs_slots_del(rm, node->rn_pages, have);
 	node->rn_pages = slots;
 	node->rn_nslots = want;
 	ramfs_slots_charge(rm, have, want);
@@ -764,7 +805,8 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 	if (error) {
 		return error;
 	}
-	if (ramfs_zeros(src, len)) {
+	if (ramfs_zeros(src, len) &&
+	    (rm->rm_flash == NULL || RAMFS_BLKS(node)[index] == 0 || len == PAGE_SIZE)) {
 		void *page = node->rn_pages[index];
 
 		if (page != NULL) {
@@ -774,15 +816,26 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 				node->rn_pages[index] = NULL;
 				node->rn_nalloc--;
 				rm->rm_pages--;
+				if (rm->rm_flash != NULL) {
+					rm->rm_fdirty--;
+				}
 				os_atomic_dec(&ramfs_pages_in_use, relaxed);
 			}
+		}
+		if (rm->rm_flash != NULL && RAMFS_BLKS(node)[index] != 0 && len == PAGE_SIZE) {
+			rf_unref(rm->rm_flash, RAMFS_BLKS(node)[index]);
+			RAMFS_BLKS(node)[index] = 0;
 		}
 		if (off + len > node->rn_size) {
 			node->rn_size = off + len;
 		}
+		ramfs_mark(node);
 		return 0;
 	}
 	if (node->rn_pages[index] == NULL) {
+		if (rm->rm_flash != NULL && *spare != NULL && !ramfs_flash_room(rm, 1)) {
+			return ENOSPC;
+		}
 		if (*spare == NULL || rm->rm_pages >= rm->rm_max_pages) {
 			/* Count every failure without flooding the console under pressure. */
 			uint64_t failures = ++rm->rm_alloc_failures;
@@ -792,16 +845,25 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 			}
 			return ENOSPC;
 		}
+		if (rm->rm_flash != NULL && RAMFS_BLKS(node)[index] != 0 && len < PAGE_SIZE) {
+			if (rf_io(rm->rm_flash, RAMFS_BLKS(node)[index], *spare, false) != 0) {
+				return EIO;
+			}
+		}
 		node->rn_pages[index] = *spare;
 		*spare = NULL;
 		node->rn_nalloc++;
 		rm->rm_pages++;
+		if (rm->rm_flash != NULL) {
+			rm->rm_fdirty++;
+		}
 		os_atomic_inc(&ramfs_pages_in_use, relaxed);
 	}
 	memcpy((char *)node->rn_pages[index] + (off & PAGE_MASK), src, len);
 	if (off + len > node->rn_size) {
 		node->rn_size = off + len;
 	}
+	ramfs_mark(node);
 	return 0;
 }
 
@@ -813,6 +875,8 @@ ramfs_fetch(struct ramfs_node *node, uint64_t off, void *dst, size_t len)
 
 	if (index < node->rn_nslots && node->rn_pages[index] != NULL) {
 		memcpy(dst, (char *)node->rn_pages[index] + (off & PAGE_MASK), len);
+	} else if (index < node->rn_nslots && node->rn_mount->rm_flash != NULL && RAMFS_BLKS(node)[index] != 0) {
+		ramfs_flash_fetch(node->rn_mount, RAMFS_BLKS(node)[index], off, dst, len);
 	} else {
 		bzero(dst, len);
 	}
@@ -828,6 +892,9 @@ ramfs_resize(struct ramfs_node *node, uint64_t size)
 		ramfs_free_pages(node, keep);
 		if ((size & PAGE_MASK) != 0 && keep - 1 < node->rn_nslots && node->rn_pages[keep - 1] != NULL) {
 			bzero((char *)node->rn_pages[keep - 1] + (size & PAGE_MASK), PAGE_SIZE - (size & PAGE_MASK));
+		} else if ((size & PAGE_MASK) != 0 && keep - 1 < node->rn_nslots && node->rn_mount->rm_flash != NULL &&
+		    RAMFS_BLKS(node)[keep - 1] != 0) {
+			ramfs_flash_cut(node->rn_mount, node, keep - 1, (size_t)(size & PAGE_MASK));
 		}
 	}
 	node->rn_size = size;

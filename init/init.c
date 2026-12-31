@@ -1222,16 +1222,20 @@ mount_writable(void)
 			made++;
 		} else if (count == 3 && f[0][0] == 'l') {
 			symlink(f[1], f[2]);
-		} else if (count == 6 && f[0][0] == 'f') {
-			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image
-			 * -- to start with: on the volume kept on the flash, one that is there is what iOS made of it since */
-			if (var_is_apfs && stat(f[4], &st) == 0) {
+		} else if (count == 6 && (f[0][0] == 'f' || f[0][0] == 'F')) {
+			/* a file of ours to start with: on a persistent data volume (var_apfs= or var_flash=),
+			 * or for an 'F' seed-only entry, keep what iOS has already written across boots */
+			const char *vf = boot_arg("var_flash");
+			int keep_existing = var_is_apfs || f[0][0] == 'F' || (vf != NULL && vf[0] != '\0' && strcmp(vf, "0") != 0);
+
+			if (keep_existing && stat(f[4], &st) == 0) {
 				files++;
 			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));
+			} else {
+				files++;
 			}
-			files++;
 		}
 		if (!end) {
 			break;

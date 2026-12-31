@@ -3,6 +3,7 @@
  * and freeing every node, the root, a node by its number, the filesystem's attributes for statfs and getattrlist.
  */
 
+#include <pexpert/pexpert.h>
 #include "ramfs.h"
 
 /* ------------------------------------------------------------------------ */
@@ -10,10 +11,11 @@
 
 /* mount(2) with no arguments: an empty filesystem appears. */
 static int
-ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unused vfs_context_t ctx)
+ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_context_t ctx)
 {
 	struct ramfs_mount *rm;
 	struct vfsstatfs *sp;
+	char opt[32] = "", *flash = NULL;
 
 	if (vfs_isupdate(mp)) {
 		return 0;
@@ -37,12 +39,40 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	rm->rm_max_pages = (max_mem / 2) / PAGE_SIZE;
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+	TAILQ_INIT(&rm->rm_changed);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
 	rm->rm_root->rn_ino = RAMFS_ROOT_INO;
 	ramfs_hash_insert(rm, rm->rm_root);
+	ramfs_mark(rm->rm_root);
 	rm->rm_root->rn_nlink = 2;
 	rm->rm_root->rn_parent = rm->rm_root;
 	rm->rm_nodes = 1;
+
+	/* On a block device: mount(2) data "flash=ufs", or boot-arg var_flash=ufs for /private/var (ramfs_flash.h) */
+	if (data != USER_ADDR_NULL) {
+		size_t got = 0;
+
+		if (copyinstr(data, opt, sizeof(opt), &got) == 0 && strncmp(opt, "flash=", 6) == 0) {
+			flash = opt + 6;
+		}
+	}
+	if (flash == NULL && strcmp(vfs_statfs(mp)->f_mntonname, "/private/var") == 0 &&
+	    PE_parse_boot_arg_str("var_flash", opt, sizeof(opt)) && opt[0] != '\0' && strcmp(opt, "0") != 0) {
+		flash = opt;
+	}
+	if (flash != NULL) {
+		int error;
+
+		rm->rm_max_pages = (max_mem / 4) / PAGE_SIZE;
+		error = ramfs_flash_open(rm, flash);
+		if (error) {
+			ramfs_node_free(rm->rm_root);
+			lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
+			kfree_type(struct ramfs_node *, RAMFS_HASH_SIZE, rm->rm_hash);
+			kfree_type(struct ramfs_mount, rm);
+			return error;
+		}
+	}
 
 	vfs_setfsprivate(mp, rm);
 	vfs_setlocklocal(mp);
@@ -60,6 +90,16 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	sp->f_files = rm->rm_max_pages;
 	sp->f_ffree = rm->rm_max_pages - 1;
 	strlcpy(sp->f_mntfromname, "ramfs", sizeof(sp->f_mntfromname));
+	if (rm->rm_flash != NULL) {
+		uint64_t total, used, files, ffree;
+
+		ramfs_flash_stat(rm, &total, &used, &files, &ffree, false);
+		sp->f_blocks = total;
+		sp->f_bused = used;
+		sp->f_bfree = sp->f_bavail = total - used;
+		sp->f_files = files;
+		sp->f_ffree = ffree;
+	}
 	return 0;
 }
 
@@ -92,10 +132,16 @@ ramfs_unmount(mount_t mp, int mntflags, __unused vfs_context_t ctx)
 	if (error) {
 		return error;
 	}
+	if (rm->rm_flash != NULL) {
+		ramfs_flash_close(rm);
+	}
 	lck_mtx_lock(&rm->rm_lock);
 	ramfs_free_tree(rm->rm_root);
 	ramfs_node_free(rm->rm_root);
 	lck_mtx_unlock(&rm->rm_lock);
+	if (rm->rm_flash != NULL) {
+		ramfs_flash_free(rm);
+	}
 
 	vfs_setfsprivate(mp, NULL);
 	lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
@@ -144,22 +190,29 @@ static int
 ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 {
 	struct ramfs_mount *rm = RAMFS_MP(mp);
-	uint64_t used, nodes;
+	uint64_t total, used, nodes, files, ffree;
 
 	lck_mtx_lock(&rm->rm_lock);
-	used = rm->rm_pages;
 	nodes = rm->rm_nodes;
+	if (rm->rm_flash != NULL) {
+		ramfs_flash_stat(rm, &total, &used, &files, &ffree, true);
+	} else {
+		total = rm->rm_max_pages;
+		used = rm->rm_pages;
+		files = rm->rm_max_pages;
+		ffree = rm->rm_max_pages - MIN(nodes, rm->rm_max_pages);
+	}
 	lck_mtx_unlock(&rm->rm_lock);
 
 	VFSATTR_RETURN(fsap, f_objcount, nodes);
 	VFSATTR_RETURN(fsap, f_bsize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_iosize, PAGE_SIZE);
-	VFSATTR_RETURN(fsap, f_blocks, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_bfree, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
-	VFSATTR_RETURN(fsap, f_bavail, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_blocks, total);
+	VFSATTR_RETURN(fsap, f_bfree, total - MIN(used, total));
+	VFSATTR_RETURN(fsap, f_bavail, total - MIN(used, total));
 	VFSATTR_RETURN(fsap, f_bused, used);
-	VFSATTR_RETURN(fsap, f_files, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_ffree, rm->rm_max_pages - MIN(nodes, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_files, files);
+	VFSATTR_RETURN(fsap, f_ffree, ffree);
 
 	if (VFSATTR_IS_ACTIVE(fsap, f_capabilities)) {
 		vol_capabilities_attr_t *cap = &fsap->f_capabilities;
@@ -332,8 +385,13 @@ ramfs_fstypename_shown(mount_t mp, char *name)
 }
 
 static int
-ramfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
+ramfs_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
 {
+	struct ramfs_mount *rm = RAMFS_MP(mp);
+
+	if (rm != NULL && rm->rm_flash != NULL) {
+		return ramfs_flash_commit(rm, "sync");
+	}
 	return 0;
 }
 

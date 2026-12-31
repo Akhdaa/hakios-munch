@@ -110,6 +110,7 @@ ramfs_insert(vnode_t dvp, struct ramfs_node *node, struct componentname *cnp, vn
 	}
 	node->rn_ino = rm->rm_next_ino++;
 	ramfs_hash_insert(rm, node);
+	ramfs_mark(node);
 	if (node->rn_bsdflags & UF_TRACKED) {
 		ramfs_track(node);      /* (made tracked) */
 	}
@@ -637,6 +638,7 @@ ramfs_setattr(struct vnop_setattr_args *ap)
 	if (VATTR_IS_ACTIVE(vap, va_change_time)) {
 		node->rn_ctime = vap->va_change_time;
 		VATTR_SET_SUPPORTED(vap, va_change_time);
+		ramfs_mark(node);
 	} else {
 		ramfs_touch(node, false);
 	}
@@ -669,9 +671,26 @@ ramfs_read(struct vnop_read_args *ap)
 	}
 	ramfs_sync_mapping(vp, node);
 
-	bounce = kalloc_data(PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
+	size_t buf_pages = 1;
+	if (rm->rm_flash != NULL && uio_resid(uio) > PAGE_SIZE) {
+		uint64_t start_off = (uint64_t)uio_offset(uio);
+		uint64_t span = (uint64_t)uio_resid(uio) + (start_off & PAGE_MASK);
+		uint64_t want = (span + PAGE_MASK) / PAGE_SIZE;
+
+		buf_pages = (size_t)MIN(want, 32ull);
+		if (buf_pages < 1) {
+			buf_pages = 1;
+		}
+	}
+	bounce = buf_pages > 1 ? kalloc_data(buf_pages * PAGE_SIZE, Z_WAITOK) : NULL;
+	if (bounce == NULL) {
+		buf_pages = 1;
+		bounce = kalloc_data(PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
+	}
 	while (uio_resid(uio) > 0 && !error) {
 		uint64_t off = (uint64_t)uio_offset(uio);
+		size_t page_off = (size_t)(off & PAGE_MASK);
+		uint64_t run;
 		size_t len;
 
 		lck_mtx_lock(&rm->rm_lock);
@@ -679,13 +698,23 @@ ramfs_read(struct vnop_read_args *ap)
 			lck_mtx_unlock(&rm->rm_lock);
 			break;
 		}
-		len = MIN((size_t)MIN((uint64_t)uio_resid(uio), node->rn_size - off), PAGE_SIZE - (size_t)(off & PAGE_MASK));
-		ramfs_fetch(node, off, bounce, len);
-		lck_mtx_unlock(&rm->rm_lock);
-
-		error = uiomove(bounce, (int)len, uio);
+		run = ramfs_flash_read_batched(node, off, (uint64_t)uio_resid(uio), bounce, buf_pages);
+		if (run > 0) {
+			len = (size_t)MIN((uint64_t)uio_resid(uio), MIN(run * PAGE_SIZE - page_off, node->rn_size - off));
+			lck_mtx_unlock(&rm->rm_lock);
+			error = uiomove(bounce + page_off, (int)len, uio);
+		} else {
+			if (off >= node->rn_size) {
+				lck_mtx_unlock(&rm->rm_lock);
+				break;
+			}
+			len = MIN((size_t)MIN((uint64_t)uio_resid(uio), node->rn_size - off), PAGE_SIZE - page_off);
+			ramfs_fetch(node, off, bounce, len);
+			lck_mtx_unlock(&rm->rm_lock);
+			error = uiomove(bounce, (int)len, uio);
+		}
 	}
-	kfree_data(bounce, PAGE_SIZE);
+	kfree_data(bounce, buf_pages * PAGE_SIZE);
 	return error;
 }
 
@@ -735,6 +764,9 @@ ramfs_write(struct vnop_write_args *ap)
 		error = uiomove(bounce, (int)len, uio);
 		if (error) {
 			break;
+		}
+		if (ramfs_flash_dirty_full(rm)) {
+			(void)ramfs_flash_commit(rm, "dirty pages");
 		}
 		uint64_t index = off / PAGE_SIZE;
 		lck_mtx_lock(&rm->rm_lock);
@@ -1073,15 +1105,39 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 	}
 	addr += ap->a_pl_offset;
 
-	lck_mtx_lock(&rm->rm_lock);
-	for (upl_size_t done = 0; done < size && off + done < node->rn_size; done += PAGE_SIZE) {
-		size_t len = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - (off + done));
+	for (upl_size_t done = 0; done < size; ) {
+		uint64_t cur_off = off + done;
+		bool truncated = false;
+		uint64_t run;
 
-		ramfs_fetch(node, off + done, (void *)(addr + done), len);
-		bzero((void *)(addr + done + len), PAGE_SIZE - len);
-		valid = done + PAGE_SIZE;
+		lck_mtx_lock(&rm->rm_lock);
+		if (cur_off >= node->rn_size) {
+			lck_mtx_unlock(&rm->rm_lock);
+			break;
+		}
+		run = ramfs_flash_pagein_batched(node, cur_off, (uint64_t)(size - done) / PAGE_SIZE,
+		    (void *)(addr + done), &truncated);
+		if (run > 0) {
+			valid = done + (upl_size_t)(run * PAGE_SIZE);
+			done = valid;
+			lck_mtx_unlock(&rm->rm_lock);
+			if (truncated) {
+				break;
+			}
+		} else {
+			if (cur_off >= node->rn_size) {
+				lck_mtx_unlock(&rm->rm_lock);
+				break;
+			}
+			size_t len = (size_t)MIN((uint64_t)PAGE_SIZE, node->rn_size - cur_off);
+
+			ramfs_fetch(node, cur_off, (void *)(addr + done), len);
+			bzero((void *)(addr + done + len), PAGE_SIZE - len);
+			valid = done + PAGE_SIZE;
+			done = valid;
+			lck_mtx_unlock(&rm->rm_lock);
+		}
 	}
-	lck_mtx_unlock(&rm->rm_lock);
 	ubc_upl_unmap(upl);
 
 	if (commit) {

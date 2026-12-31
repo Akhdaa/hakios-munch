@@ -31,7 +31,13 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 		error = ramfs_grow_slots(dst, npages - 1, true);
 	}
 	for (uint64_t i = 0; error == 0 && i < npages; i++) {
-		if (i >= src->rn_nslots || src->rn_pages[i] == NULL) {
+		uint64_t blk;
+
+		if (i >= src->rn_nslots) {
+			continue;
+		}
+		blk = rm->rm_flash != NULL ? RAMFS_BLKS(src)[i] : 0;
+		if (src->rn_pages[i] == NULL && blk == 0) {
 			continue;
 		}
 		if (spare == NULL) {
@@ -42,7 +48,11 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 				error = ENOMEM;
 				break;
 			}
-			if (i >= src->rn_nslots || src->rn_pages[i] == NULL) {
+			if (i >= src->rn_nslots) {
+				continue;
+			}
+			blk = rm->rm_flash != NULL ? RAMFS_BLKS(src)[i] : 0;
+			if (src->rn_pages[i] == NULL && blk == 0) {
 				continue;       /* (the file shrank meanwhile) */
 			}
 		}
@@ -50,12 +60,21 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 			error = ENOSPC;
 			break;
 		}
-		memcpy(spare, src->rn_pages[i], PAGE_SIZE);
+		if (src->rn_pages[i] != NULL) {
+			memcpy(spare, src->rn_pages[i], PAGE_SIZE);
+		} else if (ramfs_flash_read_block(rm, blk, spare) != 0) {
+			error = EIO;
+			break;
+		}
 		dst->rn_pages[i] = spare;
 		spare = NULL;
 		dst->rn_nalloc++;
 		rm->rm_pages++;
+		if (rm->rm_flash != NULL) {
+			rm->rm_fdirty++;
+		}
 		os_atomic_inc(&ramfs_pages_in_use, relaxed);
+		ramfs_mark(dst);
 	}
 	if (error == 0) {
 		dst->rn_size = size;

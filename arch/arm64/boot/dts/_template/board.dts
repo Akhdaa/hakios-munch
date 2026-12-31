@@ -303,6 +303,7 @@
 		//                              // step 3). Only the emulator's board goes without.
 		// log-other-cpu;               // keep notes in the log partition while a kernel starts on another core
 		// uefi-charger;                // the firmware has Qualcomm's charger protocols: the loader reads the battery
+		// dsu-darwin = <2042368>;      // unified Android DSU slot as darwin: first 4 KB block writable for /private/var
 		//                              // through them and hands it to the kernel (feature "battery-uefi")
 	// };
 

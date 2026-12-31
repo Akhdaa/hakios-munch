@@ -277,6 +277,9 @@ static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+static uint64_t ufs_write_first = UINT64_MAX;   /* first 4 KB block writable on ufs_write_part (board storage or DSU dsu-darwin) */
+static thread_call_t ufs_restore_call;          /* puts native list back in after 2 s without a write (ramfs on flash) */
+static bool ufs_disk0_published;
 static int ufs_var_part = -1;
 static uint64_t ufs_var_part_off;
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
@@ -786,7 +789,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
 		return EINVAL;          /* whole blocks only: nothing is read before a write */
 	}
-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
+	if (offset / nbs < ufs_write_first || offset > ufs_part_bytes(part) ||
 	    len > ufs_part_bytes(part) - offset) {
 		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
 		ufs_write_refused++;
@@ -829,6 +832,13 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 		src += count * nbs;
 		len -= count * nbs;
 	}
+	if (ufs_restore_call != NULL && ufs_write_was_native) {
+		/* restore native list once writes stay quiet for 2 s (ramfs on flash never closes a device) */
+		uint64_t deadline;
+
+		clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(ufs_restore_call, deadline);
+	}
 	lck_mtx_unlock(&ufs_write_mtx);
 	if (error != 0) {
 		ufs_write_errors++;
@@ -849,6 +859,57 @@ ufs_write_restore(void)
 		ufs_write_out = false;
 	}
 	lck_mtx_unlock(&ufs_write_mtx);
+}
+
+static void
+ufs_restore_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	ufs_write_restore();
+}
+
+/*
+ * Writable store region of darwin (ported from melvincarroz/ios-hyper), for ramfs on flash
+ * (fs/ramfs/ramfs_flash.h): bytes [ufs_write_first * 4096 .. end) of the DSU/darwin partition.
+ */
+uint64_t darwin_ufs_store_first(void);
+uint64_t darwin_ufs_store_bytes(void);
+int darwin_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write);
+int darwin_disk0_publish(uint64_t bytes);
+
+uint64_t
+darwin_ufs_store_first(void)
+{
+	return ufs_ready && ufs_write_part >= 0 ? ufs_write_first * 4096 : 0;
+}
+
+uint64_t
+darwin_ufs_store_bytes(void)
+{
+	return ufs_ready && ufs_write_part >= 0 ? ufs_part_bytes((uint32_t)ufs_write_part) : 0;
+}
+
+int
+darwin_ufs_store_rw(uint64_t offset, void *data, size_t len, bool write)
+{
+	if (!ufs_ready || ufs_write_part < 0) {
+		return ENXIO;
+	}
+	if (offset < ufs_write_first * 4096) {
+		return EROFS;
+	}
+	return write ? ufs_write((uint32_t)ufs_write_part, offset, data, len) :
+	       ufs_read((uint32_t)ufs_write_part, offset, data, len);
+}
+
+int
+darwin_disk0_publish(uint64_t bytes)
+{
+	if (ufs_disk0_published || bytes == 0) {
+		return 0;
+	}
+	ufs_disk0_published = true;
+	return darwin_media_publish("disk0", bytes, 4096, ufs_bmajor >= 0 ? ufs_bmajor : 0,
+	    ufs_write_part >= 0 ? ufs_write_part : 0);
 }
 
 /* ---- the data volume: darwin from UFS_VAR_FIRST on ---- */
@@ -1563,9 +1624,15 @@ static const struct cdevsw ufs_cdevsw = {
  * so twenty seconds here is well inside both. Nothing else of the way out has happened yet: the
  * GPU, the DSPs and this kernel's transfer list are still as the run had them.
  */
+void darwin_ramfs_flash_commit(const char *why) __attribute__((weak));
+
 void
 darwin_var_save_on_return(void)
 {
+	/* /private/var on flash (ramfs_flash.h): commit before handing control back to the loader */
+	if (darwin_ramfs_flash_commit != NULL) {
+		darwin_ramfs_flash_commit("the run is ending");
+	}
 	/* the data volume on the flash (apfs_rw.c): its last changes committed, while the system is still whole */
 	apfs_rw_sync_all();
 	uint32_t ms = VAR_SAVE_MS;
@@ -2714,6 +2781,7 @@ ufs_publish_nodes(void)
 		if (!(ufs_parts_tbl[i].flags & BLOCK_PART_UNIT) &&
 		    (strcmp(ufs_parts_tbl[i].name, "darwin_root") == 0 ||
 		     strcmp(ufs_parts_tbl[i].name, "darwin") == 0)) {
+			ufs_disk0_published = true;
 			(void)darwin_media_publish("disk0", ufs_parts_tbl[i].blocks * ufs_parts_tbl[i].block_size,
 			    ufs_parts_tbl[i].block_size, ufs_bmajor, (int)i);
 			break;
@@ -3019,7 +3087,15 @@ darwin_ufs_init(void)
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
 
-		if (!UFS_OWN) {
+		/* Unified DSU darwin (melvincarroz/ios-hyper): writable from loader's dsu-darwin block onward */
+		if (offered != 0 && offered <= ufs_parts && (ufs_page->part[offered - 1].flags & BLOCK_PART_DSU) &&
+		    strncmp((const char *)ufs_page->part[offered - 1].name, "darwin", 7) == 0 &&
+		    ufs_page->part[offered - 1].block_size == 4096 && ufs_page->write_first >= 262144 &&
+		    ufs_page->write_first < ufs_page->part[offered - 1].blocks) {
+			ufs_write_part = (int)(offered - 1);
+			ufs_write_first = ufs_page->write_first;
+			offered = 0;
+		} else if (!UFS_OWN) {
 			printf("ufs: nothing takes writes: this board's file does not say which partition is the port's own (storage { })\n");
 			offered = 0;
 		} else if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
@@ -3054,11 +3130,13 @@ darwin_ufs_init(void)
 				continue;
 			}
 			ufs_write_part = (int)i;
+			ufs_write_first = UFS_WRITE_FIRST;
 		}
 		if (ufs_write_part >= 0) {
-			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
-			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it)%s; "
+			    "everything else of the storage is read only\n", ufs_write_first,
+			    (ufs_parts_tbl[ufs_write_part].blocks - ufs_write_first) * 4096 >> 20,
+			    (ufs_parts_tbl[ufs_write_part].flags & BLOCK_PART_DSU) ? " -- the DSU image" : "");
 		} else {
 			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
 		}
@@ -3102,6 +3180,9 @@ darwin_ufs_init(void)
 			printf("ufs: this kernel's own UFS driver is not used (DSU extents unavailable): through the loader\n");
 		} else if (ufs_native_map(true) && ufs_dsu_map()) {
 			ufs_native_mapped = true;
+			if (ufs_restore_call == NULL) {
+				ufs_restore_call = thread_call_allocate(ufs_restore_fire, NULL);
+			}
 			if (compare != 0) {
 				/* right here, in bsd_init's thread, and then back to the loader */
 				ufs_native_check();
@@ -3131,7 +3212,7 @@ darwin_ufs_init(void)
 	 * on. Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the
 	 * loader), when the driver is in and knows darwin's unit.
 	 */
-	if (ufs_write_part >= 0) {
+	if (ufs_write_part >= 0 && !(ufs_parts_tbl[ufs_write_part].flags & BLOCK_PART_DSU)) {
 		uint32_t native = 1;
 
 		ufs_var_part = ufs_write_part;

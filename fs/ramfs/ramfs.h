@@ -118,6 +118,8 @@ struct ramfs_node {
 
 	TAILQ_HEAD(, ramfs_xattr) rn_xattrs;
 	size_t              rn_xattr_bytes;     /* their names and values: charged to the mount's pages */
+	TAILQ_ENTRY(ramfs_node) rn_clink;       /* on rm_changed: dirty metadata/blocks since last flash commit */
+	bool                rn_changed;
 };
 #define RAMFS_N_CREATING        0x1         /* a thread is in vnode_create() for this node */
 #define RAMFS_N_WANTED          0x2         /* somebody sleeps on the node */
@@ -136,7 +138,15 @@ struct ramfs_mount {
 	uint32_t            rm_mount_time;      /* when this was mounted, seconds: SPOTLIGHT_IOC_GET_MOUNT_TIME */
 	uint32_t            rm_last_mtime;      /* when anything here last changed, seconds: SPOTLIGHT_IOC_GET_LAST_MTIME */
 	struct ramfs_node **rm_hash;            /* every node by its number, for vfs_vget */
+	struct ramfs_flash *rm_flash;           /* kept on a block device (ramfs_flash.h); NULL in memory only */
+	bool                rm_dirty;           /* something changed since the last flash commit */
+	uint64_t            rm_fdirty;          /* dirty file pages in memory (flash mounts) */
+	TAILQ_HEAD(, ramfs_node) rm_changed;    /* nodes changed since the last flash commit (ramfs_mark) */
+	uint64_t            rm_nchanged;
 };
+
+struct ramfs_flash;
+#define RAMFS_BLKS(node)        ((uint64_t *)((node)->rn_pages + (node)->rn_nslots))
 
 #define RAMFS_HASH_SIZE         4096u       /* chains, a power of two */
 
@@ -153,7 +163,24 @@ void ramfs_hash_insert(struct ramfs_mount *rm, struct ramfs_node *node);
 void ramfs_dirent_free(struct ramfs_dirent *de);
 uint64_t ramfs_xattr_pages(size_t bytes);
 void ramfs_xattr_free(struct ramfs_xattr *xa);
+void ramfs_mark(struct ramfs_node *node);
+void ramfs_unmark(struct ramfs_node *node);
 void ramfs_touch(struct ramfs_node *node, bool modified);
+uint64_t ramfs_slot_size(struct ramfs_mount *rm);
+void **ramfs_slots_new(struct ramfs_mount *rm, uint64_t n, zalloc_flags_t flags);
+void ramfs_slots_del(struct ramfs_mount *rm, void **slots, uint64_t n);
+void ramfs_slots_copy(struct ramfs_mount *rm, void **to, uint64_t ton, struct ramfs_node *node, uint64_t count);
+int ramfs_flash_open(struct ramfs_mount *rm, const char *kind);
+void ramfs_flash_close(struct ramfs_mount *rm);
+void ramfs_flash_free(struct ramfs_mount *rm);
+int ramfs_flash_commit(struct ramfs_mount *rm, const char *why);
+bool ramfs_flash_dirty_full(struct ramfs_mount *rm);
+void ramfs_flash_stat(struct ramfs_mount *rm, uint64_t *total_blocks, uint64_t *used_blocks,
+    uint64_t *total_files, uint64_t *free_files, bool include_dirty);
+int ramfs_flash_read_block(struct ramfs_mount *rm, uint64_t blk, void *dst);
+uint64_t ramfs_flash_read_batched(struct ramfs_node *node, uint64_t off, uint64_t resid, void *bounce, size_t buf_pages);
+uint64_t ramfs_flash_pagein_batched(struct ramfs_node *node, uint64_t cur_off, uint64_t req_pages,
+    void *dst_base, bool *truncated_out);
 
 extern _Atomic uint64_t ramfs_pages_in_use;     /* file pages on all the mounts together */
 

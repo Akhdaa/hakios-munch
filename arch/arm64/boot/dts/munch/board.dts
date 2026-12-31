@@ -92,9 +92,10 @@
 		fd-size = <0x00300000>;
 	};
 
-	// UEFI framebuffer (1080x2400, stride 4320).
+	// UEFI framebuffer (1080x2400, stride 4320) and unified DSU darwin split (7.79 GiB read-only system, tail writable).
 	loader {
 		fb-base = <0x9c000000>;
+		dsu-darwin = <2042368>;
 	};
 
 	// Safe defaults for initial bring-up; ./bench refuses any other fastboot product.

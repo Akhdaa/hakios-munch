@@ -216,6 +216,8 @@ def loader_lines(name, board, soc):
                uefi_charger=int(loader.get('uefi_charger', False)), cores=platform['cores'],
                core_shift=platform['core_shift'], timeout_scale=platform.get('timeout_scale', 0),
                small_cores=hex(platform.get('small_cores', 0)), fb_base=hex(loader.get('fb_base', 0)))
+    if loader.get('dsu_darwin'):
+        out['dsu_darwin'] = loader['dsu_darwin']
     own = board.get('storage')
     if own:
         out['own.type'] = uuid.UUID(own['type_guid']).bytes_le.hex()

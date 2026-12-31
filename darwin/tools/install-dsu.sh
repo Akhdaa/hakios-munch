@@ -176,7 +176,8 @@ finish() {
 	echo "install-dsu.sh: DSU installed and DISABLED for Android boot."
 	echo "install-dsu.sh: boot Darwin from flash with:"
 	echo "  ./bench enter && ./bench ramdisk \$IOS/flashboot.apfs"
-	echo "  BENCH_RAMDISK=\$IOS/root26-darwin.apfs BENCH_CMDLINE=\"ufs=2 ufs_native=1 root_apfs=ufs_dsu\" ./bench run"
+	echo "  BENCH_RAMDISK=\$IOS/root26-darwin.apfs BENCH_CMDLINE=\"ufs=2 ufs_native=1 ufs_write=1 root_apfs=ufs_darwin var_flash=ufs\" ./bench run"
+	echo "install-dsu.sh: for future system updates keeping /private/var intact: darwin/tools/update-dsu.py SYSTEM.apfs --write"
 }
 
 usage() {
