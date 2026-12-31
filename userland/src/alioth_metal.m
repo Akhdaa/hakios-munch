@@ -8395,8 +8395,9 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 					RW_ONCE("a texture over an IOSurface of the process's own memory: an ordinary texture in its "
 						"place, filled from it and written back after each command buffer that draws into it\n");
 				} else {
-					RW_ONCE("a texture over an IOSurface with an unaligned row stride: an ordinary shadow texture "
-						"in its place, filled from it and written back after GPU writes\n");
+					RW_ONCE("a texture over an IOSurface with an unaligned row stride (%lux%lu, MTLPixelFormat %lu: %s): "
+						"an ordinary shadow texture in its place, filled from it and written back after GPU writes\n",
+						(unsigned long)[d width], (unsigned long)[d height], (unsigned long)[d pixelFormat], why);
 				}
 				return shadow;
 			}
@@ -8417,6 +8418,10 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 	}
 	AliothMetalTexture *made = [[AliothMetalTexture alloc] initWithAliothDevice:self texture:texture shape:&shape];
 
+	if (made != nil && ![made aliothSetSwizzle:[d swizzle]]) {
+		[made release];
+		return nil;
+	}
 	[made aliothSetImportedSurface:s];
 	/*
 	 * (11-19) A CAMetalLayer's drawable (the descriptor's private isDrawable, plane 0): only GPUs touch its pixels --
@@ -14011,7 +14016,12 @@ alioth_strict(void)
 			    : mesa.dispatch([work->pipeline compute], &bindings, work->groups,
 					    work->size, why, sizeof(why));
 		if (rc != 0) {
-			rw_print("the dispatch failed: %s\n", why);
+			static unsigned dispatch_failed;
+			unsigned fn = __atomic_add_fetch(&dispatch_failed, 1, __ATOMIC_RELAXED);
+
+			if (fn <= 20 || fn % 500 == 0) {
+				rw_print("the dispatch failed (no. %u in this process): %s\n", fn, why);
+			}
 			if ([self aliothSkipRefused:work why:why]) {
 				continue;
 			}
@@ -14511,7 +14521,12 @@ alioth_draw_skip_any(void)
 	uint64_t phase_called = alioth_draw_phases ? mach_absolute_time() : 0;
 
 	if (mesa.render_draw(call_render, &draw, why, size) != 0) {
-		rw_print("the draw failed: %s\n", why);
+		static unsigned draw_failed;
+		unsigned fn = __atomic_add_fetch(&draw_failed, 1, __ATOMIC_RELAXED);
+
+		if (fn <= 20 || fn % 500 == 0) {
+			rw_print("the draw failed (no. %u in this process): %s\n", fn, why);
+		}
 		[self failWith:why];
 		return NO;
 	}
@@ -14564,14 +14579,27 @@ alioth_draw_skip_any(void)
 			AliothMetalWork *w = item;
 
 			if (w->pipeline != nil) {
+				uint64_t wt = [w->pipeline aliothWrittenSlots:0 textures:YES];
+
 				for (unsigned i = 0; i < w->textureCount && n < RW_MAX_BUFFERS; i++) {
-					candidates[n++] = w->textures[i];
+					if (((wt >> i) & 1) != 0) {
+						candidates[n++] = w->textures[i];
+					}
 				}
 			} else {
 				for (unsigned i = 0; i < w->colorCount && i < 8; i++) {
 					candidates[n++] = w->color[i];
 				}
 				candidates[n++] = w->depth;
+				if (w->render != nil) {
+					uint64_t ft = [w->render aliothWrittenSlots:1 textures:YES];
+
+					for (unsigned i = 0; i < w->textureCount && i < RW_MAX_BUFFERS && n < RW_MAX_BUFFERS + 9; i++) {
+						if (((ft >> i) & 1) != 0) {
+							candidates[n++] = w->textures[i];
+						}
+					}
+				}
 			}
 		} else if ([item isKindOfClass:[AliothMetalBlit class]]) {
 			candidates[n++] = ((AliothMetalBlit *)item)->destination;

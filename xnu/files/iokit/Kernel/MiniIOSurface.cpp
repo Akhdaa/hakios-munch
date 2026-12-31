@@ -91,6 +91,13 @@ enum {
 #define MINISURF_MAX_ALLOC      (512u << 20)
 #define MINISURF_ROW_ALIGN      64
 
+/* Adreno a6xx linear pitch alignment: max(64, bpe * 16) -- 64B for <=4 bpp, 128B for 8 bpp (RGBA16Float), 256B for 16 bpp */
+static inline uint64_t
+rowAlignFor(uint32_t bpe)
+{
+	return (uint64_t) bpe * 16 > MINISURF_ROW_ALIGN ? (uint64_t) bpe * 16 : MINISURF_ROW_ALIGN;
+}
+
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
 static IOLock *         gSurfaceLock;
@@ -745,7 +752,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			p->elementHeight = (uint8_t) peh;
 			p->bytesPerRow = dictNumber(pd, "IOSurfacePlaneBytesPerRow", 0);
 			if (p->bytesPerRow == 0) {
-				p->bytesPerRow = alignUp((uint64_t) ((p->width + pew - 1) / pew) * p->bytesPerElement, MINISURF_ROW_ALIGN);
+				p->bytesPerRow = alignUp((uint64_t) ((p->width + pew - 1) / pew) * p->bytesPerElement, rowAlignFor(p->bytesPerElement));
 			}
 			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
 			if (p->size == 0) {
@@ -794,7 +801,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
 	if (bpr == 0) {
 		bpr = planeCount ? s->planes[0].bytesPerRow
-		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
+		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, rowAlignFor(bpe));
 	}
 	if (planeCount == 0) {
 		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
