@@ -41,7 +41,7 @@ stop() {
 # a count of blocks: digits, no leading zero (a shell may read one as octal), at most nine of them
 num() {
 	case $1 in '' | *[!0-9]* | 0?*) return 1 ;; esac
-	[ ${issue 1} -le 9 ]
+	[ ${#1} -le 9 ]
 }
 # word N of the plan's line KEY (there is one of each: looked at first)
 field() {
