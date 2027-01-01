@@ -114,6 +114,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -566,6 +567,7 @@ rw_print(const char *fmt, ...)
 {
 	static char who[96];
 	static int console = -2;
+	static int same_as_stdout = -1;
 	char line[1024];
 	int n;
 	va_list ap;
@@ -575,6 +577,14 @@ rw_print(const char *fmt, ...)
 	}
 	if (console == -2) {
 		console = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (console >= 0) {
+			struct stat st1, stc;
+
+			same_as_stdout = (fstat(STDOUT_FILENO, &st1) == 0 && fstat(console, &stc) == 0 &&
+			    st1.st_dev == stc.st_dev && st1.st_ino == stc.st_ino) ? 1 : 0;
+		} else {
+			same_as_stdout = 0;
+		}
 	}
 	n = snprintf(line, sizeof(line), "%s: ", who);
 	va_start(ap, fmt);
@@ -582,9 +592,41 @@ rw_print(const char *fmt, ...)
 	va_end(ap);
 	fputs(line, stdout);
 	fflush(stdout);
-	if (console >= 0) {
+	if (console >= 0 && same_as_stdout == 0) {
 		(void)write(console, line, strlen(line));
 	}
+}
+
+
+/* Diagnostic only. Site numbers are stable IDs taken from the allocation
+ * lines in 309a57f5. Leave runtime-owned allocations and ObjC objects alone. */
+#include "metal_heap.h"
+#include <malloc/malloc.h>
+static __typeof__(&malloc_zone_check) alioth_heap_zone;
+
+static int
+alioth_check_zone(void)
+{
+	return alioth_heap_zone(NULL);
+}
+
+static void
+alioth_heap_setup(void)
+{
+	char args[4096] = {0};
+	size_t len = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || !hm_selected(args, getprogname()))
+		return;
+	/* Full process checks are expensive. Only at explicit snapshots and
+	 * only if requested and exported by this phone's allocator. */
+	const char key[] = "metal_heap_zone=1";
+	const char *z = strstr(args, key);
+	if (z && (z == args || z[-1] == ' ') && (!z[sizeof(key)-1] || z[sizeof(key)-1] == ' ')) {
+		alioth_heap_zone = (__typeof__(alioth_heap_zone))dlsym(RTLD_DEFAULT, "malloc_zone_check");
+		if (!alioth_heap_zone)
+			rw_print("heap: zone check unavailable\n");
+	}
+	hm_start(alioth_heap_zone ? alioth_check_zone : NULL);
 }
 
 static struct {
@@ -1204,6 +1246,7 @@ static struct { BOOL nodefer, submit_now, wait_batch, few_hops, gpu_times; } ali
 /* (2026-12-10, W11 A2) metal_draw_lean=1 (mesa_available, with the library's HAKIOS_METAL_DRAW_LEAN): -runDraw: reads
  * the rwa_* pointers out of our own objects' ivars (alioth_rwa_*), a message only for any other class */
 static BOOL alioth_draw_lean;
+static BOOL alioth_visibility_pass = YES;
 
 /* (2026-12-12, S2.1) metal_mixed_sizes=1 (mesa_available, with the library's HAKIOS_METAL_MIXED_SIZES and freedreno's
  * HAKIOS_FDM_MIXED_SYSMEM): a render pass whose attachments differ in size is drawn over the smallest of them, and the
@@ -2110,7 +2153,7 @@ static struct alioth_trace_pipe *
 alioth_trace_pipe_render(const struct rwa_render_shape *shape, id vertex, NSData *vertex_air, id fragment,
     NSData *fragment_air)
 {
-	struct alioth_trace_pipe *p = calloc(1, sizeof(*p));
+	struct alioth_trace_pipe *p = hm_calloc(2024, 1, sizeof(*p));
 
 	if (p == NULL) {
 		return NULL;
@@ -2786,7 +2829,7 @@ alioth_fold_descriptor_more(id descriptor)
 	[_values release];
 	[_label release];
 	[_apple release];
-	free(_constants);
+	hm_free(_constants);
 	[super dealloc];
 }
 
@@ -2972,7 +3015,7 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 		return nil;
 	}
 
-	struct rwa_constant *set = calloc(declared_count != 0 ? declared_count : 1, sizeof(*set));
+	struct rwa_constant *set = hm_calloc(2886, declared_count != 0 ? declared_count : 1, sizeof(*set));
 	unsigned count = 0, undefined = 0;
 	/* (2026-12-14) the values as folded, by name, for the first folds' lines: what the next phone run must show */
 	BOOL say_values = __atomic_load_n(&alioth_fold_said, __ATOMIC_RELAXED) < 24;
@@ -2994,7 +3037,7 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 			/* not set (or set with another type, which Metal's own path refuses by name) */
 			if ([c required]) {
 				snprintf(what, sizeof(what), "%s (index %lu)", [[c name] UTF8String], (unsigned long)[c index]);
-				free(set);
+				hm_free(set);
 				[base release];
 				alioth_fold_back(FB_REQUIRED, name, what);
 				return nil;
@@ -3008,7 +3051,7 @@ alioth_fold(id library, id descriptor, NSString *name, id values)
 		}
 		if (size == 0 || (vector && alioth_fold_mode < 2)) {
 			snprintf(what, sizeof(what), "%s, MTLDataType %lu", [[c name] UTF8String], (unsigned long)[c type]);
-			free(set);
+			hm_free(set);
 			[base release];
 			alioth_fold_back(size == 0 ? FB_TYPE : FB_VECTOR, name, what);
 			return nil;
@@ -3809,6 +3852,17 @@ mesa_available(void)
 			setenv("HAKIOS_AIR_FP_CONTRACT", "1", 0);
 			rw_print("metal_fp_contract=1: fast-math float operators may be fused and reassociated\n");
 		}
+		if (bootarg_off(args, "metal_atomic_sub")) {
+			setenv("HAKIOS_AIR_ATOMIC_SUB", "0", 0);
+		}
+		if (bootarg_off(args, "metal_pack_srgb")) {
+			setenv("HAKIOS_AIR_PACK_SRGB", "0", 0);
+		}
+		/* SC85: leave the old translation available for isolated comparisons. */
+		if (bootarg_off(args, "metal_scalar_clip"))
+			setenv("HAKIOS_AIR_SCALAR_CLIP", "0", 0);
+		if (bootarg_off(args, "metal_integer_bits"))
+			setenv("HAKIOS_AIR_INTEGER_BITS", "0", 0);
 		/* (11-18) metal_air_disk=0: no translation cache on disk (air_metal.c translate_disk, HAKIOS_AIR_DISK) --
 		 * every launch translates its pipelines' AIR again, as before */
 		if (strstr(args, "metal_air_disk=0") != NULL && getenv("HAKIOS_AIR_DISK") == NULL) {
@@ -4102,6 +4156,17 @@ mesa_available(void)
 			}
 			rw_print("metal_msaa_ubwc=1: multisample textures are made with UBWC compression, as before "
 			    "2026-12-23\n");
+		}
+		alioth_visibility_pass = !bootarg_off(args, "metal_visibility_pass");
+		if (bootarg_off(args, "metal_flat_first")) {
+			setenv("HAKIOS_METAL_FLAT_FIRST", "0", 0);
+		}
+		if (bootarg_off(args, "metal_compute_views")) {
+			setenv("HAKIOS_METAL_COMPUTE_VIEWS", "0", 0);
+		}
+		/* Restore the former 64-byte check on FD650 device buffer offsets. */
+		if (bootarg_off(args, "metal_ssbo_dword")) {
+			setenv("HAKIOS_METAL_SSBO_DWORD", "0", 0);
 		}
 		/* (2026-12-23, Yamanote Rush's title screen) a render pipeline's vertex outputs linked to its fragment
 		 * inputs by the name both stages give them, as Metal links them (air_metal.c link_varyings_by_name):
@@ -5434,8 +5499,8 @@ enum {
  * (the K40's, 11-16) VISIBILITY RESULTS. -setVisibilityResultMode:offset: did nothing, and the visibilityResultBuffer
  * was never written: an engine culling with occlusion queries read whatever was there (zero: "hidden"). Now each mode
  * change is a step in the command buffer's order; at -commit a step ends the occlusion query of the step before it in
- * the pass and begins its own (rwa_query_*: Gallium's occlusion counter, or its predicate for Boolean), and once the
- * GPU has finished the buffer (-aliothQueriesBack) each pass's samples at each offset are summed and written there
+ * the pass and begins its own (rwa_query_*: Gallium's occlusion counter, or its predicate for Boolean). Before
+ * the next encoder runs, -aliothQueriesBack sums the pass's samples at each offset and writes them there
  * as one 64-bit value (Boolean: 1 or 0) -- a later pass's value for an offset over an earlier one's, an offset never
  * enabled left alone. Draws another thread makes meanwhile count too (one context); a parallel pass's sub-encoders
  * count as passes of their own.
@@ -5444,6 +5509,7 @@ enum {
 @public
 	NSUInteger mode, offset;        /* MTLVisibilityResultMode: 0 off, 1 Boolean, 2 Counting */
 	id buffer;                      /* retained: the pass's visibilityResultBuffer */
+	BOOL endPass;                   /* the last step, including a pass already disabled */
 	unsigned pass;                  /* which render pass of the command buffer (-aliothNextPass) */
 	struct rwa_query *query;        /* begun at -commit for this step, until the next step of the pass */
 }
@@ -5549,6 +5615,7 @@ alioth_linked_functions(id device, SEL call, id descriptor)
 
 /* (the K40's) MTLParallelRenderCommandEncoder (its comment is at its implementation) */
 @interface AliothMetalParallelRenderEncoder : NSObject {
+	BOOL _lateResolve;      /* a resolve asked for after the sub-encoders were made */
 	AliothMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	MTLRenderPassDescriptor *_descriptor;
 	AliothMetalSplitZS *_splitZS;
@@ -5649,7 +5716,7 @@ alioth_keep(struct alioth_keep *k, id object)
 	k->cache[h] = object;
 	if (k->count == k->room) {
 		unsigned room = k->room != 0 ? k->room * 2 : 64;
-		id *items = realloc(k->items, room * sizeof(id));
+		id *items = hm_realloc(5495, k->items, room * sizeof(id));
 
 		if (items == NULL) {
 			[object retain];        /* (no room to note it: kept for good rather than let go of too early) */
@@ -5667,7 +5734,7 @@ alioth_keep_release(struct alioth_keep *k)
 	for (unsigned i = 0; i < k->count; i++) {
 		[k->items[i] release];
 	}
-	free(k->items);
+	hm_free(k->items);
 	bzero(k, sizeof(*k));
 }
 
@@ -6207,6 +6274,11 @@ alioth_metal_plugin_strict_once(void)
 
 @implementation AliothMetalDevice
 
+- (int)hmHeapSnapshotV1:(void *)out length:(uint32_t)bytes options:(uint32_t)options
+{
+	return hm_snapshot(out, bytes, options);
+}
+
 + (void)load
 {
 	ensure_spi(self);
@@ -6214,6 +6286,8 @@ alioth_metal_plugin_strict_once(void)
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
+	static pthread_once_t inspection = PTHREAD_ONCE_INIT;
+	pthread_once(&inspection, alioth_heap_setup);
 	BOOL strict = alioth_plugin_strict;     /* (taken whatever comes next: once) */
 
 	alioth_plugin_strict = NO;
@@ -6476,6 +6550,7 @@ alioth_metal_plugin_strict_once(void)
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 				     error:(NSError **)error
 {
+	HM_SCOPE(HM_RENDER);
 	static SEL bitcode;
 	uint64_t started = metal_timing_start();
 
@@ -7014,6 +7089,7 @@ alioth_metal_plugin_strict_once(void)
 		     descriptor:(MTLTextureDescriptor *)descriptor
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
+	HM_SCOPE(HM_TEXTURE);
 	/*
 	 * (12-09, W9 A3.2) metal_nocopy=1: a MIRROR (see AliothMirror) -- an ordinary texture filled from the caller's pages
 	 * before every command buffer that uses it and written back into them after one that may write it, so the caller's
@@ -7039,6 +7115,7 @@ alioth_metal_plugin_strict_once(void)
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
+	HM_SCOPE(HM_TEXTURE);
 	char why[256] = { 0 };
 
 	if (_mesa == NULL) {
@@ -7576,6 +7653,7 @@ alioth_metal_plugin_strict_once(void)
  * cannot drift apart. */
 - (id)pipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
+	HM_SCOPE(HM_COMPUTE);
 	static SEL bitcode;
 
 	if (bitcode == NULL) {
@@ -7650,7 +7728,7 @@ alioth_metal_plugin_strict_once(void)
 	/* (2026-12-23, metal_draw_trace=N) its kernel's name and hash, for its dispatches' lines: only while the
 	 * trace is on */
 	if (pipeline != nil && alioth_trace_mode != TRACE_OFF) {
-		struct alioth_trace_pipe *p = calloc(1, sizeof(*p));
+		struct alioth_trace_pipe *p = hm_calloc(7473, 1, sizeof(*p));
 
 		if (p != NULL) {
 			alioth_trace_stage(p->stage[0], sizeof(p->stage[0]), function, air);
@@ -8297,6 +8375,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 /* (2026-12-13, S2.4) counted and timed for ca_frames=1's long-frame line; the import itself is the next method */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(void *)s plane:(NSUInteger)p
 {
+	HM_SCOPE(HM_TEXTURE);
 	uint64_t began = mach_absolute_time();
 	id made = [self aliothTextureFor:d iosurface:s plane:p];
 
@@ -8468,6 +8547,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 		       options:(NSUInteger)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
+	HM_SCOPE(HM_BUFFER);
 	/* (12-09, W9) said, because one caller does not look at the answer: CI::MetalContext::set_bitmap_destination
 	 * (CoreImage 0x194b1dd2c) wraps a -render:toBitmap: bitmap whose address and length are whole pages (and rows a
 	 * multiple of 64 bytes) with this + -newTextureWithDescriptor:offset:bytesPerRow:, keeps the nil texture as its
@@ -8704,6 +8784,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
+	HM_SCOPE(HM_BUFFER);
 	AliothMetalBuffer *buffer = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 
 	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
@@ -8717,6 +8798,7 @@ alioth_ycbcr_convert(const uint8_t *luma, size_t lrow, const uint8_t *chroma, si
 
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(NSUInteger)options
 {
+	HM_SCOPE(HM_BUFFER);
 	AliothMetalBuffer *buffer = [[AliothMetalBuffer alloc] initWithDevice:self gpu:_gpu length:length];
 
 	(void)options;
@@ -9002,7 +9084,7 @@ alioth_rwa_buffer(id b)
 - (void)aliothMirrorSettleTextures
 {
 	CFIndex n = _mirrorTextures != NULL ? CFSetGetCount(_mirrorTextures) : 0;
-	const void *small[16], **all = n <= 16 ? small : malloc((size_t)n * sizeof(void *));
+	const void *small[16], **all = n <= 16 ? small : hm_malloc(8788, (size_t)n * sizeof(void *));
 
 	if (n == 0 || all == NULL) {
 		return;
@@ -9012,7 +9094,7 @@ alioth_rwa_buffer(id b)
 		alioth_mirror_settle_one((id)all[i]);
 	}
 	if (all != small) {
-		free(all);
+		hm_free(all);
 	}
 }
 
@@ -9585,13 +9667,13 @@ alioth_present_after_gpu(void)
 		if (alioth_ycbcr_io.seed(s) == _ycbcrSeed) {
 			return YES;     /* (another thread converted it meanwhile) */
 		}
-		if ((rows = malloc((size_t)strip * w * 4)) == NULL) {
+		if ((rows = hm_malloc(9352, (size_t)strip * w * 4)) == NULL) {
 			RW_AGAIN("a YCbCr surface's RGBA8 copy: no memory for %u rows of %u pixels; the copy keeps what it had\n",
 				 strip, w);
 			return NO;
 		}
 		if (alioth_ycbcr_io.lock(s, 1 /* kIOSurfaceLockReadOnly */, &seed) != 0) {
-			free(rows);
+			hm_free(rows);
 			RW_AGAIN("a YCbCr surface's RGBA8 copy: the surface could not be locked; the copy keeps what it had\n");
 			return NO;
 		}
@@ -9624,7 +9706,7 @@ alioth_present_after_gpu(void)
 				 "had\n");
 		}
 		(void)alioth_ycbcr_io.unlock(s, 1, NULL);
-		free(rows);
+		hm_free(rows);
 	}
 	return done;
 }
@@ -9945,7 +10027,7 @@ alioth_rwa_texture(id t)
 			 (unsigned long)w, (unsigned long)h);
 		return;
 	}
-	if ((pixels = malloc(pw * ph * 4)) == NULL) {
+	if ((pixels = hm_malloc(9670, pw * ph * 4)) == NULL) {
 		rw_print("no memory to decode a %lux%lu PVRTC level\n", (unsigned long)w, (unsigned long)h);
 		return;
 	}
@@ -9957,7 +10039,7 @@ alioth_rwa_texture(id t)
 			       sizeof(why)) != 0) {
 		rw_print("writing decoded PVRTC texels: %s\n", why);
 	}
-	free(pixels);
+	hm_free(pixels);
 }
 
 /* (12-09, metal_nocopy=1) the rows of a region of a mirrored texture copied between the caller's memory it stands for and
@@ -10920,7 +11002,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	(void)stage;
 	if (!__atomic_load_n(&_writtenKnown, __ATOMIC_ACQUIRE)) {
 		enum { MAX_ARGS = 128 };
-		struct rwa_argument *args = calloc(MAX_ARGS, sizeof(*args));
+		struct rwa_argument *args = hm_calloc(10645, MAX_ARGS, sizeof(*args));
 		uint64_t written[2] = { 0, 0 };
 		unsigned count = 0;
 		char why[256] = { 0 };
@@ -10931,7 +11013,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 		} else {
 			alioth_written_slots(args, count, written);
 		}
-		free(args);
+		hm_free(args);
 		_written[0] = written[0];
 		_written[1] = written[1];
 		__atomic_store_n(&_writtenKnown, 1, __ATOMIC_RELEASE);
@@ -10970,7 +11052,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	if (_compute != NULL) {
 		mesa.compute_destroy(_compute);
 	}
-	free(_trace);           /* (2026-12-23, metal_draw_trace=N; NULL without it) */
+	hm_free(_trace);           /* (2026-12-23, metal_draw_trace=N; NULL without it) */
 	[super dealloc];
 }
 
@@ -10981,7 +11063,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 
 - (void)aliothTraceKeep:(struct alioth_trace_pipe *)trace
 {
-	free(_trace);
+	hm_free(_trace);
 	_trace = trace;
 }
 
@@ -10998,12 +11080,12 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 		RW_ONCE("pipeline reflection was asked for and this compiler library has no rwa_compute_arguments: nil\n");
 		return nil;
 	}
-	if ((args = calloc(MAX_ARGS, sizeof(*args))) == NULL) {
+	if ((args = hm_calloc(10723, MAX_ARGS, sizeof(*args))) == NULL) {
 		return nil;
 	}
 	if (mesa.compute_arguments(_compute, args, MAX_ARGS, &count, why, sizeof(why)) != 0) {
 		rw_print("pipeline reflection: %s\n", why);
-		free(args);
+		hm_free(args);
 		return nil;
 	}
 	alioth_reflection_note("a kernel", args, count);
@@ -11011,7 +11093,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 
 	reflection->vertex = [alioth_arguments(args, count) retain];
 	reflection->fragment = [[NSArray alloc] init];
-	free(args);
+	hm_free(args);
 	return [reflection autorelease];
 }
 
@@ -11066,7 +11148,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	if (_render != NULL) {
 		mesa.render_destroy(_render);
 	}
-	free(_trace);           /* (2026-12-23, metal_draw_trace=N; NULL without it) */
+	hm_free(_trace);           /* (2026-12-23, metal_draw_trace=N; NULL without it) */
 	[super dealloc];
 }
 
@@ -11074,7 +11156,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 
 - (void)aliothTraceKeep:(struct alioth_trace_pipe *)trace
 {
-	free(_trace);
+	hm_free(_trace);
 	_trace = trace;
 }
 
@@ -11085,7 +11167,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 {
 	if (!__atomic_load_n(&_writtenKnown, __ATOMIC_ACQUIRE)) {
 		enum { MAX_ARGS = 128 };
-		struct rwa_argument *args = calloc(MAX_ARGS, sizeof(*args));
+		struct rwa_argument *args = hm_calloc(10810, MAX_ARGS, sizeof(*args));
 		uint64_t written[2][2] = { { 0, 0 }, { 0, 0 } };
 		char why[256] = { 0 };
 
@@ -11099,7 +11181,7 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 				alioth_written_slots(args, count, written[s]);
 			}
 		}
-		free(args);
+		hm_free(args);
 		memcpy(_written, written, sizeof(_written));
 		__atomic_store_n(&_writtenKnown, 1, __ATOMIC_RELEASE);
 	}
@@ -11118,8 +11200,8 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 		RW_ONCE("pipeline reflection was asked for and this compiler library has no rwa_render_arguments: nil\n");
 		return nil;
 	}
-	args[0] = calloc(MAX_ARGS, sizeof(struct rwa_argument));
-	args[1] = calloc(MAX_ARGS, sizeof(struct rwa_argument));
+	args[0] = hm_calloc(10843, MAX_ARGS, sizeof(struct rwa_argument));
+	args[1] = hm_calloc(10844, MAX_ARGS, sizeof(struct rwa_argument));
 	if (args[0] == NULL || args[1] == NULL) {
 		goto out;
 	}
@@ -11135,8 +11217,8 @@ alioth_written_slots(const struct rwa_argument *args, unsigned count, uint64_t w
 	reflection->vertex = [alioth_arguments(args[0], count[0]) retain];
 	reflection->fragment = [alioth_arguments(args[1], count[1]) retain];
 out:
-	free(args[0]);
-	free(args[1]);
+	hm_free(args[0]);
+	hm_free(args[1]);
 	return reflection;
 }
 
@@ -11682,12 +11764,12 @@ struct alioth_await {
 	/* Said at birth and once: this number is how many command buffers may exist at a
 	 * time before -commandBuffer blocks, and until this driver returned the slot it was
 	 * also how many this process could ever make. */
-	rw_print("this queue takes %lu command buffers at a time "
-	         "(maxCommandBufferCount), and each one waits on the queue's semaphore in "
-	         "-[_MTLCommandBuffer initWithQueue:...]; this driver gives the slot back at "
-	         "-commit%s\n", (unsigned long)[self maxCommandBufferCount],
-	         alioth_queue_semaphore(self) != nil ? "" :
-	         ", EXCEPT that the semaphore was not found and it cannot");
+	RW_ONCE("this queue takes %lu command buffers at a time "
+	        "(maxCommandBufferCount), and each one waits on the queue's semaphore in "
+	        "-[_MTLCommandBuffer initWithQueue:...]; this driver gives the slot back at "
+	        "-commit%s\n", (unsigned long)[self maxCommandBufferCount],
+	        alioth_queue_semaphore(self) != nil ? "" :
+	        ", EXCEPT that the semaphore was not found and it cannot");
 	return self;
 }
 
@@ -12067,7 +12149,7 @@ alioth_run_thread(void)
 	os_unfair_lock_lock(&_awaitLock);
 	if (_awaitCount == _awaitRoom) {
 		unsigned room = _awaitRoom != 0 ? _awaitRoom * 2 : 8;
-		struct alioth_await *grown = realloc(_awaits, room * sizeof(*grown));
+		struct alioth_await *grown = hm_realloc(11792, _awaits, room * sizeof(*grown));
 
 		if (grown == NULL) {
 			rw_print("out of memory for the list of command buffers waiting for the GPU\n");
@@ -12117,7 +12199,7 @@ alioth_run_thread(void)
 			batch = NULL;
 		}
 		os_unfair_lock_unlock(&_awaitLock);
-		free(batch);
+		hm_free(batch);
 	}
 }
 
@@ -12153,7 +12235,7 @@ alioth_run_thread(void)
 - (void)dealloc
 {
 	/* (W11 A1: empty by now -- the drain's block keeps this queue until it is) */
-	free(_awaits);
+	hm_free(_awaits);
 	/* Only the copy this driver keeps itself: the one in Apple's ivar belongs to
 	 * -[_MTLCommandQueue dealloc], and releasing it twice would be worse than leaking
 	 * one dispatch queue in the Metal where that dealloc does not. */
@@ -12304,6 +12386,13 @@ static int alioth_ca_metal_drill_fired;
 		}
 		_activeQuery = nil;
 	}
+	/* A later encoder can read this result or reuse this buffer. Waiting
+	 * for command-buffer completion gives an intervening blit stale bytes.
+	 * query_result(wait=1) flushes the query writer. Keep the asynchronous
+	 * completion path when no work follows this pass. */
+	if (step && step->endPass && alioth_visibility_pass && step != [_work lastObject]) {
+		[self aliothQueriesBack:YES];
+	}
 	if (step == nil || step->mode == 0 || step->buffer == nil) {
 		return;
 	}
@@ -12321,8 +12410,7 @@ static int alioth_ca_metal_drill_fired;
 }
 
 /*
- * (the K40's, 11-16) The visibility results, once the GPU has finished the buffer (`write` NO: a failed buffer's, let
- * go of unwritten): each pass's queries at each offset summed and written there, the passes in order.
+ * Publish finished queries in pass order. A failed buffer discards its remaining queries.
  */
 - (void)aliothQueriesBack:(BOOL)write
 {
@@ -12336,6 +12424,7 @@ static int alioth_ca_metal_drill_fired;
 	if (!_queriesBegun) {
 		return;
 	}
+	_queriesBegun = NO;
 	for (id item in _work) {
 		if (![item isKindOfClass:[AliothMetalQuery class]] || ((AliothMetalQuery *)item)->query == NULL) {
 			continue;
@@ -12369,7 +12458,8 @@ static int alioth_ca_metal_drill_fired;
 	for (unsigned i = 0; i < count; i++) {
 		char *base = [got[i].buffer respondsToSelector:@selector(contents)] ? (char *)[got[i].buffer contents] : NULL;
 
-		if (base == NULL || got[i].offset % 8 != 0 || got[i].offset + 8 > [got[i].buffer length]) {
+		NSUInteger length = base ? [got[i].buffer length] : 0;
+		if (base == NULL || got[i].offset % 8 != 0 || got[i].offset > length || length - got[i].offset < 8) {
 			RW_ONCE("a visibility result at offset %lu does not fit its buffer (or the buffer has no contents here)\n",
 			    (unsigned long)got[i].offset);
 			continue;
@@ -12525,10 +12615,10 @@ static int alioth_ca_metal_drill_fired;
 	for (unsigned i = 0; i < _mirrorCount; i++) {
 		[_mirrorUses[i] release];
 	}
-	free(_mirrorUses);
-	free(_mirrorWrites);
-	free(_mirrorFamily);
-	free(_mirrorState);
+	hm_free(_mirrorUses);
+	hm_free(_mirrorWrites);
+	hm_free(_mirrorFamily);
+	hm_free(_mirrorState);
 	[_error release];
 	[_scheduled release];
 	[_completed release];
@@ -12823,7 +12913,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 		if (!(both & aspect)) {
 			continue;
 		}
-		if ((staging = malloc(row * MAX(b->size.height, 1) * z[2])) == NULL) {
+		if ((staging = hm_malloc(12548, row * MAX(b->size.height, 1) * z[2])) == NULL) {
 			snprintf(why, size, "no memory for a depth/stencil copy of %lux%lu",
 				 (unsigned long)b->size.width, (unsigned long)b->size.height);
 			return -1;
@@ -12834,7 +12924,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 			rc = mesa.texture_aspect_write(d, (unsigned)b->destinationLevel,
 			    (unsigned)b->destinationSlice, dor, z, aspect, staging, row, 0, why, size);
 		}
-		free(staging);
+		hm_free(staging);
 		if (rc != 0) {
 			return -1;
 		}
@@ -13086,7 +13176,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 			[self failWith:why];
 			return NO;
 		}
-		if ((staging = malloc(image * MAX(b->size.depth, 1))) == NULL) {
+		if ((staging = hm_malloc(12811, image * MAX(b->size.depth, 1))) == NULL) {
 			snprintf(why, size, "no memory for a texture copy of %lu bytes",
 				 (unsigned long)(image * MAX(b->size.depth, 1)));
 			[self failWith:why];
@@ -13096,7 +13186,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 				   b->sourceSlice);
 		alioth_texture_in(b->destination, staging, stride, image, b->destinationOrigin, b->size,
 				  b->destinationLevel, b->destinationSlice);
-		free(staging);
+		hm_free(staging);
 		return YES;
 	}
 	case ALIOTH_BLIT_MIPMAPS: {
@@ -13116,7 +13206,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 				"the packed 16-bit formats only\n", (unsigned long)format);
 			return YES;
 		}
-		if ((above = malloc(w * h * bpp)) == NULL) {
+		if ((above = hm_malloc(12841, w * h * bpp)) == NULL) {
 			snprintf(why, size, "no memory for a mipmap chain");
 			[self failWith:why];
 			return NO;
@@ -13125,7 +13215,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 		for (NSUInteger level = 1; level < levels && (w > 1 || h > 1); level++) {
 			NSUInteger bw = MAX(w / 2, 1), bh = MAX(h / 2, 1);
 
-			if ((below = malloc(bw * bh * bpp)) == NULL) {
+			if ((below = hm_malloc(12850, bw * bh * bpp)) == NULL) {
 				break;
 			}
 			if (fields != NULL) {
@@ -13135,12 +13225,12 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 			}
 			alioth_texture_in(texture, below, bw * bpp, bw * bh * bpp, MTLOriginMake(0, 0, 0),
 					  MTLSizeMake(bw, bh, 1), level, 0);
-			free(above);
+			hm_free(above);
 			above = below;
 			w = bw;
 			h = bh;
 		}
-		free(above);
+		hm_free(above);
 		return YES;
 	}
 	}
@@ -13156,6 +13246,7 @@ alioth_half_texels16(const uint8_t *above, NSUInteger aw, NSUInteger ah, uint8_t
 /* (the K40's) run when every buffer enqueued before it has run -- now, or by the thread that runs those */
 - (void)commit
 {
+	HM_SCOPE(HM_COMMIT);
 	if (_committed) {
 		return;         /* (committed twice: Metal's validation would stop the application; once is what ran) */
 	}
@@ -13298,8 +13389,8 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 	}
 	if (_mirrorCount == _mirrorRoom) {
 		unsigned room = _mirrorRoom != 0 ? _mirrorRoom * 2 : 8;
-		id *uses = realloc(_mirrorUses, room * sizeof(id));
-		BOOL *writes = uses != NULL ? realloc(_mirrorWrites, room * sizeof(BOOL)) : NULL;
+		id *uses = hm_realloc(12987, _mirrorUses, room * sizeof(id));
+		BOOL *writes = uses != NULL ? hm_realloc(12988, _mirrorWrites, room * sizeof(BOOL)) : NULL;
 
 		if (uses != NULL) {
 			_mirrorUses = uses;
@@ -13332,7 +13423,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 		return;
 	}
 	CFIndex n = CFSetGetCount(set);
-	const void *small[16], **all = n <= 16 ? small : malloc((size_t)n * sizeof(void *));
+	const void *small[16], **all = n <= 16 ? small : hm_malloc(13021, (size_t)n * sizeof(void *));
 
 	if (n == 0 || all == NULL) {
 		return;
@@ -13342,7 +13433,7 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 		[self aliothMirrorNote:(id)all[i] written:NO taken:YES];
 	}
 	if (all != small) {
-		free(all);
+		hm_free(all);
 	}
 }
 
@@ -13440,10 +13531,10 @@ enum { ALIOTH_MS_DIRTY = 1, ALIOTH_MS_STALE = 2, ALIOTH_MS_GIVEN = 4, ALIOTH_MS_
 	if (!any) {
 		return;
 	}
-	free(_mirrorFamily);
-	free(_mirrorState);
-	_mirrorFamily = malloc(_mirrorCount * sizeof(int));
-	_mirrorState = calloc(_mirrorCount, 1);
+	hm_free(_mirrorFamily);
+	hm_free(_mirrorState);
+	_mirrorFamily = hm_malloc(13131, _mirrorCount * sizeof(int));
+	_mirrorState = hm_calloc(13132, _mirrorCount, 1);
 	if (_mirrorFamily == NULL || _mirrorState == NULL) {
 		RW_AGAIN("metal_nocopy: no memory to keep a no-copy buffer and the textures over it in step in one command "
 			 "buffer; each keeps its own copy until it is done\n");
@@ -13783,6 +13874,7 @@ alioth_strict(void)
 /* Metal's own rule, kept: the recorded dispatches run here and not when they were encoded. */
 - (void)aliothRun
 {
+	HM_SCOPE(HM_RUN);
 	char why[512] = { 0 };
 	uint64_t committed = mach_absolute_time();
 
@@ -15149,9 +15241,11 @@ alioth_draw_skip_any(void)
 				[self aliothShadowsBack];
 				[self aliothMirrorsBack:YES];   /* (12-09, metal_nocopy=1: before anyone hears it is done) */
 				[self aliothPeekBack];
-				_status = RW_CB_COMPLETED;
 			}
 			[self aliothQueriesBack:waited == 0];
+			if (waited == 0) {
+				_status = RW_CB_COMPLETED;
+			}
 			[self aliothDeliverAll:completed];
 			[completed release];
 			dispatch_group_leave(done);
@@ -15336,6 +15430,9 @@ alioth_bind_slot(id *slot, id object)
 	AliothMetalRenderPipeline *_pipeline;
 	id _color[8];
 	id _resolve[8];         /* (the K40's) each colour attachment's resolveTexture, resolved at -endEncoding */
+	/* (2027-01-01) the resolve textures of attachments whose store action the descriptor leaves open
+	 * (MTLStoreActionUnknown): taken for _resolve and _depthResolve when the action given later is a resolve */
+	id _resolveLate[8], _depthResolveLate;
 	/* (the K40's, 11-16) attachments resolved in the tiles: _color[i] is then the resolve texture, _msaa[i] the
 	 * multisample one the pass named (used only if the pass draws nothing: -endEncoding) */
 	id _msaa[8];
@@ -15346,6 +15443,7 @@ alioth_bind_slot(id *slot, id object)
 	/* (the K40's, 11-16) the pass's visibilityResultBuffer, the mode and offset set last, the pass's number */
 	id _visibility;
 	NSUInteger _visMode, _visOffset;
+	BOOL _visUsed;
 	unsigned _pass;
 	unsigned _colorCount;
 	float _clearColor[4];
@@ -15722,6 +15820,9 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 				         "(storeAction %lu) with no resolveTexture; the attachment is "
 				         "stored and nothing is resolved\n", i, (unsigned long)store);
 			}
+		} else if (store == MTLStoreActionUnknown && [attachment resolveTexture] != nil) {
+			_resolveLate[i] = alioth_attachment_texture([attachment resolveTexture],
+			    [attachment resolveLevel], [attachment resolveSlice], [attachment resolveDepthPlane]);
 		}
 		/* (2026-12-22, metal_tile_unresolve=1) this pass draws into the samples and LOADS them, and their
 		 * newest picture is the resolve texture's: copied back into every sample first (Gallium's blit of
@@ -15782,9 +15883,16 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 			/* A combined or depth-only resolve still uses the existing path. */
 			if (ztex != nil && [za resolveTexture] != nil &&
 			    ([za storeAction] == MTLStoreActionMultisampleResolve ||
-			     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve)) {
-				_depthResolve = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
+			     [za storeAction] == MTLStoreActionStoreAndMultisampleResolve ||
+			     [za storeAction] == MTLStoreActionUnknown)) {
+				id to = alioth_attachment_texture([za resolveTexture], [za resolveLevel],
 				    [za resolveSlice], [za resolveDepthPlane]);
+
+				if ([za storeAction] == MTLStoreActionUnknown) {
+					_depthResolveLate = to;
+				} else {
+					_depthResolve = to;
+				}
 				if ([ztex respondsToSelector:@selector(aliothNoTileOnly)]) {
 					[ztex aliothNoTileOnly];
 				}
@@ -16729,6 +16837,7 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	q->pass = _pass;
 	[_recorder recordBlit:q];
 	[q release];
+	_visUsed = YES;
 	_visMode = mode;
 	_visOffset = offset;
 }
@@ -16765,6 +16874,18 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 		rw_print("a late colour store action %lu for attachment %lu (%s)\n", (unsigned long)action,
 		    (unsigned long)index, (_tileMask & (1u << index)) != 0 ? "resolved in the tiles" : "stored");
 	}
+	/* (2027-01-01) a resolve asked for now is recorded at -endEncoding like one the descriptor asked for. Until then
+	 * it was said above and never done */
+	if (index < 8 && (action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+	    (_tileMask & (1u << index)) == 0 && _resolve[index] == nil) {
+		_resolve[index] = _resolveLate[index];
+		if (_resolve[index] == nil) {
+			RW_ONCE("a late colour store action asks for a resolve with no resolveTexture; nothing is resolved\n");
+		}
+	} else if (index < 8 && _resolveLate[index] != nil && action != MTLStoreActionMultisampleResolve &&
+		   action != MTLStoreActionStoreAndMultisampleResolve) {
+		_resolve[index] = nil;      /* (the last action given counts) */
+	}
 	/* (2026-12-23, metal_draw_trace=N) and every one, while a frame is said */
 	if (__builtin_expect(alioth_trace_live, 0) && index < 8) {
 		alioth_trace_say(NO, "pass %u: colour %lu given store action %lu late (%s)", _tracePass,
@@ -16773,7 +16894,17 @@ alioth_tile_resolve_fits(MTLRenderPassColorAttachmentDescriptor *attachment)
 	}
 }
 /* (the K40's, 11-16) a store action given late (MTLStoreActionUnknown at the start) counts for -endEncoding's discard */
-- (void)setDepthStoreAction:(NSUInteger)action                 { _depthStore = action; }
+- (void)setDepthStoreAction:(NSUInteger)action
+{
+	_depthStore = action;
+	if ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+	    _depthResolve == nil) {
+		_depthResolve = _depthResolveLate;     /* (2027-01-01: as for a colour attachment, above) */
+	} else if (_depthResolveLate != nil && action != MTLStoreActionMultisampleResolve &&
+		   action != MTLStoreActionStoreAndMultisampleResolve) {
+		_depthResolve = nil;
+	}
+}
 - (void)setStencilStoreAction:(NSUInteger)action               { _stencilStore = action; }
 - (void)setColorStoreActionOptions:(NSUInteger)options atIndex:(NSUInteger)index
 {
@@ -17493,8 +17624,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		_tileMask = _proxyMask = 0;
 	}
 	/* (the K40's, 11-16) a visibility query still on ends with the pass */
-	if (!_ended && _visMode != 0) {
-		[self setVisibilityResultMode:0 offset:0];
+	if (!_ended && _visUsed) {
+		/* Explicit disable inside a pass must not split its accumulated count. */
+		AliothMetalQuery *q = [[AliothMetalQuery alloc] init];
+		q->endPass = YES;
+		[_recorder recordBlit:q];
+		[q release];
+		_visMode = 0;
 	}
 	if (!_ended && !_drew && (_clears || _clearsDepth || _clearsStencil) &&
 	    (_colorCount != 0 || _depth != nil || _splitZS != nil)) {
@@ -17664,12 +17800,23 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)pushDebugGroup:(NSString *)group      { (void)group; }
 - (void)popDebugGroup                         { }
 - (void)insertDebugSignpost:(NSString *)name  { (void)name; }
-/* a store action the descriptor left MTLStoreActionUnknown, given now: the sub-encoders made after it take it */
+/* a store action the descriptor left MTLStoreActionUnknown, given now: the sub-encoders made after it take it. (2027-01-01)
+ * A resolve asked for once there are sub-encoders is done by one more of them, empty, at -endEncoding. */
+- (void)aliothLate:(MTLRenderPassAttachmentDescriptor *)attachment action:(MTLStoreAction)action
+{
+	attachment.storeAction = action;
+	if ((action == MTLStoreActionMultisampleResolve || action == MTLStoreActionStoreAndMultisampleResolve) &&
+	    attachment.resolveTexture != nil && _recorders.count != 0) {
+		_lateResolve = YES;
+	}
+}
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index
 {
-	_descriptor.colorAttachments[index].storeAction = action;
+	if (index < 8) {
+		[self aliothLate:_descriptor.colorAttachments[index] action:action];
+	}
 }
-- (void)setDepthStoreAction:(MTLStoreAction)action    { _descriptor.depthAttachment.storeAction = action; }
+- (void)setDepthStoreAction:(MTLStoreAction)action    { [self aliothLate:_descriptor.depthAttachment action:action]; }
 - (void)setStencilStoreAction:(MTLStoreAction)action  { _descriptor.stencilAttachment.storeAction = action; }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index
 {
@@ -17717,7 +17864,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		return;
 	}
 	/* A parallel pass still has load actions when no sub-encoder was requested. */
-	if (_splitZS != nil && _recorders.count == 0) {
+	if (_lateResolve || (_splitZS != nil && _recorders.count == 0)) {
 		[[self renderCommandEncoder] endEncoding];
 	}
 	_ended = YES;
@@ -17932,6 +18079,7 @@ alioth_listener_queue(id listener)
 
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
+	HM_SCOPE(HM_BUFFER);
 	BOOL honest = alioth_honest_caps();
 	uint64_t bytes = honest ? [device heapBufferSizeAndAlignWithLength:length options:options].size : length;
 
@@ -17952,6 +18100,7 @@ alioth_listener_queue(id listener)
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
+	HM_SCOPE(HM_TEXTURE);
 	BOOL honest = alioth_honest_caps();
 	uint64_t bytes = [device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
 

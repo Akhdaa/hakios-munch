@@ -213,8 +213,9 @@ static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 /* (the K40's, 11-16) boot-arg surf_wrap=0: surfaces around a client's pictures refused, as before methodWrapClientImage */
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
-/* (12-04) boot-arg surf_events=1: IOSurface shared events (selectors 36..42, 45); 0, the default: refused, as before */
-static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 0);
+/* (12-04, enabled by default on munch for IOSurfaceSharedEvent/MTLSharedEvent)
+ * boot-arg surf_events=0: refuse selectors 36..42, 45. */
+static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 1);
 
 void
 MiniIOSurfaceClearKept(void)
