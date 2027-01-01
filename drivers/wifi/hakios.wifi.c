@@ -3833,7 +3833,7 @@ smmu_look(void)
  */
 #define RADIO_ADDRESSES         0xa0000000ull
 #define RADIO_ADDRESSES_SIZE    0x10000000u
-#define RADIO_TABLES            48              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
+#define RADIO_TABLES            130             /* root + second level + 128 third-level tables: the full 256 MiB aperture (matches alioth) */
 #define RADIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11) /* a page; for requests of either
 	                                                                                  * privilege; shared, accessed, not
 	                                                                                  * global: Linux's for a device */

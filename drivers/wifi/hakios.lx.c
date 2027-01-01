@@ -291,7 +291,12 @@ lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 		}
 		frame = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */
 		lck_mtx_unlock(&lx_queue_lock);
-		lx_transmit(frame->bytes, frame->length);
+		for (int attempt = 0; attempt < 5; attempt++) {
+			if (lx_transmit(frame->bytes, frame->length) != ENOBUFS) {
+				break;
+			}
+			IOSleep(1);
+		}
 		lck_mtx_lock(&lx_queue_lock);
 		lx_queue_out++;
 		lck_mtx_unlock(&lx_queue_lock);

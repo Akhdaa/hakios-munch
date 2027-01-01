@@ -912,7 +912,7 @@ iounmap(void *address)
  * or the other way round. The first part of it is handed out for good, a stretch at a time
  * (rings); the rest is slots of one size, taken and given back (buffers).
  */
-#define POOL_SIZE	(60u << 20)
+#define POOL_SIZE	(96u << 20)
 #define POOL_RINGS	(28u << 20)		/* (the data path's rings and link descriptors come to about 6 MB; the QCA6390's firmware asks for more of its own) */
 #define POOL_SLOT	4096u
 #define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
@@ -1048,9 +1048,22 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	}
 	lx_os_lock();
 	if (pool.free_count == 0) {
+		static uint64_t last_warn_ms;
+		static uint32_t suppressed;
+		uint64_t now_ms = (uint64_t)lx_os_now_ns() / 1000000ull;
+
+		suppressed++;
+		if (now_ms - last_warn_ms >= 2000ull) {
+			uint32_t n = suppressed;
+			last_warn_ms = now_ms;
+			suppressed = 0;
+			lx_os_unlock();
+			lkpi_kfree(raw);
+			lx_tell("lx: radio buffer pool empty (%u drops in last 2s)\n", n);
+			return (NULL);
+		}
 		lx_os_unlock();
 		lkpi_kfree(raw);
-		printf("lx: no buffer left\n");
 		return (NULL);
 	}
 	slot = pool.free_slots[--pool.free_count];
