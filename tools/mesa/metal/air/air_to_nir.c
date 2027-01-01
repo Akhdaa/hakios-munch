@@ -1742,17 +1742,17 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
       return air_error(c, "interface: a vertex input (%s) spanning %u attribute indices",
                        name ? name : "unnamed", (unsigned)span);
 
-   /* Metal has 31 attribute slots; NIR's gl_vert_attrib has 16 generic ones,
-    * and VERT_ATTRIB_GENERIC0 + 16 is VERT_ATTRIB_EDGEFLAG. Unchecked, index
-    * 16 translated onto the edge flag and index 30 past the end of the enum --
-    * both compiled through ir3 without a word, which is the failure this
-    * refusal exists to replace.
+   /* Metal has 31 attribute slots, and NIR's gl_vert_attrib names 16 generic
+    * ones: index 16 has the number of VERT_ATTRIB_EDGEFLAG and those above it
+    * lie past the end of the enum. The number is all that matters here (until
+    * 2027-01-01 they were refused): inputs_read has 64 bits, ir3 has 34
+    * inputs, the vertex fetch 32, and the one pass that gives the edge flag a
+    * meaning (nir_lower_passthrough_edgeflags) is the OpenGL state tracker's.
     */
-   if (index >= MAX_VERTEX_GENERIC_ATTRIBS)
-      return air_error(c, "interface: vertex attribute %u (%s), and NIR has %u generic "
-                          "vertex attributes",
+   if (index >= AIR_MAX_VERTEX_ATTRIBUTES)
+      return air_error(c, "interface: vertex attribute %u (%s), and Metal has %u",
                        (unsigned)index, name ? name : "unnamed",
-                       MAX_VERTEX_GENERIC_ATTRIBS);
+                       AIR_MAX_VERTEX_ATTRIBUTES);
 
    /* Two members at one index would make two NIR inputs at one location, two
     * VFD fetches into the same register, and a pipeline whose element array is
@@ -3719,9 +3719,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * outputs_written before it would add planes of its own; the library enables the
     * planes in the rasterizer (clip_plane_enable), without which fd6 ignores them.
     */
-   if (location == VARYING_SLOT_CLIP_DIST0 && t->kind == AIR_TYPE_ARRAY && t->elem &&
-       t->elem->kind == AIR_TYPE_FLOAT && t->count >= 1 && t->count <= 8) {
-      unsigned n = (unsigned)t->count;
+   /* A single plane may be a bare float in AIR. Keep NIR's compact
+    * float[1] representation in both cases: emit_return already stores the
+    * SSA scalar into element zero, and the rasterizer needs the count. */
+   if (location == VARYING_SLOT_CLIP_DIST0 &&
+       ((t->kind == AIR_TYPE_FLOAT && air_scalar_clip_enabled()) ||
+        (t->kind == AIR_TYPE_ARRAY && t->elem && t->elem->kind == AIR_TYPE_FLOAT && t->count >= 1 && t->count <= 8))) {
+      unsigned n = t->kind == AIR_TYPE_FLOAT ? 1 : (unsigned)t->count;
       nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
                                               glsl_array_type(glsl_float_type(), n, 0),
                                               name ? name : "clip_distance");
@@ -3868,6 +3872,20 @@ translate_gep(struct air_ctx *c, const struct air_inst *in)
 }
 
 static const char *air_value_kind_name(const struct air_value *v);
+
+bool
+air_scalar_clip_enabled(void)
+{
+   const char *e = getenv("HAKIOS_AIR_SCALAR_CLIP");
+   return !e || strcmp(e, "0");
+}
+
+bool
+air_integer_bits_enabled(void)
+{
+   const char *e = getenv("HAKIOS_AIR_INTEGER_BITS");
+   return !e || strcmp(e, "0");
+}
 
 /*
  * (2026-12-22; HAKIOS_AIR_FP_CONTRACT=1, boot-arg metal_fp_contract=1, off by default) A FLOAT ADD, SUBTRACT, MULTIPLY

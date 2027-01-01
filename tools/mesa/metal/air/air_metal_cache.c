@@ -70,7 +70,11 @@ air_disk_cache_open(struct air_disk_cache *cache, const char *seed_base, void *l
 {
    const char *e = getenv("HAKIOS_AIR_DISK"), *base = getenv("MESA_SHADER_CACHE_DIR");
    const char *off = getenv("MESA_SHADER_CACHE_DISABLE");
-   if ((e && e[0] == '0') || (off && (off[0] == 't' || off[0] == '1')))
+   /* Keep rollback runs from reading or populating the default translation cache. */
+   const char *srgb = getenv("HAKIOS_AIR_PACK_SRGB");
+   const char *sub = getenv("HAKIOS_AIR_ATOMIC_SUB");
+   if ((e && e[0] == '0') || (off && (off[0] == 't' || off[0] == '1')) ||
+       (srgb && srgb[0] == '0') || (sub && sub[0] == '0'))
       return;
 
    char dir[AIR_DISK_PATH_MAX];
@@ -173,6 +177,10 @@ air_translate_disk(struct air_disk_cache *cache, void *mem_ctx, const void *bitc
    _mesa_sha1_update(&sha, bitcode, size);
    _mesa_sha1_update(&sha, e, strlen(e) + 1);
    _mesa_sha1_update(&sha, flags, sizeof(flags));
+   if (air_scalar_clip_enabled())
+      _mesa_sha1_update(&sha, "scalar-clip", 11);
+   if (air_integer_bits_enabled())
+      _mesa_sha1_update(&sha, "integer-bits", 12);
    /* Preserve the baseline key when both switches are off. */
    if (air_pointer_slots_enabled())
       _mesa_sha1_update(&sha, "ptr-slots", 9);

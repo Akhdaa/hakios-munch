@@ -85,14 +85,10 @@ struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
  */
 #define RWA_FENCE_TIMEOUT_NS 2000000000ull
 
-/* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
- * is where air_run stops, by name, and that refusal is what keeps freedreno's own
- * view_seqno[16] out of reach of its textures[32] -- a fragility a peer session found
- * in fd6_texture_state and which this path must not become the one to reach
- * (docs/air.md section 5). No kernel of the corpus binds a tenth texture, let alone a
- * seventeenth.
- */
+/* FD650 compute may use 31 sampler views. Sampler states, image
+ * bindings and graphics stages retain the existing 16-slot limit. */
 #define RWA_MAX_TEXTURES 16
+#define RWA_COMPUTE_VIEWS 31
 
 struct rwa_device {
    struct pipe_screen *screen;
@@ -225,14 +221,11 @@ struct rwa_device {
     */
    bool software;
 
-   /* What this screen requires of a buffer offset, per binding, read once. Only an
-    * argument buffer's member has an offset at all here (rwa_argbuf_encode_buffer), and
-    * these are what it is checked against: a6xx wants 64 bytes for a UBO and 64 for an
-    * SSBO, softpipe 16 and 4. Metal's own rule is looser than either, so an offset it
-    * allows has to be refused by name rather than rounded -- Gallium's drivers program
-    * the register with what they are given.
-    */
+   /* Direct bindings and argument-buffer members use the same checks.
+    * See device_switches for the FD650 descriptor's element offset. */
    unsigned ubo_offset_align, ssbo_offset_align;
+   unsigned compute_views;
+   bool flat_first;
    struct u_upload_mgr *ssbo_uploader;
 
    /* Every buffer that holds an argument-buffer encoding, so that destroying a texture,
@@ -567,7 +560,7 @@ struct rwa_compute {
     * does not count them), so this library creates them, once, and keeps them with the
     * pipeline whose shader asked for them.
     */
-   struct rwa_slot slots[RWA_MAX_TEXTURES];
+   struct rwa_slot slots[RWA_COMPUTE_VIEWS];
    void *own_sampler[RWA_MAX_TEXTURES];
 
    /* and which sampler slots a shadow instruction reads, so a stage binds the
@@ -1740,7 +1733,7 @@ sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, co
 
 /*
  * (2026-12-09, W10 P2b) The device's switches, from the environment (the K40's driver sets them from boot-args,
- * alioth_metal.m); none is on unless asked for.
+ * alioth_metal.m).
  *
  * HAKIOS_METAL_UBO_ALIGN=16 (or 32): a constant buffer at an offset of that multiple is bound where it is instead of
  * being copied (bind_stage). freedreno's 64 (freedreno_screen.c: constant_buffer_offset_alignment = 64, with no
@@ -1772,6 +1765,26 @@ device_switches(struct rwa_device *device)
       if ((want == 16 || want == 32) && want < device->ubo_offset_align)
          device->ubo_offset_align = want;
    }
+   /* The FD650 Gallium cap is the base alignment. fd6_ssbo_descriptor
+    * uses fdl6_buffer_view_init(R32_UINT), which puts the low six bits
+    * into STARTOFFSETTEXELS in dwords. The binding keeps its exact offset
+    * and remaining size. Never round a writable offset or stage a copy. */
+   e = getenv("HAKIOS_METAL_SSBO_DWORD");
+   if (!device->software && device->ssbo_offset_align == 64 &&
+       strcmp(device->screen->get_name(device->screen), "FD650") == 0 &&
+       !(e && e[0] == '0'))
+      device->ssbo_offset_align = 4;
+   /* fd6-compute-views.patch advertises this only with the enlarged
+    * texture cache. Older backends have 16-element sequence arrays. */
+   device->compute_views = RWA_MAX_TEXTURES;
+   e = getenv("HAKIOS_METAL_COMPUTE_VIEWS");
+   if (!device->software && !(e && e[0] == '0') &&
+       device->screen->get_shader_param &&
+       device->screen->get_shader_param(device->screen, PIPE_SHADER_COMPUTE,
+                                         PIPE_SHADER_CAP_MAX_SAMPLER_VIEWS) >= RWA_COMPUTE_VIEWS)
+      device->compute_views = RWA_COMPUTE_VIEWS;
+   e = getenv("HAKIOS_METAL_FLAT_FIRST");
+   device->flat_first = !(e && e[0] == '0');
    e = getenv("HAKIOS_METAL_UBO_RANGE");
    device->ubo_range = e && e[0] == '1';
    e = getenv("HAKIOS_METAL_BIND_FILTER");   /* (W10 P2c: rwa_device.bind_filter) */
@@ -1928,13 +1941,7 @@ rwa_device_open(char *why, size_t why_size)
    device->thread_execution_width =
       compute_cap(device->screen, PIPE_COMPUTE_CAP_SUBGROUP_SIZES, &v) ? v : 1;
 
-   /* And what a bound buffer's offset has to be a multiple of, which an argument
-    * buffer's member is the only thing here to have one. Taken from the screen and not
-    * from a table of this library's: it is the driver underneath that programs the
-    * register, and freedreno answers 64 for both on a6xx where softpipe answers 16 and 4.
-    * A zero would mean "no constraint", so it is read as one byte rather than used as a
-    * divisor.
-    */
+   /* Start with the screen's alignment. Zero means no constraint. */
    device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
    device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
    device_switches(device);   /* (2026-12-09, W10) */
@@ -3310,6 +3317,33 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
    return texture_of_shape(device, shape, &import, why, why_size);
 }
 
+/*
+ * (2027-01-01) A texture's view let go: by reference, and never sampler_view_destroy itself, which frees the view
+ * whoever else still holds it. u_blitter does: it saves the fragment stage's views (one reference each) before every
+ * piece of its own work, and a clear of one surface -- how a new multisampled texture is set to zero, rwa_texture_zero
+ * -- gives none of them back before the next piece of work. A view destroyed in between was then counted down after
+ * free(): the first word of a 192-byte block of somebody else's, one less than it was. Yamanote Rush 4.6.0 died of it
+ * at the start of a run, 14 s in ("Heap corruption detected, free list is damaged", the guard its own value less one).
+ * tools/mesa/metal/fd-blitter-saved-views.patch gives them back at once, so that this is the last reference as a rule;
+ * how often it was not is counted (views_still_held, said the first four times).
+ */
+static unsigned views_still_held;
+extern void (*hakios_fd_trace)(const char *line);   /* (rwa_set_trace, below) */
+
+static void
+view_let_go(struct rwa_texture *texture)
+{
+   if (p_atomic_read(&texture->view->reference.count) > 1) {
+      unsigned n = __atomic_add_fetch(&views_still_held, 1, __ATOMIC_RELAXED);
+      if (n <= 4 && hakios_fd_trace) {
+         char line[96];
+         snprintf(line, sizeof(line), "a texture's view is still held as it goes (%u so far)", n);
+         hakios_fd_trace(line);
+      }
+   }
+   pipe_sampler_view_reference(&texture->view, NULL);
+}
+
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
@@ -3330,7 +3364,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
     * below is about.
     */
    if (texture->view)
-      texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
+      view_let_go(texture);
    /* (the K40's) the kept surface by reference: a framebuffer still bound holds one of its
     * own, and the surface and its resource go when that is let go too
     */
@@ -3983,8 +4017,14 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
        */
       .unnormalized_coords = !st->normalized_coordinates,
       .max_anisotropy = st->max_anisotropy > 1 ? st->max_anisotropy : 0,
-      .min_lod = st->lod_min,
-      .max_lod = st->lod_max,
+      /* (2027-01-01) Within what the GPU's word holds, 4.8 bits: freedreno multiplies by 256 and cuts the rest off
+       * (A6XX_TEX_SAMP_1_MAX_LOD), and 65504 -- the highest level of every `constexpr sampler` whose shader names none --
+       * is 0 in the twelve bits that stay. Such a sampler never left level 0, mip_filter or not; nor did one an
+       * application clamped at 16, 32, 64 or 256. FLT_MAX, MTLSamplerDescriptor's own default, saturated to all ones
+       * and hid it. No texture has more than 15 levels.
+       */
+      .min_lod = CLAMP(st->lod_min, 0.0f, 4095.0f / 256.0f),
+      .max_lod = CLAMP(st->lod_max, 0.0f, 4095.0f / 256.0f),
    };
    /* transparent black, which is both Metal's default border colour and what
     * clamp_to_zero reads by definition. Written out rather than left to the zeroing
@@ -4820,7 +4860,7 @@ declare_slot_element(const char *type_name, struct rwa_slot *slot)
  * carrying compare_func::less is still a plain sampler to every sample() that reads it.
  */
 static void
-slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
+slot_shapes(nir_shader *cs, struct rwa_slot *slots, unsigned nslots,
             bool compare_sampler[RWA_MAX_TEXTURES])
 {
    nir_foreach_function_impl(impl, cs) {
@@ -4842,7 +4882,7 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
                if (compare_sampler && t->is_shadow &&
                    t->sampler_index < RWA_MAX_TEXTURES)
                   compare_sampler[t->sampler_index] = true;
-               if (t->is_shadow && binding < RWA_MAX_TEXTURES)
+               if (t->is_shadow && binding < nslots)
                   slots[binding].shadow = true;
             } else if (instr->type == nir_instr_type_intrinsic) {
                nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
@@ -4864,7 +4904,7 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
                continue;
             }
 
-            if (binding >= RWA_MAX_TEXTURES)
+            if (binding >= nslots)
                continue;   /* an index past the slots is refused by name in rwa_dispatch */
             if (!slots[binding].shape_known) {
                slots[binding].shape_known = true;
@@ -5174,7 +5214,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
           * written one the same [[texture(n)]] index space, and a driver told only
           * "textures: 2" cannot tell which of the two it has.
           */
-         if (r->index < RWA_MAX_TEXTURES) {
+         if (r->index < ARRAY_SIZE(compute->slots)) {
             compute->slots[r->index].sampled = true;
             compute->slots[r->index].read |= r->read;
             compute->slots[r->index].write |= r->write;
@@ -5207,7 +5247,7 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
       }
    }
 
-   slot_shapes(compute->nir, compute->slots, compute->compare_sampler);
+   slot_shapes(compute->nir, compute->slots, ARRAY_SIZE(compute->slots), compute->compare_sampler);
 
    compute->caps.static_shared_bytes = compute->info.threadgroup_bytes;
    compute->caps.max_threads_per_group = device->max_threads_per_group;
@@ -5790,6 +5830,14 @@ check_direct_buffer(const struct air_resource *r, const struct rwa_bindings *bin
    return buffer_size_ok(r, b, moffset, name, why, why_size);
 }
 
+static unsigned
+texture_limit(const struct rwa_device *device, const struct air_shader_info *info,
+              const struct air_resource *r)
+{
+   return info->stage == MESA_SHADER_COMPUTE && r->kind == AIR_RESOURCE_TEXTURE ?
+          device->compute_views : RWA_MAX_TEXTURES;
+}
+
 /*
  * Everything a stage declares has to be bound, of the right kind and big enough -- and
  * the refusals are the same sentences whether the stage is a dispatch's kernel or a
@@ -5805,7 +5853,8 @@ check_direct_buffer(const struct air_resource *r, const struct rwa_bindings *bin
  * fault but another shader's memory.
  */
 static int
-check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
+check_bindings(const struct rwa_device *device, const struct air_shader_info *info,
+               const struct rwa_slot *slots,
                const struct rwa_bindings *bindings,
                const struct rwa_buffer_bind *table, unsigned table_count,
                const char *name, char *why, size_t why_size)
@@ -5865,9 +5914,10 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
          /* (11-18) an image the shader writes; a read-only one (a texturecube<T, access::read>, air_to_nir.c) is
           * bound as an image and asks only for ShaderRead -- round b104's metal.cube.read was refused here */
          bool stored = r->kind == AIR_RESOURCE_IMAGE && r->write;
-         if (r->index >= RWA_MAX_TEXTURES) {
+         unsigned limit = texture_limit(device, info, r);
+         if (r->index >= limit) {
             say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
-                               "library fills", name, r->index, RWA_MAX_TEXTURES);
+                               "library fills", name, r->index, limit);
             return -1;
          }
          if (!member && (r->index >= bindings->texture_count ||
@@ -6003,7 +6053,7 @@ check_bindings_lean(struct rwa_device *device, unsigned k, const struct air_shad
       return 0;
    }
    c->gen = 0;
-   if (check_bindings(info, slots, bindings, table, table_count, name, why, why_size) != 0)
+   if (check_bindings(device, info, slots, bindings, table, table_count, name, why, why_size) != 0)
       return -1;
    if (keyed) {
       c->info = info;
@@ -6075,7 +6125,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
     * an image view (air_to_nir.c, air_run.c's texture_shapes). BlitKernel_Unorm has
     * one of each, and binding only the image left its fetch reading nothing.
     */
-   struct pipe_sampler_view *views[RWA_MAX_TEXTURES] = { 0 };
+   struct pipe_sampler_view *views[RWA_COMPUTE_VIEWS] = { 0 };
    struct pipe_image_view images[RWA_MAX_TEXTURES] = { 0 };
    void *samplers[RWA_MAX_TEXTURES] = { 0 };
    unsigned num_views = 0, num_images = 0, num_samplers = 0;
@@ -6412,12 +6462,12 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
       }
    }
 
-   /* A sampler in every slot a sampler view went into, whether a sampler was declared
-    * for it or not: see default_sampler() -- softpipe dereferences the state of every
-    * unit the shader touches, so a slot left empty is a crash rather than a default.
-    */
-   for (unsigned i = 0; i < num_views; i++) {
-      if (!views[i] || samplers[i])
+   /* Softpipe dereferences the sampler state for each view it uses.
+    * On FD650 a txf uses sampler zero, even for a view above slot 15.
+    * Keep the existing sampler limit and fill zero for a sparse high view. */
+   for (unsigned i = 0; i < MIN2(num_views, ARRAY_SIZE(samplers)); i++) {
+      bool high_fetch = i == 0 && num_views > ARRAY_SIZE(samplers);
+      if ((!views[i] && !high_fetch) || samplers[i])
          continue;
       samplers[i] = default_sampler(device);
       if (!samplers[i]) {
@@ -6721,7 +6771,7 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
    /* Everything the kernel declares has to be bound, of the right kind and big enough.
     * The same check, in the same words, guards a draw's stages -- check_bindings.
     */
-   if (check_bindings(&compute->info, compute->slots, bindings, table, table_count,
+   if (check_bindings(device, &compute->info, compute->slots, bindings, table, table_count,
                       name, why, why_size) != 0)
       return -1;
 
@@ -7121,7 +7171,7 @@ index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigne
  * bound texture against.
  */
 static void
-count_resources(const struct air_shader_info *info, struct rwa_slot slots[RWA_MAX_TEXTURES],
+count_resources(const struct air_shader_info *info, struct rwa_slot *slots, unsigned nslots,
                 unsigned *buffers, unsigned *textures, unsigned *samplers)
 {
    for (unsigned i = 0; i < info->num_resources; i++) {
@@ -7135,7 +7185,7 @@ count_resources(const struct air_shader_info *info, struct rwa_slot slots[RWA_MA
          break;
       case AIR_RESOURCE_TEXTURE:
          *textures = MAX2(*textures, r->index + 1);
-         if (r->index < RWA_MAX_TEXTURES) {
+         if (r->index < nslots) {
             slots[r->index].sampled = true;
             slots[r->index].read |= r->read;
             slots[r->index].write |= r->write;
@@ -7230,28 +7280,28 @@ rwa_module_textures(struct rwa_device *device, const void *bitcode, size_t size,
    }
    const char *name = info.entry_point ? info.entry_point : "the function";
 
-   /* A slot past the sixteen is refused here and by name, on check_bindings' grounds: a
+   /* Mirror the stage limits in check_bindings: a
     * caller told "three textures" that cannot be told WHICH three would bind the wrong
     * ones and dispatch over them.
     */
    for (unsigned i = 0; i < info.num_resources; i++) {
       const struct air_resource *r = &info.resources[i];
       if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) &&
-          r->index >= RWA_MAX_TEXTURES) {
+          r->index >= texture_limit(device, &info, r)) {
          say(why, why_size, "%s binds a texture at index %u, past the %u slots this "
-                            "library fills", name, r->index, RWA_MAX_TEXTURES);
+                            "library fills", name, r->index, texture_limit(device, &info, r));
          ralloc_free(mem_ctx);
          return -1;
       }
    }
 
-   struct rwa_slot slots[RWA_MAX_TEXTURES] = { 0 };
+   struct rwa_slot slots[RWA_COMPUTE_VIEWS] = { 0 };
    unsigned buffers = 0, textures = 0, samplers = 0;
-   count_resources(&info, slots, &buffers, &textures, &samplers);
-   slot_shapes(nir, slots, NULL);
+   count_resources(&info, slots, ARRAY_SIZE(slots), &buffers, &textures, &samplers);
+   slot_shapes(nir, slots, ARRAY_SIZE(slots), NULL);
 
    unsigned n = 0;
-   for (unsigned i = 0; i < RWA_MAX_TEXTURES; i++) {
+   for (unsigned i = 0; i < ARRAY_SIZE(slots); i++) {
       if (!slots[i].sampled && !slots[i].stored)
          continue;
       if (n >= max) {
@@ -7950,9 +8000,9 @@ attribute_type_name(enum air_attribute_base_type t)
  * on this hardware is 0 (docs/metal.md 10.18 found what a NULL vertex state does).
  */
 struct rwa_vertex_state {
-   struct pipe_vertex_element element[16];   /* NIR's sixteen generic slots */
+   struct pipe_vertex_element element[RWA_MAX_VERTEX_ATTRIBUTES];
    unsigned count;
-   unsigned attribute[16];                   /* Metal's [[attribute(n)]] per element */
+   unsigned attribute[RWA_MAX_VERTEX_ATTRIBUTES];   /* Metal's [[attribute(n)]] per element */
    unsigned stream_mask;                     /* buffer indices fetched from */
    unsigned stream_count;                    /* the highest of them plus one */
    unsigned stride[RWA_MAX_VERTEX_BUFFERS];  /* per buffer index, for the draw's bounds */
@@ -7984,7 +8034,7 @@ build_vertex_state(const struct air_shader_info *vinfo,
       }
       if (a->driver_location >= ARRAY_SIZE(out->element)) {
          say(why, why_size, "%s puts vertex attribute %u at driver location %u, past the "
-                            "%u NIR has generic slots for", vname, a->index,
+                            "%u this library has room for", vname, a->index,
              a->driver_location, (unsigned)ARRAY_SIZE(out->element));
          return false;
       }
@@ -8436,7 +8486,7 @@ vertex_reads_attributes(nir_shader *vs)
 {
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_in)
       if (var->data.location >= VERT_ATTRIB_GENERIC0 &&
-          var->data.location < VERT_ATTRIB_MAX)
+          var->data.location < VERT_ATTRIB_GENERIC0 + RWA_MAX_VERTEX_ATTRIBUTES)
          return true;
    return false;
 }
@@ -9477,6 +9527,20 @@ module_seen(uint64_t *seen, unsigned *count, const void *bitcode, size_t size, c
       seen[(*count)++] = h;
 }
 
+static struct pipe_rasterizer_state
+metal_rasterizer(const struct rwa_device *device, bool has_zs, unsigned samples,
+                 unsigned clip_planes)
+{
+   return (struct pipe_rasterizer_state){
+         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+         /* [[flat]] takes the first vertex. Leave smooth varyings alone. */
+         .flatshade_first = device->flat_first,
+         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = has_zs,
+         .multisample = samples > 1, .clip_plane_enable = BITFIELD_MASK(clip_planes),
+         .point_size_per_vertex = 1, .point_size = 1.0f, .point_quad_rasterization = 1,
+         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT, .line_width = 1.0f };
+}
+
 static struct rwa_render *
 render_create(struct rwa_device *device,
               const void *vertex_bitcode, size_t vertex_size,
@@ -9705,8 +9769,8 @@ render_create(struct rwa_device *device,
              ? _mesa_shader_stage_to_string(render->finfo.stage) : "non-fragment");
       goto fail;
    }
-   slot_shapes(fs, render->frag_slots, render->frag_compare_sampler);
-   count_resources(&render->finfo, render->frag_slots, &out.fragment_buffers,
+   slot_shapes(fs, render->frag_slots, ARRAY_SIZE(render->frag_slots), render->frag_compare_sampler);
+   count_resources(&render->finfo, render->frag_slots, ARRAY_SIZE(render->frag_slots), &out.fragment_buffers,
                    &out.fragment_textures, &out.fragment_samplers);
    out.fragment_writes_depth = fragment_writes_depth(fs) ? 1 : 0;
 
@@ -9824,9 +9888,9 @@ render_create(struct rwa_device *device,
        * Metal ignores it: the module's interface decides what is fetched, and an
        * attribute nothing reads has no fetch to configure.
        */
-      slot_shapes(vs, render->vert_slots, render->vert_compare_sampler);
+      slot_shapes(vs, render->vert_slots, ARRAY_SIZE(render->vert_slots), render->vert_compare_sampler);
       unsigned vtex = 0, vsamp = 0;
-      count_resources(&render->vinfo, render->vert_slots, &out.vertex_buffers, &vtex, &vsamp);
+      count_resources(&render->vinfo, render->vert_slots, ARRAY_SIZE(render->vert_slots), &out.vertex_buffers, &vtex, &vsamp);
       render->generated_vertex = false;
       out.generated_vertex_stage = 0;
    } else {
@@ -9991,12 +10055,7 @@ render_create(struct rwa_device *device,
     * the interior not (render_path's Lines branch, pipelines ..._TcmaA2LlnXhf) -- and its circle was never drawn
     * (ca_metal_probe, 12-12) while the OpenGL ES arm, through st/mesa's line_width of GL's 1, drew it. Line mode,
     * last pixel and the rest stay GL's: the two arms' lines are the same picture then. */
-   render->rast_templ = (struct pipe_rasterizer_state){
-         .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
-         .multisample = samples > 1, .clip_plane_enable = BITFIELD_MASK(clip_planes),
-         .point_size_per_vertex = 1, .point_size = 1.0f, .point_quad_rasterization = 1,
-         .sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT, .line_width = 1.0f };
+   render->rast_templ = metal_rasterizer(device, zs_format != 0, samples, clip_planes);
    render->rast = device->pipe->create_rasterizer_state(device->pipe, &render->rast_templ);
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
@@ -10773,7 +10832,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
            ? check_bindings_lean(device, 0, &render->finfo, render->frag_slots, &draw->fragment,
                                  draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname,
                                  why, why_size)
-           : check_bindings(&render->finfo, render->frag_slots, &draw->fragment,
+           : check_bindings(device, &render->finfo, render->frag_slots, &draw->fragment,
                             draw->fragment_buffer_table, draw->fragment_buffer_table_count, fname, why,
                             why_size)) != 0)
       return -1;
@@ -10784,7 +10843,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
               ? check_bindings_lean(device, 1, &render->vinfo, render->vert_slots, &draw->vertex,
                                     draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                                     why, why_size)
-              : check_bindings(&render->vinfo, render->vert_slots, &draw->vertex,
+              : check_bindings(device, &render->vinfo, render->vert_slots, &draw->vertex,
                                draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname, why,
                                why_size)) != 0)
          return -1;
@@ -12528,8 +12587,7 @@ rwa_texture_swizzle(struct rwa_texture *texture, const unsigned char swizzle[4],
    if (texture->view) {
       if (kept_holds(texture->device, texture->view, NULL))
          kept_drop(texture->device);   /* (the K40's, 11-16: rwa_device.kept) */
-      texture->device->pipe->sampler_view_destroy(texture->device->pipe, texture->view);
-      texture->view = NULL;
+      view_let_go(texture);
    }
    return 0;
 }
