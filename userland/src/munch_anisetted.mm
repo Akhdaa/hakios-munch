@@ -1625,6 +1625,12 @@ struct AnisetteState {
 	rw_ani_backoff_t sap_backoff = { 0u, 0LL };
 	uint64_t sap_hits = 0ULL;
 	long sap_last_http = 0L;
+	/* Apple Configurator session (in memory only; cleared by /v1/configurator/erase). */
+	std::string cfg_dsid;
+	std::string cfg_password_token;
+	std::string cfg_pod;
+	std::string cfg_storefront;
+	uint64_t cfg_hits = 0ULL;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string identity_path(void) const { return state_dir + "/identity.json"; }
@@ -2210,6 +2216,329 @@ struct AnisetteState {
 			fprintf(stderr, "[redwood_anisetted] store provision exception: %s\n", e.what());
 			return false;
 		}
+	}
+
+	static std::string cfg_scalar_str(id obj) {
+		if ([obj isKindOfClass:[NSString class]]) return [(NSString *)obj UTF8String] ?: "";
+		if ([obj isKindOfClass:[NSNumber class]]) return [[(NSNumber *)obj stringValue] UTF8String] ?: "";
+		return "";
+	}
+
+	static std::string cfg_norm_sf(const std::string &sf) {
+		std::string s = sf.empty() ? "143441-1,29" : sf;
+		if (s.size() > 3 && s.compare(s.size() - 3, 3, ",13") == 0) {
+			s.replace(s.size() - 3, 3, ",29");
+		}
+		return s;
+	}
+
+	static std::string cfg_pod_from_host(const std::string &host) {
+		if (host.empty()) return "";
+		if (host.rfind("p", 0) == 0) {
+			size_t dash = host.find('-');
+			if (dash != std::string::npos && dash > 1) {
+				std::string cand = host.substr(1, dash - 1);
+				bool all_digits = true;
+				for (char ch : cand) if (ch < '0' || ch > '9') { all_digits = false; break; }
+				if (all_digits) return cand;
+			}
+		}
+		return "";
+	}
+
+	std::string build_configurator_status_json(void) {
+		pthread_mutex_lock(&mu);
+		bool auth = !cfg_dsid.empty() && !cfg_password_token.empty();
+		uint64_t hits = cfg_hits;
+		pthread_mutex_unlock(&mu);
+		char buf[128];
+		int n = snprintf(buf, sizeof(buf), "{\"ok\":true,\"authenticated\":%s,\"hits\":%llu}",
+		    auth ? "true" : "false", (unsigned long long)hits);
+		return (n > 0) ? std::string(buf, (size_t)n) : "{}";
+	}
+
+	void erase_configurator_session(void) {
+		pthread_mutex_lock(&mu);
+		cfg_dsid.clear();
+		cfg_password_token.clear();
+		cfg_pod.clear();
+		cfg_storefront.clear();
+		pthread_mutex_unlock(&mu);
+	}
+
+	int configurator_auth_json(const std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json = "{\"ok\":false,\"error\":\"invalid_request\"}";
+		if (req_body.empty()) return 400;
+		NSData *raw = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+		id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+		if (![parsed isKindOfClass:[NSDictionary class]]) return 400;
+		NSDictionary *j = (NSDictionary *)parsed;
+		NSString *email = [j[@"email"] isKindOfClass:[NSString class]] ? j[@"email"] : nil;
+		NSString *pass = [j[@"password"] isKindOfClass:[NSString class]] ? j[@"password"] : nil;
+		NSString *code = [j[@"code"] isKindOfClass:[NSString class]] ? j[@"code"] : @"";
+		if (!email.length || !pass.length) {
+			out_json = "{\"ok\":false,\"error\":\"missing_credentials\"}";
+			return 400;
+		}
+		pthread_mutex_lock(&mu);
+		ensure_identity_locked();
+		std::string guid = store_guid;
+		pthread_mutex_unlock(&mu);
+
+		NSDictionary *payload = @{
+			@"attempt": code.length ? @"2" : @"1",
+			@"appleId": email,
+			@"password": code.length ? [pass stringByAppendingString:code] : pass,
+			@"rmp": @"0",
+			@"createSession": @YES,
+			@"credentialSource": @0,
+			@"deviceOffersCheck": @"true",
+			@"isSilentAuthentication": @NO,
+			@"passwordSettings": @{ @"free": @"always", @"paid": @"always" },
+			@"why": @"signIn",
+			@"guid": rw_safe_nsstr(guid.c_str(), @""),
+		};
+		NSData *plistBody = [NSPropertyListSerialization dataWithPropertyList:payload
+		    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+		if (!plistBody.length) {
+			out_json = "{\"ok\":false,\"error\":\"encode_failed\"}";
+			return 500;
+		}
+		std::vector<uint8_t> sigBytes;
+		std::vector<uint8_t> bodyVec((const uint8_t *)plistBody.bytes, (const uint8_t *)plistBody.bytes + plistBody.length);
+		if (!mescal_sign(bodyVec, sigBytes)) {
+			out_json = "{\"ok\":false,\"error\":\"sap_unavailable\"}";
+			return 503;
+		}
+		NSString *sigB64 = [[NSData dataWithBytes:sigBytes.data() length:sigBytes.size()] base64EncodedStringWithOptions:0];
+		std::string amdJson = build_store_headers_json(false);
+		NSDictionary *amdDict = nil;
+		if (!amdJson.empty()) {
+			NSData *ad = [NSData dataWithBytes:amdJson.data() length:amdJson.size()];
+			id ao = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
+			if ([ao isKindOfClass:[NSDictionary class]]) amdDict = (NSDictionary *)ao;
+		}
+		NSMutableDictionary *hdrs = [@{
+			@"User-Agent": @"Configurator/2.15 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5",
+			@"Content-Type": @"application/x-apple-plist",
+			@"Accept-Language": @"en",
+			@"X-Apple-Client-Application": @"Software",
+			@"X-Apple-ActionSignature": sigB64 ?: @"",
+		} mutableCopy];
+		for (NSString *k in @[ @"X-Apple-AMD", @"X-Apple-AMD-M", @"X-Apple-AMD-RINFO" ]) {
+			if ([amdDict[k] isKindOfClass:[NSString class]] && [amdDict[k] length]) hdrs[k] = amdDict[k];
+		}
+		long st = 0;
+		NSData *resp = https_apple_ipv4(@"POST", @"https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate/",
+		    hdrs, plistBody, &st);
+		if (st != 200 || !resp.length) {
+			char eb[96];
+			snprintf(eb, sizeof(eb), "{\"ok\":false,\"error\":\"http_%ld\"}", st);
+			out_json = eb;
+			return 502;
+		}
+		id docObj = [NSPropertyListSerialization propertyListWithData:resp options:0 format:NULL error:nil];
+		if (![docObj isKindOfClass:[NSDictionary class]]) {
+			out_json = "{\"ok\":false,\"error\":\"invalid_plist\"}";
+			return 502;
+		}
+		NSDictionary *doc = (NSDictionary *)docObj;
+		std::string dsid = cfg_scalar_str(doc[@"dsPersonId"]);
+		std::string tok = cfg_scalar_str(doc[@"passwordToken"]);
+		std::string ft = cfg_scalar_str(doc[@"failureType"]);
+		if (!ft.empty() || dsid.empty() || tok.empty()) {
+			char eb[128];
+			snprintf(eb, sizeof(eb), "{\"ok\":false,\"error\":\"failure_%s\"}", ft.empty() ? "missing_token" : ft.c_str());
+			out_json = eb;
+			return 401;
+		}
+		std::string sf = cfg_norm_sf(cfg_scalar_str(doc[@"storeFront"]));
+		pthread_mutex_lock(&mu);
+		cfg_dsid = dsid;
+		cfg_password_token = tok;
+		cfg_storefront = sf;
+		pthread_mutex_unlock(&mu);
+		out_json = "{\"ok\":true}";
+		return 200;
+	}
+
+	int configurator_acquire_plist(const std::vector<uint8_t> &req_body, std::vector<uint8_t> &plist_out, std::string &err_json) {
+		plist_out.clear();
+		err_json = "{\"ok\":false,\"error\":\"invalid_request\"}";
+		if (req_body.empty()) return 400;
+		NSData *raw = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+		id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+		if (![parsed isKindOfClass:[NSDictionary class]]) return 400;
+		NSDictionary *j = (NSDictionary *)parsed;
+		uint64_t itemId = strtoull(cfg_scalar_str(j[@"item_id"]).c_str(), NULL, 10);
+		if (itemId == 0ULL) {
+			err_json = "{\"ok\":false,\"error\":\"missing_item_id\"}";
+			return 400;
+		}
+		std::string reqDsid = cfg_scalar_str(j[@"dsid"]);
+		std::string reqTok = cfg_scalar_str(j[@"x_token"]);
+		std::string reqPod = cfg_pod_from_host(cfg_scalar_str(j[@"pod"]));
+		std::string reqSf = cfg_norm_sf(cfg_scalar_str(j[@"storefront"]));
+		std::string reqCookie = cfg_scalar_str(j[@"cookie"]);
+		bool autoPurchase = ![j[@"auto_purchase"] isKindOfClass:[NSNumber class]] || [j[@"auto_purchase"] boolValue];
+
+		pthread_mutex_lock(&mu);
+		ensure_identity_locked();
+		std::string guid = store_guid;
+		std::string sDsid = cfg_dsid;
+		std::string sTok = cfg_password_token;
+		std::string sPod = cfg_pod;
+		std::string sSf = cfg_storefront;
+		pthread_mutex_unlock(&mu);
+
+		std::vector<uint8_t> hw6(6u);
+		if (!hex_to_bytes(guid.c_str(), hw6.data(), 6u)) {
+			err_json = "{\"ok\":false,\"error\":\"invalid_guid\"}";
+			return 500;
+		}
+		std::string effDsid = !sDsid.empty() ? sDsid : reqDsid;
+		std::string effTok = !sTok.empty() ? sTok : reqTok;
+		std::string effPod = !sPod.empty() ? sPod : reqPod;
+		std::string effSf = cfg_norm_sf(!sSf.empty() ? sSf : reqSf);
+		if (effDsid.empty() || effTok.empty()) {
+			err_json = "{\"ok\":false,\"error\":\"no_credentials\"}";
+			return 401;
+		}
+		uint64_t dsidNum = strtoull(effDsid.c_str(), NULL, 10);
+		if (dsidNum == 0ULL) {
+			err_json = "{\"ok\":false,\"error\":\"invalid_dsid\"}";
+			return 400;
+		}
+		std::string kbsyncB64;
+		try {
+			auto kb = apple_auth::generate_kbsync(dsidNum, apple_auth::ByteView(hw6.data(), hw6.size()));
+			kbsyncB64 = apple_auth::base64(kb);
+		} catch (const std::exception &) {
+			err_json = "{\"ok\":false,\"error\":\"kbsync_failed\"}";
+			return 500;
+		}
+		std::string amdJson = build_store_headers_json(false);
+		NSDictionary *amdDict = nil;
+		if (!amdJson.empty()) {
+			NSData *ad = [NSData dataWithBytes:amdJson.data() length:amdJson.size()];
+			id ao = [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil];
+			if ([ao isKindOfClass:[NSDictionary class]]) amdDict = (NSDictionary *)ao;
+		}
+		uint8_t serial9[9] = { 0x54, 0xc8, 0xb0, 0xa9, 0x88, hw6[2], hw6[3], hw6[4], hw6[5] };
+		NSString *serialB64 = [[NSData dataWithBytes:serial9 length:sizeof(serial9)] base64EncodedStringWithOptions:0];
+		NSString *host = effPod.empty()
+		    ? @"buy.itunes.apple.com"
+		    : [NSString stringWithFormat:@"p%s-buy.itunes.apple.com", effPod.c_str()];
+
+		auto make_hdrs = [&](NSString *ctype) -> NSMutableDictionary * {
+			NSMutableDictionary *h = [@{
+				@"User-Agent": @"Configurator/2.15 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5",
+				@"Content-Type": ctype,
+				@"Accept": @"*/*",
+				@"Accept-Language": @"en",
+				@"X-Apple-Client-Application": @"Software",
+				@"X-Dsid": rw_safe_nsstr(effDsid.c_str(), @""),
+				@"iCloud-DSID": rw_safe_nsstr(effDsid.c_str(), @""),
+				@"X-Apple-Store-Front": rw_safe_nsstr(effSf.c_str(), @""),
+				@"X-Token": rw_safe_nsstr(effTok.c_str(), @""),
+			} mutableCopy];
+			if (!reqCookie.empty()) h[@"Cookie"] = rw_safe_nsstr(reqCookie.c_str(), @"");
+			for (NSString *k in @[ @"X-Apple-AMD", @"X-Apple-AMD-M", @"X-Apple-AMD-RINFO" ]) {
+				if ([amdDict[k] isKindOfClass:[NSString class]] && [amdDict[k] length]) h[k] = amdDict[k];
+			}
+			return h;
+		};
+
+		auto try_songlist = [&](NSData *resp, long st, std::string &failOut) -> bool {
+			failOut.clear();
+			if (st != 200 || !resp.length) return false;
+			id docObj = [NSPropertyListSerialization propertyListWithData:resp options:0 format:NULL error:nil];
+			if (![docObj isKindOfClass:[NSDictionary class]]) return false;
+			NSDictionary *doc = (NSDictionary *)docObj;
+			failOut = cfg_scalar_str(doc[@"failureType"]);
+			if (!failOut.empty()) return false;
+			NSArray *songs = [doc[@"songList"] isKindOfClass:[NSArray class]] ? doc[@"songList"] : nil;
+			if (!songs.count || ![songs[0] isKindOfClass:[NSDictionary class]]) return false;
+			NSMutableDictionary *norm = [doc mutableCopy];
+			norm[@"status"] = @0;
+			norm[@"jingleDocType"] = @"purchaseSuccess";
+			if (!norm[@"dsPersonId"]) norm[@"dsPersonId"] = rw_safe_nsstr(effDsid.c_str(), @"");
+			[norm removeObjectForKey:@"failureType"];
+			[norm removeObjectForKey:@"dialog"];
+			NSData *enc = [NSPropertyListSerialization dataWithPropertyList:norm
+			    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+			if (!enc.length) return false;
+			plist_out.assign((const uint8_t *)enc.bytes, (const uint8_t *)enc.bytes + enc.length);
+			pthread_mutex_lock(&mu);
+			++cfg_hits;
+			pthread_mutex_unlock(&mu);
+			return true;
+		};
+
+		std::string failCode;
+		NSString *entUrl = [NSString stringWithFormat:@"https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=%s", guid.c_str()];
+		NSDictionary *entPayload = @{
+			@"creditDisplay": @"",
+			@"guid": rw_safe_nsstr(guid.c_str(), @""),
+			@"kbsync": rw_safe_nsstr(kbsyncB64.c_str(), @""),
+			@"salableAdamId": [NSString stringWithFormat:@"%llu", (unsigned long long)itemId],
+			@"serialNumber": serialB64,
+		};
+		NSData *entBody = [NSPropertyListSerialization dataWithPropertyList:entPayload
+		    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+		long st = 0;
+		NSData *resp = https_apple_ipv4(@"POST", entUrl, make_hdrs(@"application/x-apple-plist"), entBody, &st);
+		if (try_songlist(resp, st, failCode)) return 200;
+
+		if (failCode == "9610" && autoPurchase) {
+			static const char *const kPricings[2] = { "STDQ", "GAME" };
+			NSString *buyUrl = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/buyProduct", host];
+			for (int pi = 0; pi < 2; pi++) {
+				NSDictionary *bp = @{
+					@"appExtVrsId": @"0",
+					@"buyWithoutAuthorization": @"true",
+					@"clientCorrelationKey": [[NSUUID UUID] UUIDString],
+					@"guid": rw_safe_nsstr(guid.c_str(), @""),
+					@"hasAskedToFulfillPreorder": @"true",
+					@"hasBeenAuthedForBuy": @YES,
+					@"hasDoneAgeCheck": @"true",
+					@"needDiv": @"0",
+					@"origPage": [NSString stringWithFormat:@"Software-%llu", (unsigned long long)itemId],
+					@"origPageLocation": @"Buy",
+					@"price": @"0",
+					@"pricingParameters": [NSString stringWithUTF8String:kPricings[pi]],
+					@"productType": @"C",
+					@"salableAdamId": @(itemId),
+				};
+				NSData *bbody = [NSPropertyListSerialization dataWithPropertyList:bp
+				    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+				long bst = 0;
+				NSData *bresp = https_apple_ipv4(@"POST", buyUrl, make_hdrs(@"application/x-apple-plist"), bbody, &bst);
+				std::string bfail;
+				if (try_songlist(bresp, bst, bfail)) return 200;
+				if (bfail == "2059" && pi == 0) continue;
+				break;
+			}
+			resp = https_apple_ipv4(@"POST", entUrl, make_hdrs(@"application/x-apple-plist"), entBody, &st);
+			if (try_songlist(resp, st, failCode)) return 200;
+		}
+		/* Fallback: volumeStoreDownloadProduct */
+		NSString *vsUrl = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=%s", host, guid.c_str()];
+		NSDictionary *vsPayload = @{
+			@"creditDisplay": @"",
+			@"guid": rw_safe_nsstr(guid.c_str(), @""),
+			@"salableAdamId": @(itemId),
+			@"serialNumber": @"0",
+		};
+		NSData *vsBody = [NSPropertyListSerialization dataWithPropertyList:vsPayload
+		    format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+		resp = https_apple_ipv4(@"POST", vsUrl, make_hdrs(@"application/x-apple-plist"), vsBody, &st);
+		if (try_songlist(resp, st, failCode)) return 200;
+
+		char eb[128];
+		snprintf(eb, sizeof(eb), "{\"ok\":false,\"error\":\"acquire_miss_%s\"}", failCode.empty() ? "none" : failCode.c_str());
+		err_json = eb;
+		return 502;
 	}
 
 	std::string build_store_headers_json(bool force_reprovision) {
@@ -3819,6 +4148,50 @@ handle_client(int cfd)
 		if (path_is_endpoint(path, "/store/erase")) {
 			g_state.erase_store_profile();
 			send_http_json(cfd, 200, "OK", "{\"status\":\"erased\"}");
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/status")) {
+			send_http_json(cfd, 200, "OK", g_state.build_configurator_status_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/erase")) {
+			g_state.erase_configurator_session();
+			send_http_json(cfd, 200, "OK", "{\"ok\":true,\"erased\":true}");
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/auth")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			struct timeval stv = { 30, 0 };
+			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+			std::string body;
+			int st = g_state.configurator_auth_json(req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/acquire")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			struct timeval stv = { 35, 0 };
+			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+			std::vector<uint8_t> plist;
+			std::string err_json;
+			int st = g_state.configurator_acquire_plist(req_body, plist, err_json);
+			if (st == 200 && !plist.empty()) {
+				send_http_binary(cfd, 200, "OK", plist.data(), plist.size());
+			} else {
+				send_http_json(cfd, st, http_reason(st), err_json);
+			}
 			close(cfd);
 			return;
 		}
