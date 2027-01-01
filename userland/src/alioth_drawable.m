@@ -364,7 +364,9 @@ rwd_plane_format_bytes(unsigned metal)
 	switch (metal) {
 	case 1:  case 10: case 11: case 12: case 13: return 1;   /* A8, R8 (sRGB), R8 snorm/uint */
 	case 20: case 22: case 23: case 30: case 31: case 32: case 33: return 2;   /* R16, RG8 (sRGB, snorm, uint) */
-	case 60: case 62: case 63: return 4;   /* RG16 */
+	case 53: case 54: case 55: case 60: case 62: case 63: return 4;   /* R32 uint/sint/float, RG16 */
+	case 103: case 104: case 105: return 8;   /* RG32 uint/sint/float */
+	case 123: case 124: case 125: return 16;  /* RGBA32 uint/sint/float */
 	default: return 0;
 	}
 }
@@ -460,7 +462,13 @@ static const struct rwd_format rwd_formats[] = {
 	{  81, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB" },
 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
 	{  94, 'l10r', 4, 1, "a ten-bit RGB format" },
+	{  53, 'L032', 4, 0, "MTLPixelFormatR32Uint" },
+	{  54, 'L032', 4, 0, "MTLPixelFormatR32Sint" },
+	{  55, 'L00f', 4, 0, "MTLPixelFormatR32Float" },
 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
+	{ 123, 'RGfA', 16, 0, "MTLPixelFormatRGBA32Uint" },
+	{ 124, 'RGfA', 16, 0, "MTLPixelFormatRGBA32Sint" },
+	{ 125, 'RGfA', 16, 0, "MTLPixelFormatRGBA32Float" },
 	{ 550, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 551, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 552, 'w40a', 4, 1, "a ten-bit XR format" },
@@ -801,23 +809,34 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	}
 	if (planar) {
 		unsigned bpp = rwd_plane_format_bytes(want->pixel_format);
+		int packed_alias = (bpp > 1 && pl.element_bytes == 1);
 
-		if (bpp == 0 || bpp != pl.element_bytes) {
+		if (bpp == 0 || (bpp != pl.element_bytes && !packed_alias)) {
 			rwd_say(why, why_size, "plane %lu of surface %u has elements of %u bytes, and Metal format %u is %s",
 			    plane, id, pl.element_bytes, want->pixel_format, bpp == 0 ? "not one a plane is read as here" :
 			    "another size");
 			return NULL;
 		}
-		/* (12-09, W9) no LARGER than the plane; a smaller texture lies over its top-left corner (rwd_padded_note) */
-		if (want->width > pl.width || want->height > pl.height) {
-			rwd_say(why, why_size, "plane %lu of surface %u is %ux%u and the descriptor asks for %ux%u, which is "
-			    "larger", plane, id, pl.width, pl.height, want->width, want->height);
-			return NULL;
+		/* (12-09, W9) no LARGER than the plane; a smaller texture lies over its top-left corner (rwd_padded_note).
+		 * For packed byte-aliasing (e.g. R32Uint over a 1-byte plane), check byte width against row_bytes. */
+		if (packed_alias) {
+			if ((uint64_t)want->width * bpp > pl.row_bytes || want->height > pl.height) {
+				rwd_say(why, why_size, "plane %lu of surface %u (%ux%u, %u bytes/row) is too small for %ux%u of %u-byte elements",
+				    plane, id, pl.width, pl.height, pl.row_bytes, want->width, want->height, bpp);
+				return NULL;
+			}
+		} else {
+			if (want->width > pl.width || want->height > pl.height) {
+				rwd_say(why, why_size, "plane %lu of surface %u is %ux%u and the descriptor asks for %ux%u, which is "
+				    "larger", plane, id, pl.width, pl.height, want->width, want->height);
+				return NULL;
+			}
+			rwd_padded_note(id, pl.width, pl.height, want);
 		}
-		rwd_padded_note(id, pl.width, pl.height, want);
-		if (pl.row_bytes % 64 != 0 || pl.row_bytes < pl.width * bpp) {
-			rwd_say(why, why_size, "plane %lu of surface %u has rows of %u bytes: freedreno takes multiples of 64 "
-			    "holding %u", plane, id, pl.row_bytes, pl.width * bpp);
+		const unsigned align = bpp * 16 > 64 ? bpp * 16 : 64;
+		if (pl.row_bytes % align != 0 || pl.row_bytes < (packed_alias ? want->width : pl.width) * bpp) {
+			rwd_say(why, why_size, "plane %lu of surface %u has rows of %u bytes: freedreno takes multiples of %u "
+			    "holding %u", plane, id, pl.row_bytes, align, (packed_alias ? want->width : pl.width) * bpp);
 			return NULL;
 		}
 		connection = rwd_shared_connection();
