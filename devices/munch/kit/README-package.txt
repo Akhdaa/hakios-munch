@@ -25,6 +25,8 @@ start.bat's menu, optional entries:
   4-7  DSU status, install (system image only), update, remove: needs Magisk root and the phone in Android.
        The DSU is Android's own "Dynamic System" files in /data; no partition is changed. See DSU.md.
   8    get-log, 9 settings (below). The same tools are also there as separate .bat files.
+  10   install-ipa.bat: send .ipa file(s) to running iOS over USB or Wi-Fi (file picker,
+       drag-and-drop path, or from apps\).
 
 Settings: settings.bat opens settings.txt, boot arguments start.bat adds at every start (lang=zh-Hans, ...);
 a key there replaces the package's own value. Storage and passcode modes are not taken from it.
