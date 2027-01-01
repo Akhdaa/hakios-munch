@@ -99,6 +99,14 @@ if (!$Phone -and !$found) {
         }
     }
     if (!$found) {
+        $arpHosts = @(Get-LocalArpNeighbors $subnets)
+        if ($arpHosts.Count) {
+            Write-Host "Checking $($arpHosts.Count) active LAN neighbors..."
+            $clock.Restart()
+            $found = Find-AppsPhone $arpHosts $token $clock 2000
+        }
+    }
+    if (!$found) {
         $allHosts = [Collections.Generic.List[string]]::new()
         foreach ($subnet in $subnets) {
             $p = $subnet.Prefix
@@ -106,7 +114,10 @@ if (!$Phone -and !$found) {
             $subHosts = @(1..254 | ForEach-Object { "$p$_" } | Where-Object { $_ -ne $subnet.IP })
             foreach ($h in $subHosts) { $allHosts.Add($h) }
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            $found = Find-AppsPhone $subHosts $token $clock 5000
+            for ($i = 0; $i -lt $subHosts.Count -and !$found -and $clock.ElapsedMilliseconds -lt 6000; $i += 32) {
+                $end = [Math]::Min($subHosts.Count - 1, $i + 31)
+                $found = Find-AppsPhone $subHosts[$i..$end] $token $clock 6000
+            }
             if ($found) { break }
         }
         $hosts = @($allHosts)

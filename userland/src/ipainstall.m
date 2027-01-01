@@ -1757,11 +1757,9 @@ push_session(int fd)
 				send_text(fd, "DONE 0\n");
 			}
 		} else if (strncmp(line, "LOGS", 4) == 0 && (line[4] == 0 || line[4] == ' ')) {
-			/* "LOGS [N]": the newest N boots' console logs (default 2), as SAVE sends a state (alioth 6753306) */
+			/* "LOGS [N]": run without work_lock so log fetches never block behind IPA downloads. */
 			unsigned boots = line[4] == ' ' ? (unsigned)strtoul(line + 5, NULL, 10) : 2;
-			BOOL ok = said_to(fd, ^BOOL {
-				return save_logs(tmp, boots);
-			});
+			BOOL ok = save_logs(tmp, boots);
 
 			if (ok) {
 				unsigned long long size = [NSFileManager.defaultManager attributesOfItemAtPath:tmp error:NULL].fileSize;
@@ -1773,6 +1771,7 @@ push_session(int fd)
 					return;
 				}
 			} else {
+				unlink(tmp.fileSystemRepresentation);
 				send_text(fd, "DONE 0\n");
 			}
 		} else {
@@ -1951,6 +1950,21 @@ announce_for_computer(__unused void *arg)
 	return NULL;
 }
 
+static volatile int32_t active_push_workers;
+
+static void *
+push_session_worker(void *arg)
+{
+	int c = (int)(intptr_t)arg;
+
+	@autoreleasepool {
+		push_session(c);
+	}
+	close(c);
+	__sync_sub_and_fetch(&active_push_workers, 1);
+	return NULL;
+}
+
 static void *
 listen_for_computer(__unused void *arg)
 {
@@ -1960,7 +1974,7 @@ listen_for_computer(__unused void *arg)
 	};
 
 	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 4) != 0) {
+	if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 8) != 0) {
 		printf("ipainstall: port %d: %s\n", APPS_PORT, strerror(errno));
 		return NULL;
 	}
@@ -1969,16 +1983,27 @@ listen_for_computer(__unused void *arg)
 	for (;;) {
 		int c = accept(s, NULL, NULL);
 		struct timeval patience = { .tv_sec = 60 };
+		pthread_t tid;
+		pthread_attr_t attr;
 
 		if (c < 0) {
 			continue;
 		}
+		if (__sync_add_and_fetch(&active_push_workers, 1) > 8) {
+			__sync_sub_and_fetch(&active_push_workers, 1);
+			send_text(c, "BUSY\n");
+			close(c);
+			continue;
+		}
 		setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
 		setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-		@autoreleasepool {
-			push_session(c);
+		pthread_attr_init(&attr);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&tid, &attr, push_session_worker, (void *)(intptr_t)c) != 0) {
+			close(c);
+			__sync_sub_and_fetch(&active_push_workers, 1);
 		}
-		close(c);
+		pthread_attr_destroy(&attr);
 	}
 	return NULL;
 }
