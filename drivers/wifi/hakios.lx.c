@@ -36,6 +36,7 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 extern kern_return_t thread_terminate(thread_t thread);
 extern void thread_set_thread_name(thread_t thread, const char *name);
+extern void hakios_apple80211_ap_link(bool up);
 
 #define say hakios_wifi_say
 
@@ -274,6 +275,7 @@ struct lx_frame {
 };
 
 static bool lx_link_attached;
+static bool lx_ap_link_up;
 static LCK_MTX_DECLARE(lx_queue_lock, &lx_lock_group);
 static struct lx_frame *lx_queue;
 static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
@@ -387,6 +389,32 @@ lx_os_net_input(const unsigned char *frame, unsigned long length)
 	if (lx_link_attached && length <= HAKIOS_NET_FRAME_MAX) {
 		hakios_net_input(frame, length);
 	}
+}
+
+void
+lx_os_ap_link(int up)
+{
+	bool now = up != 0;
+
+	if (now != lx_ap_link_up) {
+		lx_ap_link_up = now;
+		hakios_apple80211_ap_link(now);
+	}
+	hakios_net_ap_set_up(now);
+}
+
+void
+lx_os_ap_input(const unsigned char *frame, unsigned long length)
+{
+	if (length <= HAKIOS_NET_FRAME_MAX) {
+		hakios_net_ap_input(frame, length);
+	}
+}
+
+int
+lx_os_ap_address(unsigned char *address)
+{
+	return hakios_net_ap_address(address) ? 1 : 0;
 }
 
 /* ---- the radio's interrupts ------------------------------------------------------------------------------- */
@@ -601,6 +629,12 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 	return ENXIO;
 }
 
+__attribute__((weak)) int
+lx_ap_transmit(__unused const unsigned char *frame, __unused unsigned long length)
+{
+	return ENXIO;
+}
+
 __attribute__((weak)) void
 lx_bus_kick(void)
 {
@@ -628,4 +662,10 @@ int
 hakios_lx_prepare(void)
 {
 	return lx_prepare();
+}
+
+int
+hakios_lx_ap_transmit(const unsigned char *frame, unsigned long length)
+{
+	return lx_ap_transmit(frame, length);
 }

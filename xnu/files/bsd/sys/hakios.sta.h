@@ -84,6 +84,20 @@ struct hakios_sta_channel {
  * may take as long as the thing takes: scan() returns when the scan is over, join() when frames
  * can pass or it is known why not. Each gives 0 or an errno.
  */
+/*
+ * The radio as an access point (the hotspot): a network of this name, WPA2 with this passphrase (8 to 63 characters:
+ * never an open one), on this channel; the radio is no station meanwhile.
+ */
+struct hakios_sta_ap {
+	uint8_t  ssid[32];
+	uint8_t  ssid_length;
+	uint8_t  passphrase[64];
+	uint8_t  passphrase_length;
+	uint16_t frequency;                     /* MHz (2412..2472); 0: 2437, channel 6 */
+	uint8_t  pmk[32];                       /* raw WPA2 PSK, when pmk_set (wpa_psk=) instead of a passphrase */
+	bool     pmk_set;
+};
+
 struct hakios_sta_ops {
 	int (*power)(bool on);                  /* off: leave the network, stop the radio; on: start it */
 	int (*scan)(const struct hakios_sta_scan *what);
@@ -92,6 +106,8 @@ struct hakios_sta_ops {
 	int (*leave)(void);
 	void (*state)(struct hakios_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct hakios_sta_channel *channels, unsigned most);      /* what the radio may tune to */
+	int (*ap)(const struct hakios_sta_ap *what);           /* start the access point; NULL: stop it */
+	unsigned (*stations)(uint8_t (*macs)[6], unsigned most); /* the access point's stations, for wifid */
 	uint8_t address[6];
 	/*
 	 * On any thread, while a join of an 802.1X network waits for it (NULL: no 802.1X here): the 802.1X client's key,
@@ -135,6 +151,8 @@ int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
 #define HAKIOS_STA_STANDING_MOST        4
 int      hakios_sta_ask_join_standing_list(const struct hakios_sta_join *list, unsigned count);
 int      hakios_sta_ask_leave(void);
+int      hakios_sta_ask_ap(const struct hakios_sta_ap *what);         /* the hotspot on; NULL: off */
+bool     hakios_sta_ap_running(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
@@ -143,6 +161,7 @@ bool     hakios_sta_heard_next(struct hakios_sta_bss *bss);
 void     hakios_sta_state(struct hakios_sta_state *state);
 unsigned hakios_sta_channels(struct hakios_sta_channel *channels, unsigned most);
 bool     hakios_sta_address(uint8_t *address);
+unsigned hakios_sta_stations(uint8_t (*macs)[6], unsigned most);
 /* an 802.1X client's key for the join under way (ops->session_key): 0, or an errno */
 int      hakios_sta_session_key(const uint8_t *key, unsigned length, const uint8_t *bssid);
 

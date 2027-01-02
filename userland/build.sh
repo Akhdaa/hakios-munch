@@ -188,6 +188,10 @@ DARWIN_JOBS=${JOBS-"
 # (Count a QEMU run log with its duplicate lines removed: run-darwin.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
+# Mobile hotspot: Internet Sharing (misd) runs at boot, pfd brokers PF ioctls to /dev/pfm, and hostapd starts
+# on demand through its Mach service. Their stock plists are named here so --rest keeps RunAtLoad/MachServices
+# and does not drop hostapd with the rest of the wifi jobs.
+DARWIN_JOBS="$DARWIN_JOBS com.apple.MobileInternetSharing com.apple.pfd com.apple.wifi.hostapd"
 # Clock's alarm and timer daemon: named here so its stock plist keeps RunAtLoad and its
 # com.apple.alarm LaunchEvents instead of being reduced to an on-demand job by --rest (REST=1).
 # The Clock notification bundle is kept in system.apfs by sysimage/select-system.py.
@@ -1881,6 +1885,11 @@ PY
 	# where the kernel mounts the Darwin root container off the phone's flash (boot-arg apfs_volume=):
 	# Darwin has no /System/Volumes, and nothing can make a directory in this image once it is built
 	mkdir -p sysroot/System/Volumes/Darwin
+	# misd writes its DHCP/RA configs under /Library/Preferences/SystemConfiguration, absent from the stock rootfs:
+	# point that at the writable data volume, which init creates from var.skel.
+	mkdir -p sysroot/Library/Preferences
+	rm -rf sysroot/Library/Preferences/SystemConfiguration
+	ln -s /private/var/preferences/SystemConfiguration sysroot/Library/Preferences/SystemConfiguration
 	# the applications Darwin installs on its first boot are system applications here (see select-system.py)
 	if [ -d sysroot/private/var/staged_system_apps ]; then
 		mv sysroot/private/var/staged_system_apps/* sysroot/Applications/

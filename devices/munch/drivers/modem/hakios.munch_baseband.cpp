@@ -2332,6 +2332,7 @@ static void bb_pdp_init(void)
       ifnet_set_addrlen(p->ifp, 0);
       ifnet_set_mtu(p->ifp, 1500);
       ifnet_set_flags(p->ifp, IFF_POINTOPOINT | IFF_MULTICAST, 0xffff);
+      ifnet_set_offload(p->ifp, 0);
       error = ifnet_attach(p->ifp, nullptr);
       if (error) { ifnet_release(p->ifp); p->ifp = nullptr; }
     }
@@ -2361,7 +2362,15 @@ static void bb_pdp_update(void)
     IOLockLock(bb_pdp_lock);
     const bool changed = p->families != active[i];
     p->families = active[i];
+    /* CommCenter blocks a PDP at boot until its context is active; an active WDS context makes the bearer usable. */
+    const bool unblocked = active[i] != 0 && p->blocked;
+    if (unblocked) {
+      p->blocked = 0;
+    }
     IOLockUnlock(bb_pdp_lock);
+    if (unblocked) {
+      BB_LOG("pdp: pdp_ip%u traffic allowed (active context)\n", i);
+    }
     if (changed) {
       ifnet_set_flags(p->ifp, active[i] ? IFF_RUNNING : 0, IFF_RUNNING);
       BB_LOG("pdp: pdp_ip%u active families %u (1 IPv4, 2 IPv6)\n", i, active[i]);
@@ -2402,6 +2411,7 @@ extern "C" int munch_alt_bb_data_input(uint32_t mux, const uint8_t *ip, uint32_t
   if (mbuf_copyback(m, 0, n, ip, MBUF_DONTWAIT)) { mbuf_freem(m); return 0; }
   mbuf_pkthdr_setrcvif(m, p->ifp);
   mbuf_pkthdr_setheader(m, nullptr);
+  mbuf_clear_csum_performed(m);
   struct ifnet_stat_increment_param inc = {};
   inc.packets_in = 1;
   inc.bytes_in = n;

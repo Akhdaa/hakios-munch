@@ -48,11 +48,15 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/vnode.h>
+#include <sys/vnode_internal.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.sta.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
+
+/* The live loader log, not only the kernel's message buffer, carries these. */
+#define printf hakios_wifi_tell
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
 #define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
@@ -261,8 +265,9 @@ _Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct 
     "a scan's result as Darwin userland 16.5 has it");
 
 /* Apple80211's events (APPLE80211_M_...) */
-enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-       EVENT_SCAN_DONE = 10, EVENT_RSSI_CHANGED = 39 };
+enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_MODE_CHANGED = 8,
+       EVENT_ASSOC_DONE = 9, EVENT_SCAN_DONE = 10, EVENT_STA_ARRIVE = 12, EVENT_STA_LEAVE = 13, EVENT_HOST_AP_STARTED = 30,
+       EVENT_RSSI_CHANGED = 39, EVENT_RESET_INTERFACE = 49 };
 
 /*
  * How well the network joined is heard, as a driver tells it from time to time: event 39,
@@ -292,6 +297,7 @@ _Static_assert(sizeof(struct apple80211_rssi_changed) == 0xb4 && offsetof(struct
 #define RSSI_EVERY_SECONDS      5
 
 static const char interface_name[16] = "en0";   /* (drivers/net/hakios.net.c makes one interface, and that is its name) */
+static const char ap_interface_name[16] = "ap1";
 
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
@@ -302,6 +308,14 @@ static bool join_pending;
 static bool assoc_told;                         /* event 9 has been posted for the 802.1X join under way (on association) */
 static uint8_t country[3];                      /* wifi_answers=1: the country code wifid set last (not told to the radio) */
 static bool country_set;
+static bool ap_active;                          /* SoftAP virtual interface ap1 state (ioctls 25/26/48/94/95) */
+static int32_t host_ap_mode;
+static int32_t ap_mode;
+static uint8_t ap_ie_list[1024];
+static uint32_t ap_ie_len;
+static uint8_t ap_ssid[32];
+static uint8_t ap_ssid_length;
+static uint16_t ap_frequency = 2437;
 
 /*
  * wifi_answers=1  Take wifid's optional requests on Munch by default; 0 refuses them.
@@ -394,12 +408,183 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	return error;
 }
 
+/* ---- the access point's configuration, from /var/run/hostapd.conf --------------------------------------- */
+
+static uint8_t
+hex_nibble(uint8_t c)
+{
+	return c >= '0' && c <= '9' ? (uint8_t)(c - '0') : c >= 'a' && c <= 'f' ? (uint8_t)(c - 'a' + 10) :
+	    c >= 'A' && c <= 'F' ? (uint8_t)(c - 'A' + 10) : 0xff;
+}
+
+/* Read /var/run/hostapd.conf into `what` (`path` is filled for errors). True when there is a usable configuration to ask for. */
+static bool
+ap_read_config(struct hakios_sta_ap *what, const uint8_t *ssid, uint8_t ssid_length, uint16_t frequency, char *path)
+{
+	vfs_context_t context = vfs_context_kernel();
+	vnode_t vnode = NULLVP;
+	struct vnode_attr attributes;
+	uint8_t *data = NULL;
+	char *line, *end;
+	char hw_mode = 'g';
+	unsigned channel_number = 0;
+	int left = 0;
+
+	memset_s(what, sizeof(*what), 0, sizeof(*what));
+	if (ssid != NULL && ssid_length != 0 && ssid_length <= sizeof(what->ssid)) {
+		memcpy(what->ssid, ssid, ssid_length);
+		what->ssid_length = ssid_length;
+	}
+	what->frequency = frequency != 0 ? frequency : 2437;
+	if (rootvnode == NULLVP) {
+		printf("apple80211: %s: no root vnode\n", path);
+	} else if (vnode_lookup(path, 0, &vnode, context) != 0) {
+		printf("apple80211: %s: vnode_lookup failed\n", path);
+	} else {
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_getattr(vnode, &attributes, context) != 0) {
+			printf("apple80211: %s: vnode_getattr failed\n", path);
+		} else if (attributes.va_data_size == 0 || attributes.va_data_size > 16384) {
+			printf("apple80211: %s: size %llu unusable\n", path, (unsigned long long)attributes.va_data_size);
+		} else if ((data = kalloc_data(attributes.va_data_size + 1, Z_WAITOK)) == NULL) {
+			printf("apple80211: %s: no memory for %llu bytes\n", path, (unsigned long long)attributes.va_data_size);
+		} else {
+			int error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+			    vfs_context_ucred(context), &left, vfs_context_proc(context));
+
+			data[attributes.va_data_size] = 0;
+			if (error != 0 || left != 0) {
+				printf("apple80211: %s: read failed error %d left %d\n", path, error, left);
+			} else {
+				line = (char *)data;
+				end = line + attributes.va_data_size;
+				while (line < end) {
+					char *newline = memchr(line, '\n', (size_t)(end - line));
+					char *line_end = newline != NULL ? newline : end;
+					char *equals = memchr(line, '=', (size_t)(line_end - line));
+
+					if (line[0] != '#' && equals != NULL) {
+						char *value = equals + 1;
+						size_t key_length = (size_t)(equals - line), value_length = (size_t)(line_end - value);
+
+						while (value_length != 0 && value[value_length - 1] == '\r') {
+							value_length--;
+						}
+						if (key_length == 4 && memcmp(line, "ssid", 4) == 0 && value_length > 0 &&
+						    value_length <= sizeof(what->ssid)) {
+							memcpy(what->ssid, value, value_length);
+							what->ssid_length = (uint8_t)value_length;
+						} else if (key_length == 14 && memcmp(line, "wpa_passphrase", 14) == 0 &&
+						    value_length >= 8 && value_length <= 63) {
+							memcpy(what->passphrase, value, value_length);
+							what->passphrase_length = (uint8_t)value_length;
+							what->pmk_set = false;
+						} else if (key_length == 7 && memcmp(line, "wpa_psk", 7) == 0 && value_length == 64) {
+							bool good = true;
+							uint8_t psk[32];
+
+							for (unsigned i = 0; i < 32; i++) {
+								uint8_t high = hex_nibble((uint8_t)value[2 * i]);
+								uint8_t low = hex_nibble((uint8_t)value[2 * i + 1]);
+
+								good &= high != 0xff && low != 0xff;
+								psk[i] = (uint8_t)(high << 4 | low);
+							}
+							if (good) {
+								memcpy(what->pmk, psk, sizeof(psk));
+								what->pmk_set = true;
+								what->passphrase_length = 0;
+							}
+							memset_s(psk, sizeof(psk), 0, sizeof(psk));
+						} else if (key_length == 7 && memcmp(line, "channel", 7) == 0) {
+							channel_number = 0;
+							for (size_t i = 0; i < value_length && value[i] >= '0' && value[i] <= '9'; i++) {
+								channel_number = channel_number * 10 + (unsigned)(value[i] - '0');
+							}
+						} else if (key_length == 7 && memcmp(line, "hw_mode", 7) == 0 && value_length >= 1) {
+							hw_mode = value[0];
+						}
+					}
+					line = newline != NULL ? newline + 1 : end;
+				}
+			}
+		}
+		if (data != NULL) {
+			kfree_data(data, attributes.va_data_size + 1);
+		}
+		vnode_put(vnode);
+	}
+	if (channel_number != 0) {
+		if (channel_number >= 2412 && channel_number <= 5925) {
+			what->frequency = (uint16_t)channel_number;
+		} else if (channel_number == 14) {
+			what->frequency = 2484;
+		} else if (channel_number <= 14 && hw_mode != 'a') {
+			what->frequency = (uint16_t)(2407 + 5 * channel_number);
+		} else if (channel_number >= 1 && channel_number <= 196) {
+			what->frequency = (uint16_t)(5000 + 5 * channel_number);
+		}
+	}
+	printf("apple80211: %s: ssid %u bytes, channel %u MHz, hw_mode %c, passphrase %u%s%s\n", path,
+	    what->ssid_length, what->frequency, hw_mode, what->passphrase_length,
+	    what->pmk_set ? " (PSK)" : "", what->ssid_length != 0 ? "" : " (incomplete)");
+	return (what->ssid_length != 0);
+}
+
+/* Keep the name/channel the configuration named, so hostapd's own SSID query gets it. */
+static void
+ap_store_config(const struct hakios_sta_ap *what)
+{
+	if (what->ssid_length == 0 || what->ssid_length > sizeof(ap_ssid)) {
+		return;
+	}
+	lck_mtx_lock(&apple80211_lock);
+	memcpy(ap_ssid, what->ssid, what->ssid_length);
+	ap_ssid_length = what->ssid_length;
+	ap_frequency = what->frequency;
+	lck_mtx_unlock(&apple80211_lock);
+}
+
+/*
+ * What wifid wrote for hostapd: interface=, ssid=, wpa_passphrase= (or wpa_psk=), channel=. The kernel's access point
+ * takes them from here; hostapd's own Apple80211 requests only trigger the start (and are otherwise accepted quietly).
+ * 0 if there is no complete configuration yet, else 0/errno from asking the station side to start it.
+ */
+static int
+ap_configure(const uint8_t *ssid, uint8_t ssid_length, uint16_t frequency)
+{
+	char path[] = "/var/run/hostapd.conf";
+	struct hakios_sta_ap what;
+	int error;
+
+	if (!ap_read_config(&what, ssid, ssid_length, frequency, path)) {
+		printf("apple80211: %s: no usable access point configuration\n", path);
+		memset_s(&what, sizeof(what), 0, sizeof(what));
+		return 0;
+	}
+	ap_store_config(&what);
+	printf("apple80211: %s: name %u bytes, channel %u MHz, key %s\n", path, what.ssid_length, what.frequency,
+	    what.pmk_set ? "PSK" : what.passphrase_length >= 8 ? "passphrase" : "none");
+	if (!what.pmk_set && what.passphrase_length < 8) {
+		printf("apple80211: access point config has a name (%u bytes) but no passphrase: not started\n", what.ssid_length);
+		memset_s(&what, sizeof(what), 0, sizeof(what));
+		return 0;
+	}
+	printf("apple80211: starting the access point from %s: channel %u MHz, WPA2 %s\n", path,
+	    what.frequency, what.pmk_set ? "PSK" : "passphrase");
+	error = hakios_sta_ask_ap(&what);
+	memset_s(&what, sizeof(what), 0, sizeof(what));
+	return error;
+}
+
 /* ---- get ---------------------------------------------------------------------------------------------- */
 
 static int
 get(struct apple80211req *request)
 {
 	struct hakios_sta_state *state;
+	bool is_ap = memcmp(request->req_if_name, ap_interface_name, sizeof("ap1")) == 0;
 	int error = 0;
 
 	switch (request->req_type) {
@@ -413,12 +598,13 @@ get(struct apple80211req *request)
 		/*
 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). TKIP with Michael MIC, AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
+		 * header's version word). TKIP with Michael MIC, AES, AES-CCM, HostAP (7, which wifid tests
+		 * before it will touch the MIS dynamic store), power management, short slot and preamble,
+		 * WPA2, WME, short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and
+		 * builds no join for a WPA2 network ("Unable to join").
 		 */
 		uint8_t bits[13] = { 0 };
-		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 14, 17, 19 };
+		static const uint8_t has[] = { 1, 2, 3, 6, 7, 9, 10, 12, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
@@ -437,9 +623,45 @@ get(struct apple80211req *request)
 
 		return give(request, &answer, sizeof(answer));
 	}
-	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
-		request->req_val = 1;
+	case 15:                                /* the mode: STA (1) on en0, HOSTAP (8) on ap1 or while the hotspot runs */
+		request->req_val = (is_ap || hakios_sta_ap_running()) ? 8 : 1;
 		return 0;
+	case 25:                                /* HOST_AP_MODE */
+		lck_mtx_lock(&apple80211_lock);
+		request->req_val = host_ap_mode;
+		lck_mtx_unlock(&apple80211_lock);
+		return 0;
+	case 26:                                /* AP_MODE */
+		lck_mtx_lock(&apple80211_lock);
+		request->req_val = ap_mode;
+		lck_mtx_unlock(&apple80211_lock);
+		return 0;
+	case 48: {                              /* AP_IE_LIST */
+		uint32_t len;
+		uint8_t *copy;
+
+		lck_mtx_lock(&apple80211_lock);
+		len = ap_ie_len;
+		if (len == 0) {
+			lck_mtx_unlock(&apple80211_lock);
+			request->req_len = 0;
+			return 0;
+		}
+		lck_mtx_unlock(&apple80211_lock);
+		if ((copy = kalloc_data(sizeof(ap_ie_list), Z_WAITOK | Z_ZERO)) == NULL) {
+			return ENOMEM;
+		}
+		lck_mtx_lock(&apple80211_lock);
+		len = ap_ie_len;
+		memcpy(copy, ap_ie_list, len);
+		lck_mtx_unlock(&apple80211_lock);
+		error = give(request, copy, len);
+		if (error == 0) {
+			request->req_len = len;
+		}
+		kfree_data(copy, sizeof(ap_ie_list));
+		return error;
+	}
 	case 106: {
 		/*
 		 * (2026-12-06, W8) Boot-arg wifi_rssi_bounds (default 1 since 2027-01-02; 0: refused, as before): the bounds wifid's auto-join
@@ -547,8 +769,91 @@ get(struct apple80211req *request)
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
+	case 42: {                              /* STATION_LIST: the hotspot's stations, for wifid */
+		uint8_t macs[8][6];
+		uint8_t *answer;
+		unsigned count, most;
+
+		if (request->req_len < 8 || request->req_data == USER_ADDR_NULL || request->req_len > 8192) {
+			return EINVAL;
+		}
+		count = hakios_sta_stations(macs, 8);
+		if ((answer = kalloc_data(request->req_len, Z_WAITOK | Z_ZERO)) == NULL) {
+			return ENOMEM;
+		}
+		*(uint32_t *)(answer + 0) = 1;
+		most = (unsigned)((request->req_len - 8) / 16);
+		if (count > most) {
+			count = most;
+		}
+		*(uint32_t *)(answer + 4) = count;
+		for (unsigned i = 0; i < count; i++) {
+			uint8_t *entry = answer + 8 + i * 16;
+
+			*(uint32_t *)(entry + 0) = 1;
+			memcpy(entry + 4, macs[i], 6);
+			*(int32_t *)(entry + 12) = -40;
+		}
+		error = give(request, answer, request->req_len);
+		kfree_data(answer, request->req_len);
+		printf("apple80211: %s STATION_LIST: %u stations\n", request->req_if_name, count);
+		return error;
+	}
 	default:
 		break;
+	}
+
+	if (is_ap) {
+		if (request->req_type == 1) {
+			uint8_t answer[33];
+			uint8_t length;
+
+			memset(answer, 0, sizeof(answer));
+			lck_mtx_lock(&apple80211_lock);
+			length = ap_ssid_length;
+			memcpy(answer, ap_ssid, length);
+			lck_mtx_unlock(&apple80211_lock);
+			if (length == 0) {
+				char path[] = "/var/run/hostapd.conf";
+				struct hakios_sta_ap what;
+
+				if (ap_read_config(&what, NULL, 0, 2437, path)) {
+					ap_store_config(&what);
+					lck_mtx_lock(&apple80211_lock);
+					length = ap_ssid_length;
+					memcpy(answer, ap_ssid, length);
+					lck_mtx_unlock(&apple80211_lock);
+				}
+				memset_s(&what, sizeof(what), 0, sizeof(what));
+			}
+			/* hostapd's get_ssid wants the returned req_len below 33: the SSID's own length, not the buffer. */
+			printf("apple80211: ap1 get SSID: %u bytes\n", length);
+			request->req_len = length;
+			return give(request, answer, length);
+		}
+		if (request->req_type == 13) {
+			lck_mtx_lock(&apple80211_lock);
+			request->req_val = ap_active ? 4 : 0;
+			lck_mtx_unlock(&apple80211_lock);
+			return 0;
+		}
+		if (request->req_type == 73 || request->req_type == 78) {
+			size_t size = request->req_type == 73 ? 0x410 : 0x94;
+			uint8_t *answer;
+			int error;
+
+			if (request->req_len < size) {
+				return EINVAL;
+			}
+			if ((answer = kalloc_data(size, Z_WAITOK | Z_ZERO)) == NULL) {
+				return ENOMEM;
+			}
+			*(uint32_t *)answer = 1;
+			error = give(request, answer, size);
+			kfree_data(answer, size);
+			return error;
+		}
+		return EOPNOTSUPP;
 	}
 
 	/*
@@ -828,6 +1133,132 @@ out:
 static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
+	bool is_ap = memcmp(request->req_if_name, ap_interface_name, sizeof("ap1")) == 0;
+
+	if (is_ap) {
+		switch (request->req_type) {
+		case 1: {                               /* SSID */
+			uint8_t name[32];
+			size_t length;
+
+			if (request->req_len >= 1 && request->req_len <= sizeof(name)) {
+				length = request->req_len;
+				if (copyin(request->req_data, name, length) != 0) {
+					return EFAULT;
+				}
+			} else {
+				char text[33];
+				size_t copied = 0;
+
+				if (copyinstr(request->req_data, text, sizeof(text), &copied) == 0 && copied > 1) {
+					length = copied - 1;
+					if (length > sizeof(name)) {
+						length = sizeof(name);
+					}
+					memcpy(name, text, length);
+				} else {
+					if (copyin(request->req_data, name, sizeof(name)) != 0) {
+						return EFAULT;
+					}
+					for (length = 0; length < sizeof(name) && name[length] != 0; length++) {
+					}
+					if (length == 0) {
+						return EINVAL;
+					}
+				}
+			}
+			lck_mtx_lock(&apple80211_lock);
+			memcpy(ap_ssid, name, length);
+			ap_ssid_length = (uint8_t)length;
+			lck_mtx_unlock(&apple80211_lock);
+			snprintf(said, said_size, " (AP SSID, %zu bytes)", length);
+			return ap_configure(ap_ssid, ap_ssid_length, ap_frequency);
+		}
+		case 2:                                 /* AUTH_TYPE */
+			snprintf(said, said_size, " (AP AUTH_TYPE=%d)", request->req_val);
+			return 0;
+		case 3:                                 /* CIPHER_KEY: hostapd's PTK/GTK requests; the kernel installs its own */
+			snprintf(said, said_size, " (AP key %u bytes, handled in the kernel AP)", request->req_len);
+			return 0;
+		case 4: {                               /* CHANNEL */
+			struct apple80211_channel channel;
+			uint16_t frequency = ap_frequency;
+
+			if (request->req_len >= sizeof(channel) && copyin(request->req_data, &channel, sizeof(channel)) == 0) {
+				if (channel.channel >= 2412 && channel.channel <= 5925) {
+					frequency = (uint16_t)channel.channel;
+				} else if (channel.channel == 14) {
+					frequency = 2484;
+				} else if (channel.channel >= 1 && channel.channel <= 13) {
+					frequency = (uint16_t)(2407 + 5 * channel.channel);
+				} else if (channel.channel >= 32 && channel.channel <= 196) {
+					frequency = (uint16_t)(5000 + 5 * channel.channel);
+				}
+			} else if (request->req_val >= 1 && request->req_val <= 196) {
+				unsigned number = (unsigned)request->req_val;
+
+				if (number == 14) {
+					frequency = 2484;
+				} else if (number <= 13) {
+					frequency = (uint16_t)(2407 + 5 * number);
+				} else {
+					frequency = (uint16_t)(5000 + 5 * number);
+				}
+			}
+			lck_mtx_lock(&apple80211_lock);
+			ap_frequency = frequency;
+			lck_mtx_unlock(&apple80211_lock);
+			snprintf(said, said_size, " (AP channel %u MHz)", frequency);
+			return ap_configure(ap_ssid, ap_ssid_length, ap_frequency);
+		}
+		case 25:                                /* HOST_AP_MODE */
+			lck_mtx_lock(&apple80211_lock);
+			host_ap_mode = request->req_val != 0;
+			lck_mtx_unlock(&apple80211_lock);
+			snprintf(said, said_size, " (AP HOST_AP_MODE=%d)", request->req_val != 0);
+			if (host_ap_mode) {
+				return ap_configure(ap_ssid, ap_ssid_length, ap_frequency);
+			}
+			return hakios_sta_ask_ap(NULL);
+		case 48: {                              /* AP_IE_LIST */
+			int error;
+
+			if (request->req_len > sizeof(ap_ie_list)) {
+				return EINVAL;
+			}
+			if (request->req_len == 0) {
+				lck_mtx_lock(&apple80211_lock);
+				ap_ie_len = 0;
+				lck_mtx_unlock(&apple80211_lock);
+				snprintf(said, said_size, " (AP_IE_LIST cleared)");
+				return 0;
+			}
+			uint8_t *tmp = kalloc_data(sizeof(ap_ie_list), Z_WAITOK | Z_ZERO);
+			if (tmp == NULL) {
+				return ENOMEM;
+			}
+			error = copyin(request->req_data, tmp, request->req_len);
+			if (error == 0) {
+				lck_mtx_lock(&apple80211_lock);
+				memcpy(ap_ie_list, tmp, request->req_len);
+				ap_ie_len = request->req_len;
+				lck_mtx_unlock(&apple80211_lock);
+				snprintf(said, said_size, " (AP_IE_LIST %u bytes)", request->req_len);
+			}
+			kfree_data(tmp, sizeof(ap_ie_list));
+			return error;
+		}
+		case 73: case 74: case 75: case 76: case 78:
+			/* hostapd's Apple80211 driver extension (AP IE / station bookkeeping): the kernel AP does this itself */
+			snprintf(said, said_size, " (hostapd AP request %d, acknowledged)", request->req_type);
+			return 0;
+		case 77:                               /* hostapd's AP parameters: start the kernel AP from hostapd.conf */
+			snprintf(said, said_size, " (hostapd AP request 77: starting the access point)");
+			return ap_configure(ap_ssid, ap_ssid_length, ap_frequency);
+		default:
+			break;
+		}
+	}
 	switch (request->req_type) {
 	case 20:
 		return set_join(request, said, said_size);
@@ -851,6 +1282,102 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 25: {                              /* HOST_AP_MODE: wifid starts/stops the hotspot here */
+		bool start = request->req_val != 0 && request->req_val != 2 && request->req_len != 0;
+
+		lck_mtx_lock(&apple80211_lock);
+		host_ap_mode = start;
+		lck_mtx_unlock(&apple80211_lock);
+		printf("apple80211: %s HOST_AP_MODE %s, %u bytes\n", request->req_if_name,
+		    start ? "start" : "stop", request->req_len);
+		if (!start) {
+			snprintf(said, said_size, " (HOST_AP_MODE stop, %u bytes)", request->req_len);
+			return hakios_sta_ask_ap(NULL);
+		}
+		snprintf(said, said_size, " (HOST_AP_MODE start, %u bytes)", request->req_len);
+		return 0;
+	}
+	case 26:                                /* AP_MODE */
+		lck_mtx_lock(&apple80211_lock);
+		ap_mode = request->req_val;
+		lck_mtx_unlock(&apple80211_lock);
+		snprintf(said, said_size, " (AP_MODE=%d)", request->req_val);
+		return 0;
+	case 48: {                              /* AP_IE_LIST */
+		int error;
+
+		if (request->req_len > sizeof(ap_ie_list)) {
+			return EINVAL;
+		}
+		if (request->req_len == 0) {
+			lck_mtx_lock(&apple80211_lock);
+			ap_ie_len = 0;
+			lck_mtx_unlock(&apple80211_lock);
+			snprintf(said, said_size, " (AP_IE_LIST cleared)");
+			return 0;
+		}
+		uint8_t *tmp = kalloc_data(sizeof(ap_ie_list), Z_WAITOK | Z_ZERO);
+		if (tmp == NULL) {
+			return ENOMEM;
+		}
+		error = copyin(request->req_data, tmp, request->req_len);
+		if (error == 0) {
+			lck_mtx_lock(&apple80211_lock);
+			memcpy(ap_ie_list, tmp, request->req_len);
+			ap_ie_len = request->req_len;
+			lck_mtx_unlock(&apple80211_lock);
+			snprintf(said, said_size, " (AP_IE_LIST %u bytes)", request->req_len);
+		}
+		kfree_data(tmp, sizeof(ap_ie_list));
+		return error;
+	}
+	case 94: {                              /* VIRTUAL_IF_CREATE */
+		uint8_t raw[32] = { 0 };
+		uint8_t mac[6] = { 0 };
+		bool mac_set = false;
+
+		if (request->req_len > 0 && request->req_data != USER_ADDR_NULL) {
+			size_t n = request->req_len < sizeof(raw) ? request->req_len : sizeof(raw);
+			if (copyin(request->req_data, raw, n) == 0 && n >= 10) {
+				memcpy(mac, &raw[4], sizeof(mac));
+				for (unsigned i = 0; i < 6; i++) {
+					mac_set |= mac[i] != 0;
+				}
+			}
+		}
+		if (!mac_set && hakios_sta_address(mac)) {
+			mac[0] |= 0x02;
+			mac[5] ^= 0x01;
+		}
+		if (!hakios_net_ap_register(mac)) {
+			return ENXIO;
+		}
+		lck_mtx_lock(&apple80211_lock);
+		ap_active = true;
+		host_ap_mode = 1;
+		if (ap_mode == 0) {
+			ap_mode = 1;
+		}
+		lck_mtx_unlock(&apple80211_lock);
+		hakios_net_ap_set_up(true);
+		snprintf(said, said_size, " (VIRTUAL_IF_CREATE ap1)");
+		if (ap_active) {
+			(void)ap_configure(ap_ssid, ap_ssid_length, ap_frequency);
+		}
+		return 0;
+	}
+	case 95:                                /* VIRTUAL_IF_DELETE */
+		(void)hakios_sta_ask_ap(NULL);
+		lck_mtx_lock(&apple80211_lock);
+		ap_active = false;
+		host_ap_mode = 0;
+		ap_mode = 0;
+		ap_ie_len = 0;
+		ap_ssid_length = 0;
+		lck_mtx_unlock(&apple80211_lock);
+		hakios_net_ap_set_up(false);
+		snprintf(said, said_size, " (VIRTUAL_IF_DELETE ap1)");
+		return 0;
 	case 383:                               /* wifi_answers=1: SET_PROPERTY, taken (nothing to do with it here) */
 		return answers() ? 0 : EOPNOTSUPP;
 	case 51: {                              /* wifi_answers=1: COUNTRY_CODE, 8 bytes: a version word, then the code's */
@@ -895,13 +1422,14 @@ hakios_apple80211_join_intent(uint64_t intent, bool pending)
 }
 
 static void
-post(uint32_t code, const void *data, uint32_t length)
+post_if(const char *ifname, uint32_t code, const void *data, uint32_t length)
 {
 	struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS, .kev_subclass = 1,
 		                   .event_code = code };
 	char name[16];
 
-	memcpy(name, interface_name, sizeof(name));
+	memset(name, 0, sizeof(name));
+	strlcpy(name, ifname, sizeof(name));
 	message.dv[0].data_length = sizeof(name);
 	message.dv[0].data_ptr = name;
 	if (length != 0) {
@@ -909,6 +1437,34 @@ post(uint32_t code, const void *data, uint32_t length)
 		message.dv[1].data_ptr = __DECONST(void *, data);
 	}
 	kev_post_msg(&message);
+}
+
+static void
+post(uint32_t code, const void *data, uint32_t length)
+{
+	post_if(interface_name, code, data, length);
+}
+
+/* The stock IO80211/hostapd contract: the AP comes up on ap1 and wifid learns of it as a HOST_AP_STARTED event on en0;
+ * stopping needs the mode change on en0 and an interface reset on ap1 so hostapd leaves cleanly. */
+void
+hakios_apple80211_ap_link(bool up)
+{
+	struct apple80211_link_changed link;
+
+	memset(&link, 0, sizeof(link));
+	link.down = up ? 0 : 1;
+	if (up) {
+		post_if(ap_interface_name, EVENT_SSID_CHANGED, NULL, 0);
+		post_if(ap_interface_name, EVENT_BSSID_CHANGED, NULL, 0);
+		post_if(ap_interface_name, EVENT_LINK_CHANGED, &link, sizeof(link));
+		post_if(interface_name, EVENT_HOST_AP_STARTED, NULL, 0);
+	} else {
+		post_if(ap_interface_name, EVENT_RESET_INTERFACE, NULL, 0);
+		post_if(ap_interface_name, EVENT_LINK_CHANGED, &link, sizeof(link));
+		post_if(interface_name, EVENT_MODE_CHANGED, NULL, 0);
+	}
+	printf("apple80211: access point link %s: events posted\n", up ? "up" : "down");
 }
 
 /* While a network is joined: how it is heard, every few seconds. */
@@ -1277,17 +1833,21 @@ set_allowed(const struct apple80211req *request)
 errno_t
 hakios_apple80211_ioctl(u_long command, void *data)
 {
-	static unsigned said;
+	static unsigned said, ap_said;
 	struct apple80211req *request = data;
 	char who[32] = "?", what[200] = "";
 	bool is_set = command == SIOCSA80211;
+	bool is_ap = false;
+	bool hotspot;
 	int error;
 
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
 		return EOPNOTSUPP;
 	}
+	is_ap = memcmp(request->req_if_name, ap_interface_name, sizeof("ap1")) == 0;
 	if (hakios_sta_settings()) {
-		if (memcmp(request->req_if_name, interface_name, sizeof("en0")) != 0) {
+		if (memcmp(request->req_if_name, interface_name, sizeof("en0")) != 0 &&
+		    memcmp(request->req_if_name, ap_interface_name, sizeof("ap1")) != 0) {
 			return ENXIO;
 		}
 		if (request->req_len != 0 && request->req_data == USER_ADDR_NULL) {
@@ -1301,9 +1861,18 @@ hakios_apple80211_ioctl(u_long command, void *data)
 		error = is_set ? set(request, what, sizeof(what)) : get(request);
 	}
 	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
-		said++;
+	hotspot = is_ap || request->req_type == 19 || request->req_type == 20 || request->req_type == 22 ||
+	    request->req_type == 24 || request->req_type == 25 || request->req_type == 42 ||
+	    (request->req_type >= 73 && request->req_type <= 78) || request->req_type == 94 ||
+	    request->req_type == 95 || request->req_type == 383;
+	/* (a request that is repeated for ever is said a few hundred times; the hotspot gets its own count) */
+	if (hotspot || said < 800) {
+		if (said < 800) {
+			said++;
+		}
+		if (is_ap) {
+			ap_said++;
+		}
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
 		    EOPNOTSUPP ? "REFUSED\n" : "");

@@ -16,6 +16,7 @@
  */
 #include <sys/hakios.idle.h>
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -37,9 +38,16 @@
 #include <sys/systm.h>
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* drivers/wifi/hakios.wlan.cpp */
+extern void HakiosWLANAPStart(const char *interface, const uint8_t *address);
+extern void HakiosWLANAPStop(void);
+extern int hakios_lx_ap_transmit(const uint8_t *frame, size_t length);  /* drivers/wifi/hakios.lx.c */
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
+static LCK_MTX_DECLARE(ap_lock, &net_lck_grp);
+static ifnet_t ap_ifp;
+static bool ap_up;
+static uint8_t ap_address[ETHER_ADDR_LEN];
 
 /* One interface: enN on its link. */
 struct net_if {
@@ -208,6 +216,7 @@ hakios_net_input_unit(unsigned unit, const uint8_t *frame, size_t length)
 	mbuf_pkthdr_setheader(packet, header);
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	mbuf_clear_csum_performed(packet);
 	bpf_tap_in(n->ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
 	n->count.received++;
 	n->count.received_bytes += length;
@@ -438,9 +447,15 @@ hakios_net_attach(const struct hakios_net_link *link)
 		net_link_event(ifp, KEV_DL_LINK_ON);
 	}
 	if (link->wireless) {
+		uint8_t ap_mac[ETHER_ADDR_LEN];
+
 		/* (a radio's address is the phone's own: not for the log; and Darwin's Wi-Fi side finds the interface by a service) */
 		printf("net: en%u attached on %s (a radio), link %s\n", unit, link->name, n->up ? "up" : "down");
 		HakiosWLANStart(uniqueid + 7, address);
+		memcpy(ap_mac, address, ETHER_ADDR_LEN);
+		ap_mac[0] |= 0x02;
+		ap_mac[5] ^= 0x01;
+		hakios_net_ap_register(ap_mac);
 	} else {
 		printf("net: en%u attached on %s, link %s\n", unit, link->name, n->up ? "up" : "down");
 	}
@@ -449,6 +464,235 @@ hakios_net_attach(const struct hakios_net_link *link)
 		thread_deallocate(thread);
 	}
 	return true;
+}
+
+static errno_t
+ap_output(ifnet_t ifp, mbuf_t packet)
+{
+	size_t length = mbuf_pkthdr_len(packet);
+	uint8_t *frame = NULL;
+	bool up;
+	int error = ENETDOWN;
+
+	lck_mtx_lock(&ap_lock);
+	up = ap_up;
+	lck_mtx_unlock(&ap_lock);
+	if (up && length >= ETHER_HDR_LEN && length <= HAKIOS_NET_FRAME_MAX) {
+		frame = kalloc_data(length, Z_WAITOK);
+		if (frame != NULL) {
+			if (mbuf_copydata(packet, 0, length, frame) == 0) {
+				error = hakios_lx_ap_transmit(frame, length);
+			}
+			kfree_data(frame, length);
+		}
+	}
+	if (error == 0) {
+		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+	} else {
+		ifnet_stat_increment_out(ifp, 0, 0, 1);
+	}
+	mbuf_freem(packet);
+	return 0;
+}
+
+static errno_t
+ap_ioctl(ifnet_t ifp, u_long command, void *data)
+{
+	const int media[] = { IFM_IEEE80211 | IFM_AUTO };
+	struct ifreq *request = data;
+	struct ifmediareq *media_request = data;
+	user_addr_t list;
+	errno_t error = 0;
+
+	switch (command) {
+	case SIOCSIFADDR:
+		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		break;
+	case SIOCSIFFLAGS:
+		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		break;
+	case SIOCGIFMEDIA32:
+	case SIOCGIFMEDIA64:
+		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)media_request)->ifmu_ulist :
+		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
+		media_request->ifm_active = media_request->ifm_current = media[0];
+		media_request->ifm_mask = 0;
+		media_request->ifm_status = IFM_AVALID | (ap_up ? IFM_ACTIVE : 0);
+		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
+			error = copyout(media, list, sizeof(media));
+		}
+		media_request->ifm_count = 1;
+		break;
+	case SIOCGIFDEVMTU:
+		request->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
+		request->ifr_devmtu.ifdm_max = ETHERMTU;
+		request->ifr_devmtu.ifdm_min = IF_MINMTU;
+		break;
+	case SIOCSIFMTU:
+		error = request->ifr_mtu > ETHERMTU || request->ifr_mtu < IF_MINMTU ? EINVAL : ifnet_set_mtu(ifp, request->ifr_mtu);
+		break;
+	case SIOCADDMULTI:
+	case SIOCDELMULTI:
+		break;
+	default:
+		error = hakios_apple80211_ioctl(command, data);
+		break;
+	}
+	return error;
+}
+
+bool
+hakios_net_ap_register(const uint8_t *address)
+{
+	static const uint8_t default_mac[ETHER_ADDR_LEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 };
+	uint8_t mac[ETHER_ADDR_LEN];
+	char uniqueid[16] = "hakios-ap1";
+	struct ifnet_init_eparams init = {
+		.ver = IFNET_INIT_CURRENT_VERSION,
+		.len = sizeof(init),
+		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
+		.uniqueid = uniqueid,
+		.uniqueid_len = 10,
+		.name = "ap",
+		.unit = 1,
+		.family = IFNET_FAMILY_ETHERNET,
+		.subfamily = IFNET_SUBFAMILY_WIFI,
+		.type = IFT_ETHER,
+		.output = ap_output,
+		.demux = ether_demux,
+		.add_proto = ether_add_proto,
+		.del_proto = ether_del_proto,
+		.check_multi = ether_check_multi,
+		.framer_extended = ether_frameout_extended,
+		.ioctl = ap_ioctl,
+		.broadcast_addr = etherbroadcastaddr,
+		.broadcast_len = ETHER_ADDR_LEN,
+	};
+	ifnet_t ifp = NULL;
+	errno_t error;
+	bool nonzero = false;
+
+	if (address != NULL) {
+		for (unsigned i = 0; i < ETHER_ADDR_LEN; i++) {
+			nonzero |= address[i] != 0;
+		}
+	}
+	memcpy(mac, nonzero ? address : default_mac, ETHER_ADDR_LEN);
+
+	lck_mtx_lock(&ap_lock);
+	if (ap_ifp != NULL) {
+		if (nonzero) {
+			ifnet_set_lladdr(ap_ifp, mac, ETHER_ADDR_LEN);
+			memcpy(ap_address, mac, ETHER_ADDR_LEN);
+		}
+		lck_mtx_unlock(&ap_lock);
+		HakiosWLANAPStart("ap1", mac);
+		return true;
+	}
+	error = ifnet_allocate_extended(&init, &ifp);
+	if (error != 0) {
+		lck_mtx_unlock(&ap_lock);
+		printf("net: cannot allocate ap1: error %d\n", error);
+		return false;
+	}
+	ifnet_set_capabilities_enabled(ifp, 0, -1);
+	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
+	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
+	ifnet_set_mtu(ifp, ETHERMTU);
+	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
+	ifnet_set_offload(ifp, 0);
+	error = ifnet_attach(ifp, NULL);
+	if (error != 0) {
+		lck_mtx_unlock(&ap_lock);
+		printf("net: cannot attach ap1: error %d\n", error);
+		ifnet_release(ifp);
+		return false;
+	}
+	ifnet_set_lladdr(ifp, mac, ETHER_ADDR_LEN);
+	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
+	ap_ifp = ifp;
+	ap_up = false;
+	memcpy(ap_address, mac, ETHER_ADDR_LEN);
+	lck_mtx_unlock(&ap_lock);
+	printf("net: ap1 attached (SoftAP stub, link down)\n");
+	HakiosWLANAPStart("ap1", mac);
+	return true;
+}
+
+void
+hakios_net_ap_set_up(bool up)
+{
+	ifnet_t ifp;
+	bool changed;
+
+	lck_mtx_lock(&ap_lock);
+	ifp = ap_ifp;
+	changed = (ifp != NULL && ap_up != up);
+	if (changed) {
+		ap_up = up;
+	}
+	lck_mtx_unlock(&ap_lock);
+	if (ifp == NULL) {
+		return;
+	}
+	ifnet_set_flags(ifp, up ? (IFF_UP | IFF_RUNNING) : 0, IFF_UP | IFF_RUNNING);
+	if (changed) {
+		printf("net: ap1 link is %s\n", up ? "up" : "down");
+		net_link_event(ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+	}
+	if (!up) {
+		HakiosWLANAPStop();
+	}
+}
+
+bool
+hakios_net_ap_address(uint8_t *address)
+{
+	bool there = false;
+
+	if (address == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&ap_lock);
+	if (ap_ifp != NULL) {
+		memcpy(address, ap_address, ETHER_ADDR_LEN);
+		there = true;
+	}
+	lck_mtx_unlock(&ap_lock);
+	return there;
+}
+
+void
+hakios_net_ap_input(const uint8_t *frame, size_t length)
+{
+	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
+	unsigned int chunks = 1;
+	mbuf_t packet = NULL;
+	ifnet_t ifp;
+	char *header;
+
+	lck_mtx_lock(&ap_lock);
+	ifp = ap_ifp;
+	lck_mtx_unlock(&ap_lock);
+	if (ifp == NULL || !ap_up || length < ETHER_HDR_LEN || length > HAKIOS_NET_FRAME_MAX) {
+		return;
+	}
+	if (mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
+		return;
+	}
+	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
+		mbuf_freem(packet);
+		return;
+	}
+	header = mbuf_data(packet);
+	mbuf_pkthdr_setrcvif(packet, ifp);
+	mbuf_pkthdr_setheader(packet, header);
+	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
+	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	mbuf_clear_csum_performed(packet);
+	bpf_tap_in(ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+	ifnet_input(ifp, packet, &stats);
 }
 
 void

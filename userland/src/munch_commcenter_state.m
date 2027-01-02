@@ -34,7 +34,10 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
+#include <dispatch/dispatch.h>
 #include <sys/hakios.munch_commcenter.h>
 #include <sys/hakios.munch_data.h>
 #include "munch_commcenter_slots.h"
@@ -102,6 +105,19 @@ static const char *current_peer(char name[64])
 - (void)setPublicNetAllowed:(BOOL)allowed;
 @end
 
+@interface CTDataConnectionAvailabilityStatus : NSObject
+- (void)setAvailable:(BOOL)value;
+@end
+
+@interface CTTetheringStatus : NSObject
+- (void)setCarrierEnabled:(NSNumber *)value;
+- (void)setUserAuthenticated:(NSNumber *)value;
+- (void)setAsserted:(NSNumber *)value;
+- (void)setMisPdpMaxHosts:(NSNumber *)value;
+- (void)setConnectionAvailabilityStatus:(CTDataConnectionAvailabilityStatus *)value;
+- (void)setConnectionStatus:(CTDataConnectionStatus *)value;
+@end
+
 @interface CTDataStatus : NSObject <NSCopying>
 - (void)setAttached:(BOOL)attached;
 - (void)setDataSim:(BOOL)dataSim;
@@ -155,6 +171,7 @@ enum {
 };
 
 typedef void (^Result)(id value, NSError *error);
+typedef void (^ErrorResult)(NSError *error);
 typedef void (*ContextMethod)(id self, SEL name, id context, Result result);
 
 /* The iOS 16.5 SDK does not ship the XPC headers. These are the same
@@ -185,6 +202,7 @@ static const char firmware_reply_key[] = "com.hakios.munch.firmware-reply";
 static const char dual_reply_key[] = "com.hakios.munch.dual-reply";
 static const char packet_reply_key[] = "com.hakios.munch.packet-reply";
 static const char packet_error_key[] = "com.hakios.munch.packet-error";
+static const char assertion_reply_key[] = "com.hakios.munch.assert-reply";
 
 /* munch_commcenter=0: the kernel runs the data bearer and stock CommCenter never brings its own
  * radio up, so its legacy Cellular Data answers (Settings' switch, Control Center's) say "not
@@ -248,6 +266,23 @@ static bool take_packet_marker(MunchXPC reply)
     return true;
 }
 
+static void supply_tethering_assertion(MunchXPC reply)
+{
+    xpc_dictionary_set_value(reply, "kError", NULL);
+    xpc_dictionary_set_bool(reply, "kDidSucceed", true);
+    static unsigned reported;
+    if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED))
+        munch_commcenter_console("Munch CC state: allowed tethering assertion creation\n");
+}
+
+static bool take_tethering_assertion_marker(MunchXPC reply)
+{
+    if (!reply || xpc_get_type(reply) != &_xpc_type_dictionary ||
+        !xpc_dictionary_get_bool(reply, assertion_reply_key)) return false;
+    xpc_dictionary_set_value(reply, assertion_reply_key, NULL);
+    return true;
+}
+
 /* kPacketSetProperty has no reply, so it never passes xpc_dictionary_create_reply: catch it
  * where the legacy dispatcher reads the request name. Setting the same value twice is harmless. */
 static const char *track_request_name(MunchXPC message, const char *key)
@@ -299,6 +334,8 @@ static MunchXPC track_firmware_reply(MunchXPC request)
             } else {
                 cc_log("Munch CC state: kPacketSetPropertyWithReply not handed on: the kernel runs no bearer\n");
             }
+        } else if (!strcmp(request_name, "kPacketCreateTetheringAssertion")) {
+            xpc_dictionary_set_bool(reply, assertion_reply_key, true);
         }
     }
     if (reply && xpc_dictionary_get_value(request, firmware_key)) {
@@ -392,11 +429,20 @@ static void send_firmware_reply(MunchXPC peer, MunchXPC reply)
     if (take_packet_marker(reply)) supply_packet(reply);
     if (take_firmware_marker(reply)) supply_firmware_version(reply);
     if (take_dual_marker(reply)) supply_dual_capability(reply);
+    if (take_tethering_assertion_marker(reply)) supply_tethering_assertion(reply);
     xpc_connection_send_message(peer, reply);
 }
 
 static void handoff_firmware_reply(MunchXPC reply, dispatch_queue_t queue, dispatch_block_t handler)
 {
+    if (take_tethering_assertion_marker(reply)) {
+        id retained_assertion = (__bridge id)reply;
+        xpc_dictionary_handoff_reply(reply, queue, ^{
+            handler();
+            supply_tethering_assertion((__bridge MunchXPC)retained_assertion);
+        });
+        return;
+    }
     if (take_packet_marker(reply)) {
         id retained_packet = (__bridge id)reply;
         xpc_dictionary_handoff_reply(reply, queue, ^{
@@ -979,6 +1025,160 @@ static void report_connection(id self, SEL name, id context, int type, Result re
     });
 }
 
+static void tethering_interface_name(char *name, size_t size)
+{
+    struct ifaddrs *list = NULL;
+    const char *running = NULL, *addressed = NULL, *up = NULL;
+    strlcpy(name, "pdp_ip4", size);
+    if (getifaddrs(&list)) return;
+    for (struct ifaddrs *entry = list; entry; entry = entry->ifa_next) {
+        if (!entry->ifa_name || !entry->ifa_addr) continue;
+        BOOL pdp = !strncmp(entry->ifa_name, "pdp_ip", 6);
+        if (!pdp && strcmp(entry->ifa_name, "en1")) continue;
+        if (entry->ifa_flags & IFF_RUNNING) {
+            if (!running || (pdp && strncmp(running, "pdp_ip", 6))) running = entry->ifa_name;
+        }
+        if ((entry->ifa_flags & IFF_UP) && !up) up = entry->ifa_name;
+        if (entry->ifa_addr->sa_family != AF_INET) continue;
+        uint32_t address = ntohl(((struct sockaddr_in *)entry->ifa_addr)->sin_addr.s_addr);
+        if (!address || (address >> 16) == 0xa9fe) continue;
+        if ((entry->ifa_flags & IFF_UP) && !addressed) addressed = entry->ifa_name;
+    }
+    const char *pick = addressed;
+    if (!pick) pick = running;
+    if (!pick) pick = up;
+    if (pick) strlcpy(name, pick, size);
+    freeifaddrs(list);
+}
+
+/* The X55 carrier has no carrier bundle here, so stock CommCenter reports
+ * tethering unsupported and misd leaves NETRB off (Preferences then hides
+ * Personal Hotspot). Report a working tethered connection while the SIM is
+ * up, using the live PDP interface as the external side. */
+static CTTetheringStatus *make_tethering_status(char *ifname, size_t ifname_size)
+{
+    Class status_class = NSClassFromString(@"CTTetheringStatus");
+    Class connection_class = NSClassFromString(@"CTDataConnectionStatus");
+    if (!status_class) return nil;
+    CTTetheringStatus *status = [[status_class alloc] init];
+    CTDataConnectionStatus *connection = connection_class ? [[connection_class alloc] init] : nil;
+    Class availability_class = NSClassFromString(@"CTDataConnectionAvailabilityStatus");
+    CTDataConnectionAvailabilityStatus *availability = availability_class ? [[availability_class alloc] init] : nil;
+    if (!status) return nil;
+    tethering_interface_name(ifname, ifname_size);
+    if (availability) {
+        [availability setAvailable:YES];
+    }
+    if (connection) {
+        [connection setPdp:@(0)];
+        [connection setState:2];
+        [connection setInterfaceName:[NSString stringWithUTF8String:ifname]];
+        [connection setApnName:nil];
+        [connection setIpFamily:1];
+        [connection setSuspended:NO];
+        [connection setPublicNetAllowed:YES];
+    }
+    [status setCarrierEnabled:@YES];
+    [status setUserAuthenticated:@YES];
+    [status setAsserted:@YES];
+    [status setMisPdpMaxHosts:@5];
+    if (availability) [status setConnectionAvailabilityStatus:availability];
+    if (connection) [status setConnectionStatus:connection];
+    return status;
+}
+
+static void (*original_tethering_status)(id, SEL, Result, int);
+static void report_tethering_status(id self, SEL name, Result result, int connectionType)
+{
+    struct x55_sim_status cell;
+    if (!result || !read_cell(&cell)) {
+        if (original_tethering_status) original_tethering_status(self, name, result, connectionType);
+        return;
+    }
+    char ifname[16] = "";
+    CTTetheringStatus *status = make_tethering_status(ifname, sizeof(ifname));
+    if (!status) {
+        if (original_tethering_status) original_tethering_status(self, name, result, connectionType);
+        return;
+    }
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 6) {
+        char who[64];
+        cc_log("Munch CC state: tethering status to %s (type %d): carrier/auth/availability yes, ifname %s\n",
+            current_peer(who), connectionType, ifname);
+    }
+    result(status, nil);
+}
+
+static void munch_cc_net_snapshot(const char *tag)
+{
+    struct ifaddrs *list = NULL, *ifa;
+
+    if (getifaddrs(&list) == 0) {
+        for (ifa = list; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+                continue;
+            if (strncmp(ifa->ifa_name, "ap", 2) && strncmp(ifa->ifa_name, "bridge", 6) &&
+                strncmp(ifa->ifa_name, "pdp_ip", 6) && strcmp(ifa->ifa_name, "en0") && strcmp(ifa->ifa_name, "en1"))
+                continue;
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+            char addr[INET_ADDRSTRLEN] = "?";
+            inet_ntop(AF_INET, &sin->sin_addr, addr, sizeof(addr));
+            cc_log("Munch CC net %s: %s flags 0x%x addr %s\n", tag, ifa->ifa_name, ifa->ifa_flags, addr);
+        }
+        freeifaddrs(list);
+    }
+    struct if_nameindex *names = if_nameindex();
+    if (names != NULL) {
+        for (struct if_nameindex *it = names; it->if_name != NULL; it++) {
+            if (strncmp(it->if_name, "ap", 2) && strncmp(it->if_name, "bridge", 6) &&
+                strncmp(it->if_name, "pdp_ip", 6) && strcmp(it->if_name, "en0") && strcmp(it->if_name, "en1"))
+                continue;
+            cc_log("Munch CC net %s: if %s index %u\n", tag, it->if_name, it->if_index);
+        }
+        if_freenameindex(names);
+    }
+    struct stat st;
+    int r = stat("/Library/Preferences/SystemConfiguration", &st);
+    int w = access("/Library/Preferences/SystemConfiguration", W_OK);
+    cc_log("Munch CC net %s: Library/SystemConfig %s dir %d writable %d\n", tag, r == 0 ? "present" : "missing",
+        r == 0 && S_ISDIR(st.st_mode), w == 0);
+    r = stat("/private/var/preferences/SystemConfiguration", &st);
+    cc_log("Munch CC net %s: var/SystemConfig %s dir %d\n", tag, r == 0 ? "present" : "missing",
+        r == 0 && S_ISDIR(st.st_mode));
+    r = stat("/Library/Preferences/SystemConfiguration/bootpd.plist", &st);
+    cc_log("Munch CC net %s: bootpd.plist %s size %lld\n", tag, r == 0 ? "present" : "missing",
+        r == 0 ? (long long)st.st_size : 0LL);
+    r = stat("/dev/pf", &st);
+    cc_log("Munch CC net %s: /dev/pf %s\n", tag, r == 0 ? "present" : "missing");
+}
+
+static void (*original_set_packet_context)(id, SEL, id, int, BOOL, ErrorResult);
+static void report_set_packet_context(id self, SEL name, id serviceType, int connectionType, BOOL active,
+    ErrorResult completion)
+{
+    struct x55_sim_status cell;
+    if (!completion || !read_cell(&cell)) {
+        if (original_set_packet_context)
+            original_set_packet_context(self, name, serviceType, connectionType, active, completion);
+        return;
+    }
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
+        const char *service = [serviceType isKindOfClass:NSString.class] ? [serviceType UTF8String] : "-";
+        cc_log("Munch CC state: setPacketContext service %.32s type %d active %d allowed\n",
+            service ? service : "-", connectionType, active);
+    }
+    static unsigned snapshots;
+    if (connectionType == 4 && __atomic_fetch_add(&snapshots, 1, __ATOMIC_RELAXED) < 4) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            munch_cc_net_snapshot("after type 4");
+        });
+    }
+    completion(nil);
+}
+
 static CTSignalStrengthInfo *signal_info(unsigned bars)
 {
     CTSignalStrengthInfo *info = [NSClassFromString(@"CTSignalStrengthInfo") new];
@@ -1094,6 +1294,36 @@ static void start_signal_notifications(id self, SEL name)
     });
 }
 
+/* Tethering hooks for the stock CommCenter path (munch_modem_impl=2). The
+ * rest of the state bridge below belongs to the kernel-booted modem path;
+ * native ABM reports subscriptions/data itself, but still has no carrier
+ * bundle for the X55 SIM, so misd sees tethering unsupported. */
+void munch_commcenter_install_tethering_bridge(void)
+{
+    Class client = NSClassFromString(@"CTXPCClientHandler");
+    Method tethering = class_getInstanceMethod(client, sel_registerName("getTetheringStatus:connectionType:"));
+    if (tethering && method_getNumberOfArguments(tethering) == 4 &&
+        strstr(method_getTypeEncoding(tethering), "@?")) {
+        cc_log("Munch CC state: tethering status method %.80s\n", method_getTypeEncoding(tethering));
+        original_tethering_status = (void (*)(id, SEL, Result, int))method_setImplementation(tethering,
+            (IMP)report_tethering_status);
+    } else {
+        cc_log("Munch CC state: tethering status method %s\n", tethering ? method_getTypeEncoding(tethering) : "(none)");
+    }
+    Method packet_context = class_getInstanceMethod(client,
+        sel_registerName("setPacketContextActiveByServiceType:connectionType:active:completion:"));
+    if (packet_context && method_getNumberOfArguments(packet_context) == 6 &&
+        strstr(method_getTypeEncoding(packet_context), "@?")) {
+        cc_log("Munch CC state: setPacketContext method %.80s\n", method_getTypeEncoding(packet_context));
+        original_set_packet_context = (void (*)(id, SEL, id, int, BOOL, ErrorResult))method_setImplementation(
+            packet_context, (IMP)report_set_packet_context);
+    } else {
+        cc_log("Munch CC state: setPacketContext method %s\n",
+            packet_context ? method_getTypeEncoding(packet_context) : "(none)");
+    }
+    cc_log("Munch CC state: tethering compatibility hooks installed\n");
+}
+
 void munch_commcenter_install_state_bridge(void)
 {
     Class server = NSClassFromString(@"CTXPCServer");
@@ -1169,6 +1399,7 @@ void munch_commcenter_install_state_bridge(void)
     } else {
         cc_log("Munch CC state: dual SIM capability method %s\n", dual ? method_getTypeEncoding(dual) : "(none)");
     }
+    munch_commcenter_install_tethering_bridge();
     Class telephony_provider = NSClassFromString(@"TelephonyProviderDelegate");
     Method mmi = class_getInstanceMethod(telephony_provider, sel_registerName("provider:performSendMMIOrUSSDCodeAction:"));
     if (mmi && !strcmp(method_getTypeEncoding(mmi), "v32@0:8@16@24")) {
