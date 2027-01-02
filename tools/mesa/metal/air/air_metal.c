@@ -37,6 +37,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_air.h"
+#include "air_ssbo_bytes.h"
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -87,7 +88,7 @@ struct ir3_shader *ir3_get_shader(struct ir3_shader_state *hwcso);
 
 /* FD650 compute may use 31 sampler views. Sampler states, image
  * bindings and graphics stages retain the existing 16-slot limit. */
-#define RWA_MAX_TEXTURES 16
+#define RWA_MAX_TEXTURES AIR_MAX_IMAGES
 #define RWA_COMPUTE_VIEWS 31
 
 struct rwa_device {
@@ -224,6 +225,7 @@ struct rwa_device {
    /* Direct bindings and argument-buffer members use the same checks.
     * See device_switches for the FD650 descriptor's element offset. */
    unsigned ubo_offset_align, ssbo_offset_align;
+   uint32_t ssbo_words[3][AIR_SSBO_BYTES_WORDS]; /* fragment, vertex, compute */
    unsigned compute_views;
    bool flat_first;
    struct u_upload_mgr *ssbo_uploader;
@@ -542,9 +544,10 @@ struct rwa_slot {
 struct rwa_compute {
    struct rwa_device *device;
    void *mem_ctx;                 /* the translation: NIR, info, and the strings in it */
-   nir_shader *nir;               /* untouched; a dispatch compiles a clone */
+   nir_shader *nir;               /* prepared once; a dispatch compiles a clone */
    struct air_shader_info info;
    struct rwa_compute_info caps;
+   struct air_ssbo_bytes ssbo_bytes;
 
    bool dynamic_threadgroup;      /* a threadgroup buffer sized by the dispatch */
    /* (the K40's) their sizes, rwa_compute_set_threadgroup_bytes(_at), by [[threadgroup(n)]]; 0: none given -- and
@@ -587,6 +590,8 @@ struct rwa_compute {
    } states[RWA_COMPUTE_STATES];
    unsigned next_state;           /* the entry made next once all are taken */
 };
+
+static void isam_stage_log(const struct air_shader_info *info);   /* (metal_isam_ssbo=1; beside console_line) */
 
 /* The argument-buffer recorder, whose own block is further down beside the encode calls
  * but which the three destroy functions above it have to reach: a resource destroyed
@@ -1710,6 +1715,42 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen, bool base_grou
    air_finalize_for_gallium(nir, screen->caps.fs_position_is_sysval, base_group);
 }
 
+/* A constant binding for the low bits of the offsets of buffers declared with bytes or halves (air_ssbo_bytes.h), in a
+ * stage that has one: every other device buffer is bound at a multiple of a word (buffer_offset_ok). On the pipeline's
+ * private translation, after both caches. */
+static bool
+prepare_ssbo_bytes(struct rwa_device *device, nir_shader *nir, const struct air_shader_info *info,
+                   struct air_ssbo_bytes *layout, char *why, size_t why_size)
+{
+   *layout = (struct air_ssbo_bytes){ 0 };
+   uint32_t used = 0, slots = 0;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if (r->index >= 32 || (r->unused && r->argbuf_set == ~0u))
+         continue;
+      if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER)
+         used |= 1u << r->index;
+      else if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && (r->type_align == 1 || r->type_align == 2))
+         slots |= 1u << r->index;
+   }
+   if (!slots)
+      return true;
+
+   /* Preserve the software renderer's separate constant data. FD650
+    * handles Metal slots 0..30 (the same range as normal UBOs). */
+   unsigned limit = device->software && screen_is_llvmpipe(device->screen) ?
+                    RWA_LP_CONSTANT_UBOS - !!nir->constant_data_size : RWA_SW_CONSTANT_UBO;
+   uint32_t free_slots = BITFIELD_MASK(limit) & ~used;
+   if (!free_slots) {
+      say(why, why_size, "no free constant buffer for the offsets of device buffers of bytes");
+      return false;
+   }
+   layout->ubo = __builtin_ctz(free_slots);
+   if (air_lower_ssbo_bytes(nir, layout->ubo, slots))
+      layout->slots = slots;
+   return true;
+}
+
 /* the shader's constant data where constant_data_to_ubo made it read from (software screens) */
 static void
 sw_bind_constant_data(struct rwa_device *device, enum pipe_shader_type stage, const nir_shader *nir)
@@ -2043,8 +2084,10 @@ rwa_device_name(struct rwa_device *device)
 struct rwa_buffer *
 rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_size)
 {
-   if (size == 0 || size > UINT32_MAX) {
-      say(why, why_size, "a buffer of %zu bytes: Gallium sizes a buffer in 32 bits and "
+   /* Keep the API length exact and back the last descriptor dword in
+    * full. A rounded length must itself fit Gallium's 32-bit width0. */
+   if (size == 0 || size > UINT32_MAX - 3u) {
+      say(why, why_size, "a buffer of %zu bytes: the dword-rounded backing must fit in 32 bits and "
                          "zero is not a buffer", size);
       return NULL;
    }
@@ -2077,7 +2120,7 @@ rwa_buffer_create(struct rwa_device *device, size_t size, char *why, size_t why_
    buffer->res = pipe_buffer_create(device->screen,
                                     PIPE_BIND_SHADER_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
                                     PIPE_BIND_INDEX_BUFFER,
-                                    PIPE_USAGE_STAGING, size);
+                                    PIPE_USAGE_STAGING, (size + 3) & ~(size_t)3);
    if (!buffer->res) {
       say(why, why_size, "the GPU driver would not allocate %zu bytes. After a few dozen "
                          "allocations in one boot this driver starts refusing outright "
@@ -4605,7 +4648,8 @@ buffer_offset_ok(const struct rwa_device *device, const struct air_resource *r,
       return -1;
    }
    if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->write &&
-       offset % device->ssbo_offset_align != 0) {
+       offset % device->ssbo_offset_align != 0 &&
+       r->type_align != 1 && r->type_align != 2) {
       say(why, why_size, "%s is bound at offset %zu, and %s declares it as a writable "
                          "`device` buffer, whose offsets this GPU fetches in multiples of "
                          "%u bytes. A `constant` or read-only `device` buffer at such an "
@@ -5271,6 +5315,9 @@ compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                       &compute->caps.argbuf_mask, why, why_size) != 0)
       goto fail;
 
+   if (!prepare_ssbo_bytes(device, compute->nir, &compute->info, &compute->ssbo_bytes, why, why_size))
+      goto fail;
+   isam_stage_log(&compute->info);
    if (info)
       *info = compute->caps;
    return compute;
@@ -6091,7 +6138,8 @@ struct rwa_bound {
  */
 static int
 bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
-           const struct air_shader_info *info, void **own_sampler,
+           const struct air_shader_info *info, const struct air_ssbo_bytes *layout,
+           void **own_sampler,
            const bool *compare_sampler, const unsigned *ubo_end,
            const struct rwa_bindings *bindings, const struct rwa_buffer_bind *table,
            unsigned table_count, const char *name, struct rwa_bound *bound, bool keep, char *why,
@@ -6118,6 +6166,10 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    struct pipe_resource *sb_temp[PIPE_MAX_SHADER_BUFFERS] = { 0 };
    bool sb_has_temp = false;
    unsigned num_ssbo = 0, writable = 0;
+   const uint32_t byte_slots = layout ? layout->slots : 0;
+   uint32_t *words = device->ssbo_words[k >= 0 ? k : 2];
+   if (byte_slots)
+      memset(words, 0, sizeof(device->ssbo_words[0]));
 
    /* and each texture as the kind of view its own instructions ask for. A read-only
     * texture stays a texture: Metal's read() on one becomes a txf, a texture fetch, so
@@ -6193,7 +6245,7 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
           * Writable `device` buffers at unaligned offsets are still refused in
           * buffer_offset_ok().
           */
-         if (!r->write && boffset % device->ssbo_offset_align != 0) {
+         if (!(byte_slots & (1u << r->index)) && !r->write && boffset % device->ssbo_offset_align != 0) {
             if (left == 0) {
                sb[r->index].buffer = b->res;
                sb[r->index].buffer_offset = 0;
@@ -6234,9 +6286,12 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
                sb[r->index].buffer_size = (unsigned)want;
             }
          } else {
+            size_t end = MIN2((b->size + 3) & ~(size_t)3, (size_t)b->res->width0);
             sb[r->index].buffer = b->res;
-            sb[r->index].buffer_offset = (unsigned)boffset;
-            sb[r->index].buffer_size = (unsigned)left;
+            sb[r->index].buffer_offset = (unsigned)boffset & ~3u;
+            sb[r->index].buffer_size = end - MIN2(end, sb[r->index].buffer_offset);
+            if (byte_slots & (1u << r->index))
+               air_set_ssbo_bytes(words, r->index, boffset);
          }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
          if (r->write)
@@ -6482,6 +6537,19 @@ bind_stage(struct rwa_device *device, enum pipe_shader_type stage,
    if (sb_has_temp && device->ssbo_uploader)
       u_upload_unmap(device->ssbo_uploader);
 
+   if (byte_slots) {
+      /* The descriptor can be unchanged when only the low bits moved.
+       * Always bind the 16 bytes of driver constants, never a copy of
+       * the application's device buffer. */
+      struct pipe_constant_buffer cb = {
+         .user_buffer = words, .buffer_size = sizeof(device->ssbo_words[0]),
+      };
+      pipe->set_constant_buffer(pipe, stage, layout->ubo, false, &cb);
+      device->bind_counts[RWA_BC_COPY_OTHER]++;
+      device->bind_counts[RWA_BC_COPY_OTHER_BYTES] += cb.buffer_size;
+      if (k >= 0)
+         device->held[k].cb[layout->ubo].res = NULL;
+   }
    if (num_ssbo) {
       /* (2026-12-09, W10 P0.3) a draw's stage: whether the context holds these shader buffers already, the same
        * resources at the same offsets and sizes, written the same (rwa_device.held) */
@@ -6791,7 +6859,7 @@ dispatch_from(struct rwa_compute *compute, const struct rwa_bindings *bindings,
     * the next dispatch or dropped at delete, as before.
     */
    struct rwa_bound bound = { 0 };
-   if (bind_stage(device, PIPE_SHADER_COMPUTE, &compute->info, compute->own_sampler,
+   if (bind_stage(device, PIPE_SHADER_COMPUTE, &compute->info, &compute->ssbo_bytes, compute->own_sampler,
                   compute->compare_sampler, ubo_end,
                   bindings, table, table_count, name, &bound, false, why, why_size) != 0)
       return -1;
@@ -8260,6 +8328,7 @@ struct rwa_render {
    void *mem_ctx;
 
    struct air_shader_info finfo;
+   struct air_ssbo_bytes frag_bytes, vert_bytes;
    struct air_shader_info vinfo;      /* valid only when a vertex module was supplied */
    bool generated_vertex;
 
@@ -9512,6 +9581,18 @@ simd32_stage_log(const struct air_shader_info *info)
          fprintf(stderr, "hakiosmetal: %s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
 }
 
+/* boot-arg metal_isam_ssbo=1: the first shaders of a process that read device buffers through the texture cache, each
+ * in a line on the console (air_to_nir.c sample_read_only_buffers's note, which the translation caches keep too) */
+static void
+isam_stage_log(const struct air_shader_info *info)
+{
+   static unsigned said;
+   for (unsigned i = 0; air_isam_ssbo_enabled() && i < info->num_notes; i++)
+      if (info->notes[i] && !strncmp(info->notes[i], "metal_isam_ssbo=1", 17) &&
+          __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 16)
+         console_line("%s: %s\n", info->entry_point ? info->entry_point : "a shader", info->notes[i]);
+}
+
 /* (the K40's, 11-17) one stage module of a render pipeline, counted once (rwa_device.seen_*); nothing for a stage
  * with no module */
 static void
@@ -9759,6 +9840,7 @@ render_create(struct rwa_device *device,
          goto fail;
       }
       simd32_stage_log(&render->finfo);
+      isam_stage_log(&render->finfo);
    }
    if (render->finfo.stage != MESA_SHADER_FRAGMENT) {
       say(why, why_size, "%s is a %s shader, and this makes render pipelines with a "
@@ -9814,6 +9896,7 @@ render_create(struct rwa_device *device,
          goto fail;
       }
       simd32_stage_log(&render->vinfo);
+      isam_stage_log(&render->vinfo);
       if (render->vinfo.stage != MESA_SHADER_VERTEX) {
          say(why, why_size, "%s is a %s shader, and the vertex stage of a render pipeline "
                             "takes a vertex function",
@@ -9937,6 +10020,13 @@ render_create(struct rwa_device *device,
     * made 67 pipelines, the longest 63.8 ms, and a commit waited 59.3 ms for the lock behind it
     * (round b42) -- a frame lost on the run thread while the raster thread built a pipeline.
     */
+   if (!prepare_ssbo_bytes(device, fs, &render->finfo, &render->frag_bytes, why, why_size) ||
+       (!render->generated_vertex &&
+        !prepare_ssbo_bytes(device, vs, &render->vinfo, &render->vert_bytes, why, why_size))) {
+      if (render->generated_vertex)
+         ralloc_free(vs);
+      goto fail;
+   }
    t_translated = os_time_get_nano();
    if (device->software) {
       /* (12-09) both under mem_ctx, as long as the pipeline (the generated stage has no constant data) */
@@ -11203,13 +11293,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    void *sw_samplers[RWA_FBFETCH_UNIT + 8] = { 0 };
    unsigned sw_fetch_units = 0;
    int rc = -1;
-   if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, render->frag_own_sampler,
+   if (bind_stage(device, PIPE_SHADER_FRAGMENT, &render->finfo, &render->frag_bytes, render->frag_own_sampler,
                   render->frag_compare_sampler, render->fs_ubo_end,
                   &draw->fragment, draw->fragment_buffer_table, draw->fragment_buffer_table_count,
                   fname, &fbound, draw->keep_bound != 0, why, why_size) != 0)
       goto unbind;
    if (!render->generated_vertex &&
-       bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, render->vert_own_sampler,
+       bind_stage(device, PIPE_SHADER_VERTEX, &render->vinfo, &render->vert_bytes, render->vert_own_sampler,
                   render->vert_compare_sampler, render->vs_ubo_end,
                   &draw->vertex, draw->vertex_buffer_table, draw->vertex_buffer_table_count, vname,
                   &vbound, draw->keep_bound != 0, why, why_size) != 0)
@@ -12332,6 +12422,11 @@ reflect_arguments(const struct air_shader_info *info, void *mem_ctx, struct rwa_
        * sampler is nothing the API binds
        */
       if (r->argbuf_set != ~0u || r->inline_sampler)
+         continue;
+      /* Consecutive storage images expanded from one direct parameter
+       * are one Metal argument. Its first resource carries the span. */
+      if (i && r->kind == AIR_RESOURCE_IMAGE && r->write && r->array_length > 1 &&
+          info->resources[i - 1].param == r->param)
          continue;
       if (n >= max) {
          say(why, why_size, "%s has more than %u arguments to reflect", fname, max);

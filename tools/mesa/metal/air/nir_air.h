@@ -48,6 +48,9 @@ const char *air_metallib_type_name(int type);
 
 /* -- what the translated shader expects of the runtime ---------------------- */
 
+/* Gallium storage images retain 16 slots even with wider compute views. */
+#define AIR_MAX_IMAGES 16
+
 enum air_resource_kind {
    AIR_RESOURCE_CONSTANT_BUFFER,    /* UBO at .index */
    AIR_RESOURCE_DEVICE_BUFFER,      /* SSBO at .index */
@@ -559,6 +562,12 @@ bool air_split_locals_enabled(void);
  * multiply into the add after it and reassociate (air_to_nir.c fp_contract_licensed): a different last bit. Read
  * once a process; part of the translation cache's key (air_metal.c translate_disk). */
 bool air_fp_contract_enabled(void);
+
+/* Boot-arg metal_isam_ssbo=1 (HAKIOS_METAL_ISAM_SSBO=1 in a host build): 16- and 32-bit loads from a device buffer
+ * nothing in the stage can write are marked reorderable (air_to_nir.c sample_read_only_buffers), which ir3 reads
+ * through the texture cache (isam) and not around it (ldib). Off by default. Read once a process; part of the
+ * translation cache's key (air_metal.c translate_disk). */
+bool air_isam_ssbo_enabled(void);
 
 /* On by default. Independent boot switches for the scalar clip plane and
  * Metal integer bit operations. Both participate in the disk cache key. */
