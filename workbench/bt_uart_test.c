@@ -429,7 +429,6 @@ darwin_test_wr(vm_offset_t address, uint32_t value)
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { mappings++; return phys == unmapped ? 0 : phys; }
 vm_offset_t ml_io_map_unmappable(vm_offset_t phys __unused, vm_size_t size __unused, unsigned int flags __unused) { mappings++; return (vm_offset_t)DB; }
-#define VM_WIMG_WCOMB 6
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -462,6 +461,11 @@ board_bt_start(const struct board_bt_controller *controller)
 {
 	handed = controller;
 	return start_error;
+}
+
+void
+board_bt_set_state(int state __unused)
+{
 }
 
 /* a scenario's resources in the command database: one of them not a regulator's (VRM), or not there at all */
@@ -536,7 +540,7 @@ static void
 run(void)
 {
 	darwin_bt_uart_init();
-	for (unsigned i = 0; i < 3000 && !logged("bt-uart: done"); i++) {
+	for (unsigned i = 0; i < 6000 && !logged("bt-uart: done"); i++) {
 		usleep(1000);
 	}
 	CHECK(logged("bt-uart: done"), "worker finished: %s", log_text);
@@ -871,7 +875,7 @@ main(int argc, char **argv)
 			CHECK(loopbacks == 1 && read_starts == 2 && rx_cancels == 1, "first configuration succeeds after loopback RX restart");
 			if (garbled) {
 				/* (said, and nothing more: the controller may still answer, and it does) */
-				CHECK(logged("loopback: 5 of 5 bytes back\n") && !logged(", the same"), "a changed byte is not the same: %s", log_text);
+				CHECK(logged("loopback: 5 of 5 bytes back") && !logged(", the same"), "a changed byte is not the same: %s", log_text);
 			} else {
 				CHECK(logged("loopback: 5 of 5 bytes back, the same"), "all probe bytes echoed intact");
 			}

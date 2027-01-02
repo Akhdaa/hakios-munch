@@ -34,6 +34,7 @@ static uint32_t rail[8];                /* each supply's RPMh address while a vo
 static uint32_t saved_rcg[5], saved_pins[5];
 static uint32_t saved_enable_cfg, saved_enable_io;
 static unsigned clock_level, clock_hz = 7372800;
+static uint8_t active_baud_code;        /* QCA NVM tag 17 baud code: 0 = 115200, 10 = 921600 */
 static struct darwin_cc gcc_cc = { .name = "gcc" };
 static struct darwin_cc_journal gcc_votes;      /* the votes clocks_on() added: dropped at cleanup */
 static bool rf_added;                   /* ... and so for the RF clock */
@@ -61,6 +62,8 @@ bt_wait_us(uint32_t us)
 #define M_ERRORS 0x3300002eu  /* command failure, overrun, illegal command, command abort */
 #define M_CANCELLED (1u << 4)
 #define M_ABORTED (1u << 5)
+#define S_CANCELLED (1u << 4)
+#define S_ABORTED (1u << 5)
 #define S_ERRORS 0x3300002eu
 
 static bool
@@ -424,8 +427,10 @@ uart_init(unsigned sampling, bool flow)
 		darwin_say("bt-uart: unsupported RX FIFO geometry\n");
 		return false;
 	}
+	bool is_sm8250 = strcmp(darwin_board()->soc, "sm8250") == 0;
 	for (unsigned i = 0; i < 4; i++) {
-		gpio_configure(W->uart_pins[i], W->uart_function, PULL_NONE, 2, false);
+		unsigned pull = is_sm8250 ? (i == 1 ? PULL_DOWN : i == 2 ? PULL_UP : PULL_NONE) : PULL_NONE;
+		gpio_configure(W->uart_pins[i], W->uart_function, pull, 2, false);
 	}
 	uart_changed = true;
 	wr(SE(0xe18), 0);                 /* GSI events off, FIFO mode */
@@ -623,12 +628,20 @@ uart_state(const char *when)
 	    gpio_get(W->uart_pins[1]), gpio_get(W->uart_pins[2]), gpio_get(W->uart_pins[3]));
 }
 
-/* Stop the read command and empty the receive FIFO, so the next configuration starts clean. */
+/* Stop the read command and empty the receive FIFO, so the next configuration starts clean.
+ * On SM8250 QUPv3, cancel can stay pending while RX is idle; fall back to abort (xiongnemo/hakios-alioth27 db5a65d). */
 static void
 uart_stop_rx(void)
 {
 	wr(SE(0x634), 1u << 2);         /* S_CMD_CTRL: cancel */
-	bt_wait_us(2000);
+	if (!wait_clear(SE(0x40), 0x1001, 500)) {
+		wr(SE(0x634), 1u << 1); /* S_CMD_CTRL: abort */
+		(void)wait_clear(SE(0x40), 0x1001, 500);
+		for (unsigned i = 0; i < 100 && !(rd(SE(0x640)) & S_ABORTED); i++) {
+			bt_wait_us(10);
+		}
+		wr(SE(0x20), 1);
+	}
 	for (unsigned i = 0; i < 64 && (rd(SE(0x804)) & 0x1ffffff); i++) {
 		(void)rd(SE(0x780));
 	}
@@ -655,8 +668,10 @@ uart_loopback(void)
 	unsigned got = 0;
 	bool same;
 
-	uart_stop_rx();
-	wr(SE(0x630), uart_rx_start_cmd());
+	if (strcmp(darwin_board()->soc, "sm8250") == 0) {
+		uart_stop_rx();
+		wr(SE(0x630), uart_rx_start_cmd());
+	}
 	wr(SE(0x22c), 3);
 	bt_wait_us(1000);
 	if (transmit(probe, sizeof(probe))) {
@@ -845,10 +860,11 @@ download(const char *name)
 		int changed;
 
 		memcpy(nvm_copy, data, (size_t)size);
-		changed = bt_qca_fit_nvm(nvm_copy, (uint32_t)size, 0, has_addr ? addr : NULL, said, sizeof(said));
+		changed = bt_qca_fit_nvm(nvm_copy, (uint32_t)size, active_baud_code, has_addr ? addr : NULL, said, sizeof(said));
 		if (changed >= 0) {
 			data = nvm_copy;
-			darwin_say("bt-uart: NVM fitted (%d tag%s): %s\n", changed, changed == 1 ? "" : "s", said);
+			darwin_say("bt-uart: NVM fitted (%d tag%s, baud code %u): %s\n", changed, changed == 1 ? "" : "s",
+			    active_baud_code, said);
 		}
 	}
 	count = bt_qca_segments((uint32_t)size);
@@ -870,10 +886,117 @@ download(const char *name)
 	return true;
 }
 
+/* Switch SM8250 QCA6390 ROM UART from 115200 to 921600 baud with CTS/RTS before firmware download
+ * (ported from xiongnemo/hakios-alioth27 db5a65d bt_qca6390_load.h). Cuts 205 KB rampatch time from ~22 s to ~2.5 s
+ * so BoardBluetooth publishes before bluetoothd starts. */
+static bool
+sm8250_set_fast_baud(void)
+{
+	static const uint8_t set_baud_921600[] = { 1, 0x48, 0xfc, 1, 10 };
+	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
+	unsigned noise = 0;
+
+	if (!rcg_changed || (rd(RCG(0x14)) & 1)) {
+		return false;
+	}
+	wr(SE(0x2ac), 0x80000002u);             /* hold manual RFR not-ready across baud transition */
+	if (!(rd(SE(0x2ac)) & 0x80000000u)) {
+		darwin_say("bt-uart: fast baud: manual RFR did not latch\n");
+		wr(SE(0x2ac), 0);
+		return false;
+	}
+	if (!transmit(set_baud_921600, sizeof(set_baud_921600))) {
+		darwin_say("bt-uart: fast baud: EDL_SET_BAUDRATE_CMD failed\n");
+		wr(SE(0x2ac), 0);
+		return false;
+	}
+	sleep_ms(10);
+	uart_stop_rx();
+	if (!wait_clear(RCG(0), 1, 500)) {
+		darwin_say("bt-uart: fast baud: RCG busy\n");
+		wr(SE(0x2ac), 0);
+		return false;
+	}
+	/* GPLL0_EVEN (300 MHz, src_sel=6) * 768 / 15625 = 14,745,600 Hz; div=1, 16x -> 921,600 baud. */
+	wr(RCG(8), 768);
+	wr(RCG(12), (~(15625u - 768u)) & 0xffff);
+	wr(RCG(16), (~15625u) & 0xffff);
+	wr(RCG(4), (saved_rcg[1] & ~0x371fu) | 0x2601);
+	wr(RCG(0), (saved_rcg[0] & 2u) | 1u);
+	if (!wait_clear(RCG(0), 1, 500)) {
+		darwin_say("bt-uart: fast baud: RCG update timed out\n");
+		wr(SE(0x2ac), 0);
+		return false;
+	}
+	wr(SE(0x48), 0x11);
+	wr(SE(0x4c), 0x11);
+	wr(SE(0x25c), 0);                       /* enable CTS/RTS hardware flow control */
+	wr(SE(0x648), 0xffffffff);
+	wr(SE(0x630), START_RFR);
+	wr(SE(0x2ac), 0);                       /* release manual RFR */
+	sleep_ms(5);
+	for (unsigned i = 0; i < 16; i++) {
+		uint32_t words = rd(SE(0x804)) & 0x1ffffff;
+		while (words--) {
+			(void)rd(SE(0x780));
+			noise++;
+		}
+		sleep_us(200);
+	}
+	rx_word = 0;
+	rx_left = 0;
+	wr(SE(0x648), 0xffffffff);
+	if (!transmit(getver, sizeof(getver)) || !wait_event(true, true)) {
+		darwin_say("bt-uart: fast baud: 921600 GETVER failed (noise=%u)\n", noise);
+		return false;
+	}
+	clock_hz = 14745600;
+	active_baud_code = 10;
+	darwin_say("bt-uart: switched to 921600 baud (CTS/RTS, noise=%u)\n", noise);
+	return true;
+}
+
+static bool
+sm8250_restore_slow_baud(void)
+{
+	static const uint8_t getver[] = { 1, 0, 0xfc, 1, 0x19 };
+
+	uart_stop_rx();
+	wr(SE(0x2ac), 0);
+	if (!wait_clear(RCG(0), 1, 500)) {
+		return false;
+	}
+	wr(RCG(8), 48);
+	wr(RCG(12), (~(125u - 48u)) & 0xffff);
+	wr(RCG(16), (~125u) & 0xffff);
+	wr(RCG(4), (saved_rcg[1] & ~0x371fu) | 0x2001);
+	wr(RCG(0), (saved_rcg[0] & 2u) | 1u);
+	if (!wait_clear(RCG(0), 1, 500)) {
+		return false;
+	}
+	clock_hz = 7372800;
+	active_baud_code = 0;
+	if (!bt_en_set_low() || !uart_init(16, false)) {
+		return false;
+	}
+	uart_stop_rx();
+	wr(SE(0x284), 0xf);
+	wr(SE(0x288), 0);
+	bt_byte_rx = true;
+	wr(SE(0x630), START_RFR);
+	if (!bt_en_raise()) {
+		return false;
+	}
+	uart_stop_rx();
+	wr(SE(0x630), START_RFR);
+	return transmit(getver, sizeof(getver)) && wait_event(true, true);
+}
+
 /* The patch, then the configuration, then HCI_Reset, after which the controller runs what it was given */
 static bool
 firmware(void)
 {
+	static const uint8_t disable_log[] = { 1, 0x17, 0xfc, 2, 0x14, 0 };
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
 
 	if (!download(W->rampatch)) {
@@ -883,6 +1006,14 @@ firmware(void)
 		sleep_ms(10);
 		if (!download(W->nvm)) {
 			return false;
+		}
+	}
+	if (strcmp(darwin_board()->soc, "sm8250") == 0) {
+		/* Stop QCA6390 diagnostic log traffic before HCI_Reset (xiongnemo/hakios-alioth27 db5a65d). */
+		uint8_t event[258];
+
+		if (transmit(disable_log, sizeof(disable_log))) {
+			(void)receive_event(event, now_us() + 500000, false);
 		}
 	}
 	darwin_say("bt-uart: sending HCI_Reset after the firmware\n");
@@ -913,6 +1044,7 @@ bt_cleanup(void)
 		wr(SE(0x614), 0);
 		wr(SE(0x644), 0);
 		wr(SE(0xe1c), 0);
+		wr(SE(0x2ac), 0);
 		wr(SE(0x48), 0);
 		wr(SE(0x4c), 0);
 		uart_changed = false;
@@ -1142,6 +1274,19 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		}
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {
+		active_baud_code = 0;
+		if (is_sm8250_boot) {
+			unsigned baud = 921600;
+
+			/* Boot-arg bt_baud=N: UART baud rate for SM8250 QCA6390 firmware download and HCI (default 921600; 115200 keeps ROM speed). */
+			PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
+			if (baud == 921600 && !sm8250_set_fast_baud()) {
+				darwin_say("bt-uart: falling back to 115200 baud after fast baud failed\n");
+				if (!sm8250_restore_slow_baud()) {
+					goto failed;
+				}
+			}
+		}
 		if (!firmware()) {
 			darwin_say("bt-uart: the firmware was not taken\n");
 			goto failed;
