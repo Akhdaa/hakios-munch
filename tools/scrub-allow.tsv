@@ -148,6 +148,7 @@ tools/mesa/metal/air/air_intrinsics.c	1af41e3d4b19236a6c00774154c069a890758490df
 tools/mesa/metal/air/air_metal.c	4704fb40c48ea1d84a37811fa92b08c65844125947359ed2147121ea6bb7ae42	Numeric constant, test vector or encoded format identifier.
 tools/mesa/metal/air/air_metal.c	64e32cc68e15fae99771fcadca5814406724db6cfd95c9ec49dbfe6a569ee6ca	Source identifier, numeric literal or documented format name.
 tools/mesa/metal/air/air_metal.c	b24eae812fdd0fb057a9481c09a04ff574f72ddfd4b6f810ceecc655f94f3a48	Source identifier, numeric literal or documented format name.
+tools/mesa/metal/ir3-fs-end-nops.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Upstream Mesa copyright header context line (Rob Clark).
 tools/mk-winboot.sh	3b4f6e099b12af10497f37bc208df2ca80f62ce711dccfabc1be9d9a5c30dcb3	Source expression, command template or runtime variable.
 tools/munch-bt-test-image.sh	e524ff2f4b2a2b66a4b374dd1bb7f22de95813ba19fa7372f61f22aa3ae5c102	Test fixture or test harness expression.
 tools/qmi-test/test-x55-sahara.py	48c4828cfa2bf3535101875416d8f2b183ce9c9b26be5cc1ad5e6b415bf7b864	Synthetic address in Sahara log-redaction regression test.
@@ -188,6 +189,8 @@ userland/src/net_test.m	af6a8c907d5885368d4694e163fe5a73c0d5ff3dfde415bd71833bc3
 userland/src/net_test.m	e539ce527dc8978bff7934cc05f30fc1b63a0f7549bc8287abc7ac869cc1c4af	Source identifier, numeric literal or documented format name.
 userland/src/net_test.m	fa15da7ba75d20f6f9d4ab33ba86eb8cf2350951b1a726ef6c77e960dde30600	Source identifier, numeric literal or documented format name.
 userland/src/redwood_anisette_util.h	acbb88c231c20718996aadf08f3aeb88400a9971631a31120a00f6705672a37a	Source identifier, numeric literal or documented format name.
+userland/src/replay_copy.h	9fd215c4299cc3ce56490d2b4bd7c19762797440ae63941a81e3a6f1bbeb6bf1	Numeric constant in microsecond rate calculation, not a serial.
+userland/src/replay_watch.h	16d1070fc4642dfd1f79fc958eb8e234519d034428f434d177d4d124fa8a9446	Watchdog ticket counter named serial, not a device serial.
 userland/src/var_store.c	caed5010bcc8b8981e09f1dcbb93d5396e0348f2198fce640e644970a976af6a	Source identifier, numeric literal or documented format name.
 userland/src/volte_rtp.c	9deff40d2bbee292d856a80049f40f850eb0b149645df305f18649a9a39f8fec	Source identifier, numeric literal or documented format name.
 userland/src/volte_rtp.c	f05d8c9571dc50f535d5d97d687ae731e4b3a86dfdcfeb9bd87668e1095f9455	Source identifier, numeric literal or documented format name.
@@ -228,4 +231,3 @@ xnuloader/loader.c	abb4093dd72a3e4bd3c23c4f51dff59faae073d429510aee7e4e9e0724cf1
 xnuloader/loader.c	b3411652eeb9ff4c3a79efc1bc97eaaf5b643afd5645b11e98ecc8278691cff2	Source identifier, numeric literal or documented format name.
 xnuloader/loader.c	d547bf19e965288c15390891ad114e0353f1f08aa87305cab077fc8ec26e75bb	Documented argument syntax or example placeholder.
 xnuloader/loader.c	e4f4978bc7add3bb3d751a32b5c9f77a637f295d9edffd9719130391d409c1fa	Documented argument syntax or example placeholder.
-tools/mesa/metal/ir3-fs-end-nops.patch	4b952dee355e5eee2a0bec100254081d01ebd7cd7846c1d9bd5f038bb87586ce	Upstream Mesa copyright header context line (Rob Clark).

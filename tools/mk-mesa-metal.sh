@@ -55,6 +55,7 @@ cp -r "$ROOT/tools/mesa/alioth-base/hakios-drm" mesa-$VERSION/src/hakios-drm
 cp -r "$ROOT/tools/mesa/metal/air" mesa-$VERSION/src/compiler/air
 STAMP=$(built_from)
 printf '#define AIR_SEED_BUILD_ID "%s"\n' "${STAMP%% *}" > mesa-$VERSION/src/compiler/air/air_seed_build.h
+printf '#define HAKIOS_MESA_BUILD_ID "%s"\n' "${STAMP%% *}" > mesa-$VERSION/src/freedreno/ir3/hakios_mesa_build.h
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging meson ninja

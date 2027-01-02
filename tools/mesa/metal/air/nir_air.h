@@ -48,6 +48,9 @@ const char *air_metallib_type_name(int type);
 
 /* -- what the translated shader expects of the runtime ---------------------- */
 
+/* Gallium storage images retain 16 slots even with wider compute views. */
+#define AIR_MAX_IMAGES 16
+
 enum air_resource_kind {
    AIR_RESOURCE_CONSTANT_BUFFER,    /* UBO at .index */
    AIR_RESOURCE_DEVICE_BUFFER,      /* SSBO at .index */
@@ -244,6 +247,9 @@ enum air_attribute_base_type {
    AIR_ATTRIB_INT,     /* `char`, `short`, `int` -- and the fallback with no type name */
    AIR_ATTRIB_UINT,    /* `uchar`, `ushort`, `uint` */
 };
+
+/* MTLVertexDescriptor's attributes[0..30] */
+#define AIR_MAX_VERTEX_ATTRIBUTES 31
 
 /* One member of a vertex function's `[[stage_in]]` struct: Metal's
  * `[[attribute(n)]]`.
@@ -445,6 +451,12 @@ struct air_to_nir_options {
     * predicate the module's air.static_init does not decide is a refusal. False: as before.
     */
    bool specialize;
+
+   /* Eagerly allocate bindings for every declared argument-buffer member instead
+    * of lazily binding only members read by the body. Used by rwa_module_argbufs
+    * so MTLArgumentEncoder exposes the full declared set layout.
+    */
+   bool interface_only;
 };
 
 /* (the K40's, 11-17) the kernel inputs of grid_inputs, 32-bit words at these byte offsets: the launch's first
@@ -550,6 +562,31 @@ bool air_split_locals_enabled(void);
  * multiply into the add after it and reassociate (air_to_nir.c fp_contract_licensed): a different last bit. Read
  * once a process; part of the translation cache's key (air_metal.c translate_disk). */
 bool air_fp_contract_enabled(void);
+
+/* Boot-arg metal_isam_ssbo=1 (HAKIOS_METAL_ISAM_SSBO=1 in a host build): 16- and 32-bit loads from a device buffer
+ * nothing in the stage can write are marked reorderable (air_to_nir.c sample_read_only_buffers), which ir3 reads
+ * through the texture cache (isam) and not around it (ldib). Off by default. Read once a process; part of the
+ * translation cache's key (air_metal.c translate_disk). */
+bool air_isam_ssbo_enabled(void);
+
+/* On by default. Independent boot switches for the scalar clip plane and
+ * Metal integer bit operations. Both participate in the disk cache key. */
+bool air_scalar_clip_enabled(void);
+bool air_integer_bits_enabled(void);
+
+struct air_fn_arg {
+   char name[64];
+   char type_name[96];
+   unsigned kind;       /* 0 = buffer/value, 2 = texture, 3 = sampler */
+   unsigned is_struct;  /* 1 if struct (excluding metal::texture/sampler) */
+};
+
+/* Extracts lightweight signature reflection (return type and argument names/types/kinds)
+ * directly from AIR bitcode without translating the body to NIR. */
+bool air_module_fn_signature(void *mem_ctx, const void *bitcode, size_t size,
+                             const char *entry, char *ret_type, size_t ret_type_size,
+                             struct air_fn_arg *out, unsigned max, unsigned *count,
+                             const char **error);
 
 #ifdef __cplusplus
 }

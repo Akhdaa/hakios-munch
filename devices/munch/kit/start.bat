@@ -21,6 +21,7 @@ echo    6  DSU: remove it
 echo    7  Fetch the phone's log (USB in the loader, or Wi-Fi while iOS runs)
 echo    8  Settings (settings.txt)
 echo    9  Reset local Apple ID identity (identity.json)
+echo   10  Install IPA (USB or Wi-Fi while iOS runs)
 echo    0  Exit
 echo.
 set "PICK="
@@ -35,6 +36,7 @@ if "%PICK%"=="6" goto remove
 if "%PICK%"=="7" goto phonelog
 if "%PICK%"=="8" goto settings
 if "%PICK%"=="9" goto resetid
+if "%PICK%"=="10" goto installipa
 if "%PICK%"=="0" goto done
 echo Not on the menu: %PICK%
 goto menu
@@ -131,6 +133,12 @@ echo  and generates a brand-new UUID and hardware key for the next boot.
 choice /C YN /N /M "Reset local Apple ID identity now? [Y/N]: "
 if errorlevel 2 goto menu
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command ". '%~dp0apps-push.ps1'; Reset-KitIdentity -Root '%~dp0'"
+echo.
+pause
+goto menu
+
+:installipa
+powershell.exe -STA -NoLogo -NoProfile -ExecutionPolicy Bypass -File ".\install-ipa.ps1"
 echo.
 pause
 goto menu

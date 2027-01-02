@@ -361,6 +361,9 @@ static TUNABLE(uint32_t, gFBOpaque, "fb_opaque", 0);
  * layer blended over it) and never treat an opaque layer 0 as hiding layers above it.
  */
 static TUNABLE(uint32_t, gLayersUp, "fb_layers_up", 0);
+/* (2027-01-02) a frame without any layer is black however iOS says so, not the boot logo that lies in the buffer
+ * frames are put together in (fb_starts_black()). fb_blank_black=0: as before. */
+static TUNABLE(uint32_t, gBlankBlack, "fb_blank_black", 1);
 /*
  * Based on xiongnemo/hakios-alioth 19a9ab8f (MiniIOMobileFramebuffer.cpp), MIT.
  * Boot-arg fb_compose=1 (off by default): two whole-display layers (layer 1 over layer 0) written in one pass.
@@ -738,6 +741,7 @@ public:
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
+	bool            fScanned;               /* a frame has been scanned out of its own surface (fb_starts_black()) */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
 	 * and copies it there, and whoever made the frame is back at the next one meanwhile. One
@@ -3601,13 +3605,31 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 	    (set & 1) && swapWord(swap, SWAP_SURFACE(0)) == 0 &&
 	    (fGraphics || (swapWord(swap, SWAP_SURFACE(1)) | swapWord(swap, SWAP_SURFACE(2)) |
 	    swapWord(swap, SWAP_SURFACE(3))) != 0);
+	fScanned = fScanned || direct != NULL;
+	bool blanked = false;
 	if (direct == NULL) {
 		if (fBack) beginBack();
 		cmdBegin();
 		colorBeginDraw();
-		if (clear) {
+		if (fGraphics || fScanned) {
+			static unsigned said;
+			uint32_t named = 0, there = 0;
+
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				named |= swapWord(swap, SWAP_SURFACE(layer)) != 0 ? 1u << layer : 0;
+				there |= surfaces[layer] != NULL ? 1u << layer : 0;
+			}
+			blanked = fb_starts_black(gBlankBlack != 0, fGraphics, fScanned, set, named, there);
+			if ((named & there) == 0 && said < 12) {
+				said++;
+				IOLog("MiniIOMobileFramebuffer: display: swap %u shows nothing: layers set %#x cleared %#x named %#x there %#x: %s\n",
+				    swapWord(swap, SWAP_ID), set, swapWord(swap, SWAP_LAYERS_CLEARED), named, there,
+				    blanked ? "black" : "our own buffer AS IT WAS (fb_blank_black=0)");
+			}
+		}
+		if (clear || blanked) {
 			/* Clear the composition target before blending any surviving layers. */
-			takeGraphics();
+			if (clear) takeGraphics();
 			prepareBack(true);
 			fillPixels(fBase, fRowBytes, fPanelWidth, fPanelHeight, 0);
 			cmdRows(0, fPanelHeight);
@@ -3645,7 +3667,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 		}
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
-			if (!clear && layer == 0 && layers == 0 && (set & 1) && fGraphics) {
+			if (!clear && !blanked && layer == 0 && layers == 0 && (set & 1) && fGraphics) {
 				prepareBack(true);
 				cmdRows(0, fPanelHeight);
 				for (uint32_t y = 0; y < fPanelHeight; y++) {

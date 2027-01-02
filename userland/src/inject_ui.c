@@ -33,6 +33,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #include "ram_log.h"
+#include "avc_register.h"       /* (2027-01-02: the software H.264 encoder, for applications that write movies) */
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
@@ -1103,11 +1104,39 @@ clear_broken_dyld_compact_info(void)
 	}
 }
 
+/*
+ * (2027-01-02) avc_sw: an application that writes a movie asks the VideoToolbox of its own process whether there is an encoder
+ * (src/avc_register.h). So it is made known there, once that framework is in the process, and off the thread that loads it.
+ */
+static void
+avc_registered(__unused void *none)
+{
+	avc_register();
+}
+
+static void
+avc_image(const struct mach_header *header, __unused intptr_t by)
+{
+	static bool seen;
+	static const char name[] = "/VideoToolbox.framework/VideoToolbox";
+	Dl_info info;
+	size_t length;
+
+	if (!seen && dladdr(header, &info) != 0 && info.dli_fname != NULL && (length = strlen(info.dli_fname)) >= sizeof(name) - 1 &&
+	    strcmp(info.dli_fname + length - (sizeof(name) - 1), name) == 0) {
+		dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), NULL, avc_registered);
+		seen = true;
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_ui_init(void)
 {
 	clear_broken_dyld_compact_info();
+	if (avc_wanted()) {
+		_dyld_register_func_for_add_image(avc_image);
+	}
 	size_t size = sizeof(args) - 1;
 	const char *value;
 

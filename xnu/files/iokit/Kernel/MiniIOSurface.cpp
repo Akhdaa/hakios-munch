@@ -91,6 +91,13 @@ enum {
 #define MINISURF_MAX_ALLOC      (512u << 20)
 #define MINISURF_ROW_ALIGN      64
 
+/* Adreno a6xx linear pitch alignment: max(64, bpe * 16) -- 64B for <=4 bpp, 128B for 8 bpp (RGBA16Float), 256B for 16 bpp */
+static inline uint64_t
+rowAlignFor(uint32_t bpe)
+{
+	return (uint64_t) bpe * 16 > MINISURF_ROW_ALIGN ? (uint64_t) bpe * 16 : MINISURF_ROW_ALIGN;
+}
+
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
 static IOLock *         gSurfaceLock;
@@ -206,8 +213,11 @@ static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 /* (the K40's, 11-16) boot-arg surf_wrap=0: surfaces around a client's pictures refused, as before methodWrapClientImage */
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
-/* (12-04) boot-arg surf_events=1: IOSurface shared events (selectors 36..42, 45); 0, the default: refused, as before */
-static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 0);
+/* (12-04, enabled by default on munch for IOSurfaceSharedEvent/MTLSharedEvent)
+ * boot-arg surf_events=0: refuse selectors 36..42, 45. */
+static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 1);
+/* A surface is in use for as long as a port for it lives (surfacePortUse() below). On since 2027-01-02, surface_port_use=0: not. */
+static TUNABLE(uint32_t, gSurfacePortUse, "surface_port_use", 1);
 
 void
 MiniIOSurfaceClearKept(void)
@@ -745,7 +755,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			p->elementHeight = (uint8_t) peh;
 			p->bytesPerRow = dictNumber(pd, "IOSurfacePlaneBytesPerRow", 0);
 			if (p->bytesPerRow == 0) {
-				p->bytesPerRow = alignUp((uint64_t) ((p->width + pew - 1) / pew) * p->bytesPerElement, MINISURF_ROW_ALIGN);
+				p->bytesPerRow = alignUp((uint64_t) ((p->width + pew - 1) / pew) * p->bytesPerElement, rowAlignFor(p->bytesPerElement));
 			}
 			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
 			if (p->size == 0) {
@@ -794,7 +804,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
 	if (bpr == 0) {
 		bpr = planeCount ? s->planes[0].bytesPerRow
-		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
+		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, rowAlignFor(bpe));
 	}
 	if (planeCount == 0) {
 		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
@@ -1065,6 +1075,31 @@ MiniIOSurfaceDropUse(MiniIOSurface * s)
 	MiniIOSurfaceUse(s, -1);
 }
 
+/*
+ * With the lock held. A port made for a surface is one more use of it, whoever holds the port, until the port is gone: the header
+ * of IOSurfaceCreateMachPort() says so ("Any live mach ports created from an IOSurfaceRef implicity increase the IOSurface's
+ * global use count by one until the port is deleted"). CoreVideo's pools hand out the next surface for which
+ * IOSurfaceIsInUse() is false. Without this there is a moment in which nobody is said to use it: the sender has let go and the
+ * other program has not taken it yet, and an application that writes a movie draws its next picture over one that is not encoded.
+ *
+ * Not so a port that is asked for with SURFACE_PORT_WIRES: an IOSurfaceWiringAssertion, kept so that the surface's memory stays,
+ * which goes to nobody.
+ */
+#define SURFACE_PORT_WIRES      1ull
+
+static bool
+surfacePortCounts(const MiniIOSurface * s, uint64_t options)
+{
+	return gSurfacePortUse != 0 && s->info.prohibitUseCount == 0 && !(options & SURFACE_PORT_WIRES);
+}
+
+static void
+surfacePortUse(MiniIOSurface * s, int delta)
+{
+	s->useCount[0] += delta;
+	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
+}
+
 MiniIOSurface *
 MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 {
@@ -1093,6 +1128,7 @@ class IOSurfaceSendRight : public OSObject
 	OSDeclareDefaultStructors(IOSurfaceSendRight);
 
 public:
+	bool            used;                   /* counted as a use of the surface (first: in the room OSObject leaves) */
 	MiniIOSurface * surface;
 
 	virtual bool
@@ -1104,11 +1140,19 @@ public:
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceSendRight, OSObject);
+static_assert(sizeof(IOSurfaceSendRight) == 24, "as large as it was: another size is another zone's");
 
 void
 IOSurfaceSendRight::free(void)
 {
-	MiniIOSurfaceDrop(surface);
+	if (surface != NULL) {
+		IOLockLock(gSurfaceLock);
+		if (used) {
+			surfacePortUse(surface, -1);
+		}
+		surfaceUnhold(surface);
+		IOLockUnlock(gSurfaceLock);
+	}
 	surface = NULL;
 	OSObject::free();
 }
@@ -1307,7 +1351,7 @@ public:
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 	virtual IOExternalTrap * getTargetAndTrapForIndex(IOService ** targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
-	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface);
+	static mach_port_name_t makeSendRight(task_t task, MiniIOSurface * surface, uint64_t options);
 };
 
 OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
@@ -1814,7 +1858,7 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 }
 
 mach_port_name_t
-IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
+IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s, uint64_t options)
 {
 	IOSurfaceSendRight * right;
 	mach_port_name_t name = 0;
@@ -1826,6 +1870,10 @@ IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
 	}
 	IOLockLock(gSurfaceLock);
 	surfaceHold(s);                         /* for as long as the send right exists */
+	right->used = surfacePortCounts(s, options);
+	if (right->used) {
+		surfacePortUse(s, 1);
+	}
 	IOLockUnlock(gSurfaceLock);
 	right->surface = s;
 	copyPortNameForObjectInTask(task, right, &name);
@@ -1836,7 +1884,7 @@ IOSurfaceRootUserClient::makeSendRight(task_t task, MiniIOSurface * s)
 mach_port_name_t
 MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface)
 {
-	return IOSurfaceRootUserClient::makeSendRight(task, surface);
+	return IOSurfaceRootUserClient::makeSendRight(task, surface, 0);
 }
 
 IOReturn
@@ -1852,7 +1900,7 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
-	name = makeSendRight(fTask, s);
+	name = makeSendRight(fTask, s, args->scalarInputCount >= 2 ? args->scalarInput[1] : 0);
 	if (s->traced) {
 		char procname[32] = "?";
 

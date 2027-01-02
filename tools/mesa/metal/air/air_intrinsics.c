@@ -23,9 +23,11 @@
 
 #include "air_private.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "nir_builtin_builder.h"
+#include "nir_format_convert.h"
 #include "util/u_math.h"
 
 /* the dot-separated parts of an air.* name, after "air." */
@@ -41,6 +43,24 @@ struct air_name {
    unsigned num;
    char part[AIR_MAX_PARTS][48];
 };
+
+/* Metal's sRGB unorm4x8 forms apply the curve to RGB only. The same
+ * intrinsics without the srgb qualifier keep all four channels linear. */
+static nir_def *
+unorm4x8_curve(nir_builder *b, const struct air_name *n, nir_def *v, bool pack)
+{
+   if (n->num < 3 || strcmp(n->part[2], "srgb"))
+      return v;
+   const char *e = getenv("HAKIOS_AIR_PACK_SRGB");
+   if (e && e[0] == '0')
+      return v;
+
+   nir_def *rgb = nir_trim_vector(b, v, 3);
+   rgb = pack ? nir_format_linear_to_srgb(b, nir_fsat(b, rgb))
+              : nir_format_srgb_to_linear(b, rgb);
+   return nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1),
+                   nir_channel(b, rgb, 2), nir_channel(b, v, 3));
+}
 
 static bool
 split_name(const char *name, struct air_name *out)
@@ -400,6 +420,27 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
 
    /* and a zero result is the dividend's zero */
    return nir_bcsel(b, nir_feq_imm(b, r, 0.0), sx, r);
+}
+
+/* NIR's bitfield instructions take 32-bit sources. A wider field may
+ * straddle the two words. Use ordinary shifts which nir_lower_int64 can
+ * split, keeping every shift in range even for [64,64) and [0,64). */
+static nir_def *
+air_field64(nir_builder *b, nir_def *x, nir_def *insert, nir_def *off, nir_def *bits, bool sign)
+{
+   nir_def *n = nir_u2u32(b, bits);
+   nir_def *start = nir_iand_imm(b, nir_u2u32(b, off), 63);
+   nir_def *pad = nir_iand_imm(b, nir_isub_imm(b, 64, n), 63);
+   nir_def *empty = nir_ieq_imm(b, n, 0);
+   if (insert) {
+      nir_def *mask = nir_ishl(b, nir_ushr(b, nir_imm_int64(b, -1), pad), start);
+      nir_def *lo = nir_iand(b, x, nir_inot(b, mask));
+      nir_def *hi = nir_iand(b, nir_ishl(b, insert, start), mask);
+      return nir_bcsel(b, empty, x, nir_ior(b, lo, hi));
+   }
+   nir_def *aligned = nir_ishl(b, nir_ushr(b, x, start), pad);
+   nir_def *result = sign ? nir_ishr(b, aligned, pad) : nir_ushr(b, aligned, pad);
+   return nir_bcsel(b, empty, nir_imm_int64(b, 0), result);
 }
 
 /* -- the families ------------------------------------------------------- */
@@ -823,7 +864,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else if (!strcmp(n->part[1], "snorm2x16"))
          r = nir_pack_snorm_2x16(&c->b, v);
       else if (!strcmp(n->part[1], "unorm4x8"))
-         r = nir_pack_unorm_4x8(&c->b, v);
+         r = nir_pack_unorm_4x8(&c->b, unorm4x8_curve(&c->b, n, v, true));
       else if (!strcmp(n->part[1], "snorm4x8"))
          r = nir_pack_snorm_4x8(&c->b, v);
       else {
@@ -844,9 +885,14 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "abs")) {
       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
    } else if (!strcmp(op, "abs_diff")) {
-      r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
-                    : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
-                               nir_umin(&c->b, a[0], a[1]));
+      /* The distance is unsigned. Taking abs after a signed subtraction
+       * loses the high bit if the two values straddle the signed limits. */
+      if (is_signed && air_integer_bits_enabled())
+         r = nir_isub(&c->b, nir_imax(&c->b, a[0], a[1]), nir_imin(&c->b, a[0], a[1]));
+      else
+         r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
+                       : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
+                                  nir_umin(&c->b, a[0], a[1]));
    } else if (!strcmp(op, "add_sat")) {
       r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "sub_sat")) {
@@ -881,9 +927,24 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       if (bits != 32)
          r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+      unsigned bits = a[0]->bit_size;
+      if (bits == 32 || !air_integer_bits_enabled()) {
+         r = nir_bitfield_reverse(&c->b, a[0]);
+      } else if (bits == 64) {
+         nir_def *lo = nir_unpack_64_2x32_split_x(&c->b, a[0]);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&c->b, a[0]);
+         r = nir_pack_64_2x32_split(&c->b, nir_bitfield_reverse(&c->b, hi),
+                                    nir_bitfield_reverse(&c->b, lo));
+      } else {
+         nir_def *rev = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0]));
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, rev, 32 - bits), bits);
+      }
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
+   } else if (!strcmp(op, "extract_bits") && a[0]->bit_size == 64 && air_integer_bits_enabled()) {
+      r = air_field64(&c->b, a[0], NULL, a[1], a[2], is_signed);
+   } else if (!strcmp(op, "insert_bits") && a[0]->bit_size == 64 && air_integer_bits_enabled()) {
+      r = air_field64(&c->b, a[0], a[1], a[2], a[3], false);
    } else if (!strcmp(op, "extract_bits")) {
       r = is_signed ? nir_ibitfield_extract(&c->b, a[0], nir_u2u32(&c->b, a[1]),
                                             nir_u2u32(&c->b, a[2]))
@@ -1029,6 +1090,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * into four extract_u8 and a divide.
        */
       r = nir_unpack_unorm_4x8(&c->b, a[0]);
+      r = unorm4x8_curve(&c->b, n, r, false);
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
    } else if (!strcmp(op, "unpack") && n->num >= 2 &&
@@ -1282,8 +1344,9 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return v && air_store_ptr(c, p, v, 0);
    }
 
+   const bool subtract = !strcmp(op, "sub");
    nir_atomic_op aop;
-   if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+   if (!strcmp(op, "add") || subtract) aop = nir_atomic_op_iadd;
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;
@@ -1295,6 +1358,17 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    nir_def *v = air_get_ssa(c, in->operands[2]);
    if (!v)
       return false;
+   if (subtract) {
+      const char *e = getenv("HAKIOS_AIR_ATOMIC_SUB");
+      if (e && e[0] == '0')
+         return air_error(c, "intrinsic: atomic sub");
+      if (v->bit_size != 32 || v->num_components != 1 ||
+          in->operands[2]->type->kind != AIR_TYPE_INT)
+         return air_error(c, "intrinsic: atomic sub requires a 32-bit integer");
+      /* Negate the operand modulo 2^32, preserving the single RMW and
+       * its returned pre-update value even for INT_MIN. */
+      v = nir_ineg(&c->b, v);
+   }
    nir_def *r;
    if (shared) {
       r = nir_shared_atomic(&c->b, v->bit_size, off, v, .atomic_op = aop);
@@ -1320,9 +1394,9 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, mesa_scope scope)
     * takes the same arguments and is the same barrier over the SIMD group
     * (Core Image's stdlib: simdgroup.barrier(2, 1)).
     */
-   uint64_t flags = 2;
-   if (in->num_operands > 1)
-      air_const_uint(in->operands[1], &flags); /* left alone when not readable */
+   uint64_t flags = 2;   /* left alone when not readable */
+   if (in->num_operands <= 1 || !air_const_uint(in->operands[1], &flags) || (flags & ~15ull))
+      c->ordered_ssbo = true;
 
    nir_variable_mode modes = 0;
    if (flags & 1)
@@ -2230,6 +2304,8 @@ static bool
 tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
            enum air_ptr_class want, struct air_ptr *out)
 {
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: argument %u missing", operand - 1);
    struct air_val *v = air_get(c, in->operands[operand]);
    if (!v)
       return false;
@@ -2630,6 +2706,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return air_error(c, "intrinsic: air.%s from a cube texture bound for sampling (a cube is read as a read-only "
                           "image only: a texturecube<T, access::read> argument)", n->part[0]);
 
+   /* a level query names no layer: every one has the same levels */
+   if (!strcmp(t.op, "lod")) {
+      ncoord -= t.is_array;
+      t.is_array = false;
+   }
+
    /* sample, gather, read: a texture instruction, or an image load */
    nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
    if (!coord)
@@ -2723,15 +2805,25 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       nir_def *offset = NULL, *ddx = NULL, *ddy = NULL, *min_lod = NULL, *level = NULL;
 
       if (t.grad) {
+         if (arg + 2 > in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing gradient operands", n->part[0]);
          ddx = air_get_ssa(c, in->operands[arg++]);
          ddy = air_get_ssa(c, in->operands[arg++]);
-         min_lod = air_get_ssa(c, in->operands[arg++]);
+         if (arg < in->num_operands && in->operands[arg]->type &&
+             (in->operands[arg]->type->kind == AIR_TYPE_FLOAT ||
+              in->operands[arg]->type->kind == AIR_TYPE_HALF)) {
+            min_lod = air_get_ssa(c, in->operands[arg++]);
+         } else {
+            min_lod = nir_imm_float(&c->b, 0.0f);
+         }
          if (!ddx || !ddy || !min_lod)
             return false;
          if (!t.no_offset) {
             if (!tex_flag(c, in, arg, &has_offset))
                return false;
             arg++;
+            if (arg >= in->num_operands)
+               return air_error(c, "intrinsic: air.%s missing offset operand", n->part[0]);
             if (!(offset = air_get_ssa(c, in->operands[arg++])))
                return false;
          }
@@ -2740,14 +2832,26 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
             if (!tex_flag(c, in, arg, &has_offset))
                return false;
             arg++;
+            if (arg >= in->num_operands)
+               return air_error(c, "intrinsic: air.%s missing offset operand", n->part[0]);
             if (!(offset = air_get_ssa(c, in->operands[arg++])))
                return false;
          }
          if (!tex_flag(c, in, arg, &is_level))
             return false;
          arg++;
+         if (arg >= in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing level operand", n->part[0]);
          level = air_get_ssa(c, in->operands[arg++]);
-         min_lod = air_get_ssa(c, in->operands[arg++]);
+         /* Older precompiled AIR (2.0-2.2, e.g. TikTok) omits trailing min_lod
+          * or passes an integer flags operand instead of a float min_lod. */
+         if (arg < in->num_operands && in->operands[arg]->type &&
+             (in->operands[arg]->type->kind == AIR_TYPE_FLOAT ||
+              in->operands[arg]->type->kind == AIR_TYPE_HALF)) {
+            min_lod = air_get_ssa(c, in->operands[arg++]);
+         } else {
+            min_lod = nir_imm_float(&c->b, 0.0f);
+         }
          if (!level || !min_lod)
             return false;
       }
@@ -2804,6 +2908,8 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          if (!tex_flag(c, in, arg, &has_offset))
             return false;
          arg++;
+         if (arg >= in->num_operands)
+            return air_error(c, "intrinsic: air.%s missing offset operand", n->part[0]);
          if (!(offset = air_get_ssa(c, in->operands[arg++])))
             return false;
       }
@@ -2811,11 +2917,20 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
       op = nir_texop_tg4;
+   } else if (!strcmp(t.op, "lod")) {
+      /* calculate_clamped_lod and calculate_unclamped_lod: the two components
+       * of NIR's query, picked below (2027-01-01: they were read as a fetch
+       * and answered 0) */
+      op = nir_texop_lod;
+      dest_type = nir_type_float32;
+      dest_bits = 32;
    } else {
       /* read: a fetch by integer coordinate, with a level or a sample. Neither
        * has to be a constant -- read_texture_2d_ms is called with a computed
        * sample index throughout AppleMetalGLRenderer.
        */
+      if (arg >= in->num_operands)
+         return air_error(c, "intrinsic: air.%s missing level/sample operand", n->part[0]);
       nir_def *which = air_get_ssa(c, in->operands[arg++]);
       if (!which)
          return false;
@@ -2873,6 +2988,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    nir_builder_instr_insert(&c->b, &tex_instr->instr);
 
    nir_def *res = &tex_instr->def;
+   if (op == nir_texop_lod) {
+      res = nir_channel(&c->b, res, strstr(n->part[0], "unclamped") != NULL);
+      if (value_type->kind == AIR_TYPE_HALF)
+         res = nir_f2f16(&c->b, res);
+      nir_comps = 1;
+   }
    unsigned want = air_nir_components(value_type);
    if (want < nir_comps)
       res = nir_trim_vector(&c->b, res, want);
@@ -3199,8 +3320,10 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return barrier_op(c, in, SCOPE_WORKGROUP);
    if (n.num >= 2 && !strcmp(n.part[0], "simdgroup") && !strcmp(n.part[1], "barrier"))
       return barrier_op(c, in, SCOPE_SUBGROUP);
-   if (!strcmp(n.part[0], "atomic"))
+   if (!strcmp(n.part[0], "atomic")) {
+      c->ordered_ssbo = true;   /* a fence too, and an atomic load may end as a plain load_ssbo */
       return atomic_op(c, in, &n);
+   }
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
    /* (W10 P3.3) simdgroup_matrix, simdgroup_async_copy and its events */

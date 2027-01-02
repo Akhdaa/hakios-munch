@@ -68,6 +68,8 @@ jobs:
           python3 tools/docs-check.py
       - name: The Metal plug-in's reading of a .metallib refuses every file cut short or bent (sanitizers)
         run: sh tools/metallib-test.sh
+      - name: Metal driver diagnostic heap guard tests
+        run: sh userland/tests/metal_heap.sh
       - name: APFS tools self-test
         run: |
           [ -x tools/apfs/run-tests.sh ] && tools/apfs/run-tests.sh || echo "no self-test on this runner"

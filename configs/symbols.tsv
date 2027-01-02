@@ -207,6 +207,7 @@ FB_BACKLIGHT	arg	fb_backlight	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inj
 FB_BEAM	arg	fb_beam	GPU and display	k	MiniIOMobileFramebuffer.cpp	frames written to the panel's memory whenever their beat comes, as before
 FB_BEAT	arg	fb_beat	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_BIND	arg	fb_bind	GPU and display	k	MiniIOMobileFramebuffer.cpp	bind the first three helpers to XNU CPUs 1-3 when they are online
+FB_BLANK_BLACK	arg	fb_blank_black	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_CA_HZ	arg	fb_ca_hz	GPU and display	k	MiniIOMobileFramebuffer.cpp	the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's
 FB_CLEAR_SYNC	arg	fb_clear_sync	GPU and display	k	MiniIOMobileFramebuffer.cpp	compose a cleared layer on black before publishing the remaining layers (default 0)
 FB_CMD_SYNC	arg	fb_cmd_sync	GPU and display	k	MiniIOMobileFramebuffer.cpp	stage single-buffer Munch composition and wait for a command-mode copy window (default 0)
@@ -455,6 +456,7 @@ METAL_IR3_DEBUG	arg	metal_ir3_debug	User space	u	alioth_metal.m
 METAL_IR3_NO_EI	arg	metal_ir3_no_ei	User space	u	alioth_metal.m	
 METAL_IR3_STATS	arg	metal_ir3_stats	User space	u	alioth_metal.m	1 prints per-shader ir3 compile/cache statistics to the console.
 METAL_IR3_THREADS	arg	metal_ir3_threads	User space	u	alioth_metal.m	
+METAL_ISAM_SSBO	arg	metal_isam_ssbo	User space	u	alioth_metal.m	a 16- or 32-bit load from a `device const` buffer goes through the texture cache (ir3's isam), not past it (ldib), in a stage that writes no device
 METAL_KEEP_DESC	arg	metal_keep_desc	User space	u	alioth_metal.m	
 METAL_LAZY_MEMORYLESS	arg	metal_lazy_memoryless	User space	u	alioth_metal.m	
 METAL_LOOP_CAP	arg	metal_loop_cap	User space	u	alioth_metal.m	
@@ -719,6 +721,7 @@ PSCI_PROBE	arg	psci_probe	CPU, memory and boot	k	loader_return.c
 RAMFS_KEEP_MB	arg	ramfs_keep_mb	User space	k	ramfs.c	
 RAMFS_MB	arg	ramfs_mb	User space	k	ramfs.c	
 RAMFS_PHYSMAP	arg	ramfs_physmap	User space	k	ramfs.c	
+RAMFS_SECLUDE	arg	ramfs_seclude	User space	k	ramfs.c	
 RAMFS_SWAP	arg	ramfs_swap	User space	k	ramfs.c	
 RD	arg	rd	CPU, memory and boot	kl	(patch),loader.c	
 REC_MB	arg	rec_mb	GPU and display	k	MiniIOMobileFramebuffer.cpp	
@@ -732,6 +735,7 @@ REC_STEP	arg	rec_step	GPU and display	k	MiniIOMobileFramebuffer.cpp
 REFRESH_IDLE	arg	refresh_idle	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 REFRESH_IDLE_MS	arg	refresh_idle_ms	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 REGTRACE	arg	regtrace	CPU, memory and boot	k	(patch)	
+REPLAY_DISPLAY	arg	replay_display	User space	u	init.c,inject.c	
 RETURN_CPU	arg	return_cpu	CPU, memory and boot	k	loader_return.c	
 RETURN_PANIC	arg	return_panic	CPU, memory and boot	k	loader_return.c	
 RETURN_TRACE	arg	return_trace	User space	k	hakios.munch_flip.c	on the way back to the loader (loader_return.c), whether INTF_1 still sends frames after each step
@@ -791,6 +795,7 @@ STATE_SHADERS	arg	state_shaders	User space	u	ipainstall.m	1 saves compiled shade
 SURF_CLEAR	arg	surf_clear	GPU and display	k	MiniIOSurface.cpp	kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes)
 SURF_EVENTS	arg	surf_events	GPU and display	k	MiniIOSurface.cpp	1 enables MiniIOSurface shared events and listener delivery.
 SURF_WRAP	arg	surf_wrap	GPU and display	k	MiniIOSurface.cpp	
+SURFACE_PORT_USE	arg	surface_port_use	GPU and display	k	MiniIOSurface.cpp	
 SURFTRACE	arg	surftrace	GPU and display	k	MiniIOSurface.cpp	log the first N surfaces created (default 24)
 SURFTRACE_OF	arg	surftrace_of	GPU and display	k	MiniIOSurface.cpp	
 SWITCHER_WALLPAPER	arg	switcher_wallpaper	User space	u	inject_sb.c	

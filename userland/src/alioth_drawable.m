@@ -364,7 +364,9 @@ rwd_plane_format_bytes(unsigned metal)
 	switch (metal) {
 	case 1:  case 10: case 11: case 12: case 13: return 1;   /* A8, R8 (sRGB), R8 snorm/uint */
 	case 20: case 22: case 23: case 30: case 31: case 32: case 33: return 2;   /* R16, RG8 (sRGB, snorm, uint) */
-	case 60: case 62: case 63: return 4;   /* RG16 */
+	case 53: case 54: case 55: case 60: case 62: case 63: return 4;   /* R32 uint/sint/float, RG16 */
+	case 103: case 104: case 105: return 8;   /* RG32 uint/sint/float */
+	case 123: case 124: case 125: return 16;  /* RGBA32 uint/sint/float */
 	default: return 0;
 	}
 }
@@ -460,7 +462,13 @@ static const struct rwd_format rwd_formats[] = {
 	{  81, 'BGRA', 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB" },
 	{  90, 'R10k', 4, 0, "a ten-bit RGB format" },
 	{  94, 'l10r', 4, 1, "a ten-bit RGB format" },
+	{  53, 'L032', 4, 0, "MTLPixelFormatR32Uint" },
+	{  54, 'L032', 4, 0, "MTLPixelFormatR32Sint" },
+	{  55, 'L00f', 4, 0, "MTLPixelFormatR32Float" },
 	{ 115, 'RGhA', 8, 0, "MTLPixelFormatRGBA16Float" },
+	{ 123, 'RGfA', 16, 0, "MTLPixelFormatRGBA32Uint" },
+	{ 124, 'RGfA', 16, 0, "MTLPixelFormatRGBA32Sint" },
+	{ 125, 'RGfA', 16, 0, "MTLPixelFormatRGBA32Float" },
 	{ 550, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 551, 'b3a8', 4, 1, "a ten-bit XR format" },
 	{ 552, 'w40a', 4, 1, "a ten-bit XR format" },
@@ -522,6 +530,27 @@ rwd_gray_on(void)
 	return rwd_gray_state;
 }
 
+/*
+ * CoreImage wraps 4-bpp 8-bit IOSurfaces as BGRA8Unorm (80/81) or RGBA8Unorm
+ * (70/71) and applies channel swizzling inside its own shader (e.g. Photos Edit
+ * allocates kCVPixelFormatType_32ARGB = 0x00000020 via NeutrinoCore and imports
+ * it as MTLPixelFormat 80). Import these raw 4-bpp pairs without swizzling.
+ */
+static const struct rwd_format rwd_ci_reinterp_formats[] = {
+	{  80, 0x00000020u, 4, 0, "MTLPixelFormatBGRA8Unorm (CoreImage 32ARGB)" },
+	{  81, 0x00000020u, 4, 0, "MTLPixelFormatBGRA8Unorm_sRGB (CoreImage 32ARGB)" },
+	{  70, 0x00000020u, 4, 0, "MTLPixelFormatRGBA8Unorm (CoreImage 32ARGB)" },
+	{  71, 0x00000020u, 4, 0, "MTLPixelFormatRGBA8Unorm_sRGB (CoreImage 32ARGB)" },
+	{  80, 'ABGR',      4, 0, "MTLPixelFormatBGRA8Unorm (CoreImage ABGR)" },
+	{  81, 'ABGR',      4, 0, "MTLPixelFormatBGRA8Unorm_sRGB (CoreImage ABGR)" },
+	{  70, 'ABGR',      4, 0, "MTLPixelFormatRGBA8Unorm (CoreImage ABGR)" },
+	{  71, 'ABGR',      4, 0, "MTLPixelFormatRGBA8Unorm_sRGB (CoreImage ABGR)" },
+	{  80, 'RGBA',      4, 0, "MTLPixelFormatBGRA8Unorm (CoreImage RGBA)" },
+	{  81, 'RGBA',      4, 0, "MTLPixelFormatBGRA8Unorm_sRGB (CoreImage RGBA)" },
+	{  70, 'BGRA',      4, 0, "MTLPixelFormatRGBA8Unorm (CoreImage BGRA)" },
+	{  71, 'BGRA',      4, 0, "MTLPixelFormatRGBA8Unorm_sRGB (CoreImage BGRA)" },
+};
+
 /* a row of either table that pairs this Metal format with this surface FourCC (the grey ones only with the switch):
  * its bytes a pixel and 0, or -1 */
 static int
@@ -531,6 +560,13 @@ rwd_format_pair(unsigned metal_pixel_format, uint32_t surface_fourcc, unsigned *
 		if (rwd_formats[i].metal == metal_pixel_format && rwd_formats[i].fourcc == surface_fourcc &&
 		    !rwd_formats[i].substituted) {
 			*bytes_per_pixel = rwd_formats[i].bytes_per_pixel;
+			return 0;
+		}
+	}
+	for (size_t i = 0; i < sizeof(rwd_ci_reinterp_formats) / sizeof(rwd_ci_reinterp_formats[0]); i++) {
+		if (rwd_ci_reinterp_formats[i].metal == metal_pixel_format &&
+		    rwd_ci_reinterp_formats[i].fourcc == surface_fourcc) {
+			*bytes_per_pixel = rwd_ci_reinterp_formats[i].bytes_per_pixel;
 			return 0;
 		}
 	}
@@ -773,23 +809,34 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	}
 	if (planar) {
 		unsigned bpp = rwd_plane_format_bytes(want->pixel_format);
+		int packed_alias = (pl.element_bytes > 0 && bpp > pl.element_bytes && (bpp % pl.element_bytes) == 0);
 
-		if (bpp == 0 || bpp != pl.element_bytes) {
+		if (bpp == 0 || (bpp != pl.element_bytes && !packed_alias)) {
 			rwd_say(why, why_size, "plane %lu of surface %u has elements of %u bytes, and Metal format %u is %s",
 			    plane, id, pl.element_bytes, want->pixel_format, bpp == 0 ? "not one a plane is read as here" :
 			    "another size");
 			return NULL;
 		}
-		/* (12-09, W9) no LARGER than the plane; a smaller texture lies over its top-left corner (rwd_padded_note) */
-		if (want->width > pl.width || want->height > pl.height) {
-			rwd_say(why, why_size, "plane %lu of surface %u is %ux%u and the descriptor asks for %ux%u, which is "
-			    "larger", plane, id, pl.width, pl.height, want->width, want->height);
-			return NULL;
+		/* (12-09, W9) no LARGER than the plane; a smaller texture lies over its top-left corner (rwd_padded_note).
+		 * For packed byte-aliasing (e.g. R32Uint over a 1-byte plane), check byte width against row_bytes. */
+		if (packed_alias) {
+			if ((uint64_t)want->width * bpp > pl.row_bytes || want->height > pl.height) {
+				rwd_say(why, why_size, "plane %lu of surface %u (%ux%u, %u bytes/row) is too small for %ux%u of %u-byte elements",
+				    plane, id, pl.width, pl.height, pl.row_bytes, want->width, want->height, bpp);
+				return NULL;
+			}
+		} else {
+			if (want->width > pl.width || want->height > pl.height) {
+				rwd_say(why, why_size, "plane %lu of surface %u is %ux%u and the descriptor asks for %ux%u, which is "
+				    "larger", plane, id, pl.width, pl.height, want->width, want->height);
+				return NULL;
+			}
+			rwd_padded_note(id, pl.width, pl.height, want);
 		}
-		rwd_padded_note(id, pl.width, pl.height, want);
-		if (pl.row_bytes % 64 != 0 || pl.row_bytes < pl.width * bpp) {
-			rwd_say(why, why_size, "plane %lu of surface %u has rows of %u bytes: freedreno takes multiples of 64 "
-			    "holding %u", plane, id, pl.row_bytes, pl.width * bpp);
+		const unsigned align = bpp * 16 > 64 ? bpp * 16 : 64;
+		if (pl.row_bytes % align != 0 || pl.row_bytes < (packed_alias ? want->width : pl.width) * bpp) {
+			rwd_say(why, why_size, "plane %lu of surface %u has rows of %u bytes: freedreno takes multiples of %u "
+			    "holding %u", plane, id, pl.row_bytes, align, (packed_alias ? want->width : pl.width) * bpp);
 			return NULL;
 		}
 		connection = rwd_shared_connection();
@@ -852,6 +899,7 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	 * 'LA08', 10 with 'L008' as with 'A008' (the grey rows only with metal_gray_surfaces=1).
 	 * Core Image also allocates formatless IOSurfaces (pixelFormat == 0) specifying only bytesPerElement (e.g. 8 for
 	 * MTLPixelFormatRGBA16Float): accept those when the surface's bytes-per-element matches the Metal format. */
+	int nonplanar_packed_alias = 0;
 	if (surface.pixelFormat == 0) {
 		size_t bpe = rwd_surface_bpe(iosurface);
 
@@ -860,24 +908,43 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 			    "format %u needs %u bytes/pixel", id, bpe, want->pixel_format, bytes_per_pixel);
 			return NULL;
 		}
-	} else if (surface.pixelFormat != fourcc && rwd_format_pair(want->pixel_format, surface.pixelFormat, &bytes_per_pixel) != 0) {
-		unsigned char c0 = (unsigned char)(surface.pixelFormat >> 24);
-		unsigned char c1 = (unsigned char)(surface.pixelFormat >> 16);
-		unsigned char c2 = (unsigned char)(surface.pixelFormat >> 8);
-		unsigned char c3 = (unsigned char)surface.pixelFormat;
+	} else if (surface.pixelFormat != fourcc) {
+		size_t bpe = rwd_surface_bpe(iosurface);
 
-		if (c0 >= 0x20 && c0 < 0x7f && c1 >= 0x20 && c1 < 0x7f && c2 >= 0x20 && c2 < 0x7f && c3 >= 0x20 && c3 < 0x7f) {
-			rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is '%c%c%c%c'", id,
-			    c0, c1, c2, c3, want->pixel_format, (char)(fourcc >> 24),
-			    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
-		} else {
-			rwd_say(why, why_size, "surface %u is 0x%08x and Metal format %u is '%c%c%c%c'", id,
-			    surface.pixelFormat, want->pixel_format, (char)(fourcc >> 24),
-			    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
+		if (rwd_format_pair(want->pixel_format, surface.pixelFormat, &bytes_per_pixel) != 0) {
+			if (bpe > 0 && bytes_per_pixel > bpe && (bytes_per_pixel % bpe) == 0 &&
+			    (uint64_t)want->width * bytes_per_pixel <= surface.rowBytes &&
+			    want->height <= surface.height) {
+				nonplanar_packed_alias = 1;
+			} else {
+				unsigned char c0 = (unsigned char)(surface.pixelFormat >> 24);
+				unsigned char c1 = (unsigned char)(surface.pixelFormat >> 16);
+				unsigned char c2 = (unsigned char)(surface.pixelFormat >> 8);
+				unsigned char c3 = (unsigned char)surface.pixelFormat;
+
+				if (c0 >= 0x20 && c0 < 0x7f && c1 >= 0x20 && c1 < 0x7f && c2 >= 0x20 && c2 < 0x7f && c3 >= 0x20 && c3 < 0x7f) {
+					rwd_say(why, why_size, "surface %u is '%c%c%c%c' and Metal format %u is '%c%c%c%c'", id,
+					    c0, c1, c2, c3, want->pixel_format, (char)(fourcc >> 24),
+					    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
+				} else {
+					rwd_say(why, why_size, "surface %u is 0x%08x and Metal format %u is '%c%c%c%c'", id,
+					    surface.pixelFormat, want->pixel_format, (char)(fourcc >> 24),
+					    (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc);
+				}
+				return NULL;
+			}
 		}
-		return NULL;
+		if (!nonplanar_packed_alias && bpe != 0 && bpe != bytes_per_pixel) {
+			rwd_say(why, why_size, "surface %u is 0x%08x (%zu bytes/element) and Metal format %u needs %u bytes/pixel",
+			    id, surface.pixelFormat, bpe, want->pixel_format, bytes_per_pixel);
+			return NULL;
+		}
 	}
-	if (rwd_surface_fits_adreno(&surface, bytes_per_pixel, why, why_size) != 0) {
+	struct rwd_surface fit_surface = surface;
+	if (nonplanar_packed_alias) {
+		fit_surface.width = want->width;
+	}
+	if (rwd_surface_fits_adreno(&fit_surface, bytes_per_pixel, why, why_size) != 0) {
 		return NULL;
 	}
 	/*

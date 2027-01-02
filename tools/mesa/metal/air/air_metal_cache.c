@@ -14,6 +14,7 @@
 #include "util/mesa-sha1.h"
 #include "util/os_time.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -32,12 +33,48 @@ air_disk_seed_path(char path[AIR_DISK_PATH_MAX], const char *base)
    return n > 0 && n < AIR_DISK_PATH_MAX;
 }
 
+static void
+prune_old_app_dirs(const char *base, const char *keep_name)
+{
+   DIR *d = opendir(base);
+   if (!d)
+      return;
+   struct dirent *ent;
+   while ((ent = readdir(d)) != NULL) {
+      if (strncmp(ent->d_name, "hakios-air-", 11) != 0 || strcmp(ent->d_name, keep_name) == 0)
+         continue;
+      char sub[AIR_DISK_PATH_MAX + 256];
+      int n = snprintf(sub, sizeof(sub), "%s/%s", base, ent->d_name);
+      if (n < 0 || n >= (int)sizeof(sub))
+         continue;
+      DIR *sd = opendir(sub);
+      if (!sd)
+         continue;
+      struct dirent *f;
+      while ((f = readdir(sd)) != NULL) {
+         if (strcmp(f->d_name, ".") == 0 || strcmp(f->d_name, "..") == 0)
+            continue;
+         char fp[AIR_DISK_PATH_MAX + 512];
+         int fn = snprintf(fp, sizeof(fp), "%s/%s", sub, f->d_name);
+         if (fn >= 0 && fn < (int)sizeof(fp))
+            unlink(fp);
+      }
+      closedir(sd);
+      rmdir(sub);
+   }
+   closedir(d);
+}
+
 void
 air_disk_cache_open(struct air_disk_cache *cache, const char *seed_base, void *library_symbol)
 {
    const char *e = getenv("HAKIOS_AIR_DISK"), *base = getenv("MESA_SHADER_CACHE_DIR");
    const char *off = getenv("MESA_SHADER_CACHE_DISABLE");
-   if ((e && e[0] == '0') || (off && (off[0] == 't' || off[0] == '1')))
+   /* Keep rollback runs from reading or populating the default translation cache. */
+   const char *srgb = getenv("HAKIOS_AIR_PACK_SRGB");
+   const char *sub = getenv("HAKIOS_AIR_ATOMIC_SUB");
+   if ((e && e[0] == '0') || (off && (off[0] == 't' || off[0] == '1')) ||
+       (srgb && srgb[0] == '0') || (sub && sub[0] == '0'))
       return;
 
    char dir[AIR_DISK_PATH_MAX];
@@ -45,15 +82,22 @@ air_disk_cache_open(struct air_disk_cache *cache, const char *seed_base, void *l
    if (air_disk_seed_path(dir, seed_base) && stat(dir, &st) == 0 && S_ISDIR(st.st_mode))
       strcpy(cache->seed_dir, dir);
 
-   uint32_t t = 0;
-   if (!base || !*base || !disk_cache_get_function_timestamp(library_symbol, &t))
+   (void)library_symbol;
+   if (!base || !*base)
       return;
-   int n = snprintf(dir, sizeof(dir), "%s/hakios-air-%08x", base, t);
-   if (n < 0 || n >= sizeof(dir))
+   /* (the build, not the file's time: mkapfs.py gives every file of the image the same mtime, so the
+    * old key named one directory for every build and a fixed translator never ran over kept data) */
+   char keep_name[48];
+   snprintf(keep_name, sizeof(keep_name), "hakios-air-%.16s", AIR_SEED_BUILD_ID);
+   int n = snprintf(dir, sizeof(dir), "%s/%s", base, keep_name);
+   if (n < 0 || n >= (int)sizeof(dir))
       return;
    if ((mkdir(base, 0755) != 0 && errno != EEXIST) || (mkdir(dir, 0755) != 0 && errno != EEXIST))
       return;
    strcpy(cache->app_dir, dir);
+   static int pruned = 0;
+   if (!__atomic_exchange_n(&pruned, 1, __ATOMIC_RELAXED))
+      prune_old_app_dirs(base, keep_name);
 }
 
 /* the file's bytes after its header, malloc'd, when it is whole; NULL otherwise */
@@ -126,13 +170,17 @@ air_translate_disk(struct air_disk_cache *cache, void *mem_ctx, const void *bitc
    uint8_t digest[SHA1_DIGEST_LENGTH];
    char hex[SHA1_DIGEST_STRING_LENGTH];
    const char *e = entry ? entry : "";
-   const uint8_t flags[5] = { opts->module_constants, opts->grid_inputs, opts->library_wrapper, software,
-                              opts->specialize };
+   const uint8_t flags[6] = { opts->module_constants, opts->grid_inputs, opts->library_wrapper, software,
+                              opts->specialize, opts->interface_only };
 
    _mesa_sha1_init(&sha);
    _mesa_sha1_update(&sha, bitcode, size);
    _mesa_sha1_update(&sha, e, strlen(e) + 1);
    _mesa_sha1_update(&sha, flags, sizeof(flags));
+   if (air_scalar_clip_enabled())
+      _mesa_sha1_update(&sha, "scalar-clip", 11);
+   if (air_integer_bits_enabled())
+      _mesa_sha1_update(&sha, "integer-bits", 12);
    /* Preserve the baseline key when both switches are off. */
    if (air_pointer_slots_enabled())
       _mesa_sha1_update(&sha, "ptr-slots", 9);
@@ -144,6 +192,8 @@ air_translate_disk(struct air_disk_cache *cache, void *mem_ctx, const void *bitc
       _mesa_sha1_update(&sha, "split-locals", 12);
    if (air_fp_contract_enabled())     /* (2026-12-22, metal_fp_contract=1: the same) */
       _mesa_sha1_update(&sha, "fp-contract", 11);
+   if (air_isam_ssbo_enabled())       /* (metal_isam_ssbo=1: the same) */
+      _mesa_sha1_update(&sha, "isam-ssbo", 9);
    if (air_simd32_width()) {          /* (alioth W10 P3.5, metal_simd32: the cluster's width is part of the key) */
       char k[16];
       _mesa_sha1_update(&sha, k, (size_t)snprintf(k, sizeof(k), "simd32-%u", air_simd32_width()));
