@@ -392,6 +392,7 @@ mutate_test() {
 	fi
 	[ "$failed" -ne 0 ] || echo "mutate.sh: 5 checks, ok"
 }
+job "display_pace_test" bash -c "set -euo pipefail; ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra -I\"$HERE/../drivers/iokit\" \"$HERE/display_pace_test.cpp\" -o \"$WORK/display_pace_test\"; \"$WORK/display_pace_test\""
 job "mutate.sh (on Documentation/examples/example_led.c)" mutate_test
 
 show_ended all

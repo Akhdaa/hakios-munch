@@ -150,6 +150,9 @@ public:
 	uint32_t                        writers;
 	bool                            refreshSnapshot(void);
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	uint32_t                        promised;       /* submissions that will draw into it, not given yet (BoardGPU.cpp promise()) */
+	volatile bool                   everShown;      /* a swap has had it on the panel (MiniIOMobileFramebuffer show()) */
+	bool                            displayFrame;
 	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
@@ -235,6 +238,8 @@ void            MiniIOSurfaceClearKept(void);
 extern "C" uint64_t MiniIOSurfaceDrainKept(bool try_lock);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+bool            MiniIOSurfaceGiven(MiniIOSurface * surface, uint64_t milliseconds);
+void            MiniIOSurfaceFlushPixels(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*

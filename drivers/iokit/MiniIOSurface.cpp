@@ -455,7 +455,7 @@ unsigned
 MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 {
 	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
-	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) (height + 64) + 262144);
 	unsigned made = 0;
 
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
@@ -893,6 +893,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
+			s->displayFrame = true;
 			IOLockLock(gScanoutLock);
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
@@ -1180,6 +1181,17 @@ surfacesVolatileSysctl(struct sysctl_oid * oidp, void * arg1 __unused, int arg2 
 
 SYSCTL_PROC(_kern, OID_AUTO, surfaces_volatile, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, surfacesVolatileSysctl, "A",
     "IOSurfaces marked volatile: idle ones and their bytes, then all of them and their bytes (only counted, never purged)");
+
+void
+MiniIOSurfaceFlushPixels(MiniIOSurface * surface)
+{
+	if (surface == NULL || surface->client != NULL || surface->info.allocSize == 0) {
+		return;
+	}
+	if (surface->kpixels != NULL) {
+		surfaceMemoryWriteBack(surface->kpixels, (vm_size_t) surface->info.allocSize);
+	}
+}
 
 void
 MiniIOSurfaceDrop(MiniIOSurface * s)

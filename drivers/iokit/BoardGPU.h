@@ -101,6 +101,7 @@ struct gpu_kept {
 #define GPU_KEPT                96
 #define GPU_KEPT_BYTES          (192ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+#define GPU_PROMISES            4               /* surfaces a client may have promised to draw into at a time (kDarwinPromise) */
 #define GPU_KEEP_FROM           (16u << 10)     /* bytes: smaller ones are not worth it */
 
 class DarwinGPUUserClient : public IOUserClient
@@ -125,10 +126,13 @@ class DarwinGPUUserClient : public IOUserClient
 	uint32_t                fLeftCount, fLeftRoom;
 	struct gpu_kept         fKept[GPU_KEPT];
 	uint64_t                fKeptBytes;
+	MiniIOSurface *         fPromised[GPU_PROMISES];
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-	    uint64_t shift = 0, uint64_t length = 0);
+	    uint64_t shift = 0, uint64_t length = 0, bool owned = false, bool * pinned = NULL);
+	void kept(unsigned place);
+	IOReturn promise(struct darwin_promise * request);
 	void freeBuffer(struct gpu_buffer * b, struct gpu_defer_drop * defer = NULL);
 	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);

@@ -90,6 +90,7 @@ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
  * frame it waited for (fb_queue).
  */
 static TUNABLE(uint32_t, gCalmHz, "fb_calm_hz", 60);
+static TUNABLE(uint32_t, gPace, "fb_pace", 1);
 #define CALM_AFTER_MS   3000                            /* (a list let go of runs on for two seconds) */
 /* boot-arg fb_beat=1: frames shown on a beat of the refresh rate, at an even pace; fb_beat=0, the default: as soon as
  * the GPU is done with them (the swap queue in MiniIOMobileFramebuffer.h says more) */
@@ -266,6 +267,8 @@ static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
 
 struct panel_scan gPanel;               /* (its fields: MiniIOMobileFramebuffer.h) */
 #define SCAN_MARGIN_US  250             /* kept between a band's writing and the readout of it */
+#define FLIP_EARLY_US   200             /* a flush may be taken so long before the model's refresh ... */
+#define FLIP_LATE_US    500             /* ... and so long after it */
 
 uint64_t
 usToAbs(uint64_t us)
@@ -2071,6 +2074,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 
 		memcpy(fSwap[slot] + SWAP_LAYERS_SET, &all, 4);
 	}
+	fSwapAt[slot] = now;
 	fSwapFresh[slot] = set & ~cleared;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
@@ -2103,6 +2107,7 @@ IOMobileFramebuffer::presenter(void)
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
 		fShowFresh = fSwapFresh[fSwapFirst];
+		fShowAt = fSwapAt[fSwapFirst];
 		IOLockUnlock(fSwapLock);
 		if (!bound) {
 			bound = true;           /* (at the first frame: every core is up by then) */
@@ -2116,6 +2121,97 @@ IOMobileFramebuffer::presenter(void)
 		}
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
 	}
+}
+
+bool
+IOMobileFramebuffer::newerWaits(void)
+{
+	return __atomic_load_n(&fSwapsWaiting, __ATOMIC_RELAXED) > 1;
+}
+
+void
+IOMobileFramebuffer::leaveOut(void)
+{
+	IOLockLock(fSwapLock);
+	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+	fSwapsWaiting--;
+	if (fSwapsWaiting != 0) {
+		fSwapFresh[fSwapFirst] |= fShowFresh;
+	}
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+	IOLockUnlock(fSwapLock);
+}
+
+bool
+IOMobileFramebuffer::workGiven(MiniIOSurface * s, unsigned slot)
+{
+	const uint64_t began = mach_absolute_time(), much = usToAbs(SWAP_NEW_MS * 1000), most = usToAbs(SWAP_STALE_MS * 1000);
+	bool counted = false;
+
+	while (!MiniIOSurfaceGiven(s, SWAP_NEW_MS)) {
+		if (newerWaits()) {
+			return false;
+		}
+		if (mach_absolute_time() - began >= most) {
+			break;
+		}
+	}
+	for (;;) {
+		const bool same = slot < SHOWN_SLOTS && s->drawn != 0 && fShown[slot].drawn == s->drawn;
+		const bool empty = s->displayFrame && s->drawn == 0 && slot == SHOWN_SLOTS && s->shared()->seed <= 1;
+		const uint64_t waited = mach_absolute_time() - began;
+
+		if (!same && !empty) {
+			return true;
+		}
+		if (!counted) {
+			counted = true;
+			fStatStale++;
+		}
+		if (waited >= most || (waited >= much && s == fFrontSurface && fPendingSurface == NULL)) {
+			fStatStaleShown++;
+			return true;
+		}
+		if (waited >= much && newerWaits()) {
+			return false;
+		}
+		delay_for_interval(200, NSEC_PER_USEC);
+	}
+}
+
+bool
+IOMobileFramebuffer::paceWait(uint32_t spacing, bool waited, uint64_t ready)
+{
+	const uint64_t guard = usToAbs(2 * FLIP_EARLY_US);
+
+	if (fFlipCount == 0 || !fGraphics || !gPanel.ok || gPanel.period == 0) {
+		return false;
+	}
+	scanObserve();
+	if (!gPanel.ok) {
+		return false;
+	}
+	const struct refreshes r = { gPanel.start, gPanel.period, (int64_t) gPanel.frame };
+	const uint64_t from = MAX(fShowAt, fPaceReady);
+	uint64_t cost = ready > from ? ready - from : 0;
+
+	fPaceReady = ready;
+	if (!gPace) {
+		paceWatch(&fPace, &r, fShowAt, ready, guard);
+		return false;
+	}
+	if (!waited) {
+		cost = MIN(cost, gPanel.period / 2);
+	}
+	const int64_t target = paceFrame(&fPace, &r, fShowAt, ready, cost, spacing, guard, gPanel.period < usToAbs(12000));
+	const uint64_t due = paceTime(&r, target - 1) + usToAbs(FLIP_LATE_US), now = mach_absolute_time();
+
+	fStatPaced++;
+	if (now < due && due - now < 8 * gPanel.period) {
+		clock_delay_until(due);
+		fStatPaceWait += mach_absolute_time() - now;
+	}
+	return true;
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
@@ -2144,19 +2240,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (s == NULL || !(fShowFresh & (1u << layer))) {
 			continue;
 		}
+		s->everShown = true;
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
-		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
-			uint64_t waitedUs = 0;
-
-			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
-				delay_for_interval(200, NSEC_PER_USEC);
-				waitedUs += 200;
-			}
-			fStatStale++;
-			if (s->drawn == fShown[slot].drawn) {
-				fStatStaleShown++;
-			}
+		if (!workGiven(s, slot)) {
+			fStatStaleLeft++;
+			fStatWaiting += mach_absolute_time() - began;
+			leaveOut();
+			return;
 		}
 		if (slot == SHOWN_SLOTS) {
 			slot = fShownNext++ % SHOWN_SLOTS;
@@ -2167,6 +2258,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fFlipCount != 0 && fGraphics) {
 		pollFlipSettle();
 	}
+	const uint64_t given = mach_absolute_time();
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
 			static unsigned unfinishedReports;
@@ -2178,14 +2270,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				    "frame on the panel stays\n", swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 			}
 			fStatWaiting += mach_absolute_time() - began;
-			/* nothing of it is read: only its queue slot is given back (the presenter drops its surfaces) */
-			IOLockLock(fSwapLock);
-			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-			fSwapsWaiting--;
 			fStatLost++;
 			fReportLost++;
-			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-			IOLockUnlock(fSwapLock);
+			leaveOut();
 			return;
 		}
 	}
@@ -2215,22 +2302,27 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			began = mach_absolute_time();
 		}
 	}
+	uint32_t every = 1;
+	const uint64_t period = gPanel.ok && gPanel.period != 0 ? gPanel.period : usToAbs(1000000 / refreshHz());
 	if (gCalmHz != 0 && fGraphics) {
 		/* (nobody's finger on the screen: see fb_calm_hz) */
 		const uint64_t touched = darwin_touched_at();
-		const uint64_t period = gPanel.ok && gPanel.period != 0 ? gPanel.period : usToAbs(1000000 / refreshHz());
-		const uint32_t every = (uint32_t) ((usToAbs(1000000 / gCalmHz) + period / 4) / period);
 
-		if (every > 1 && (touched == 0 || began - touched > usToAbs(CALM_AFTER_MS * 1000ull))) {
-			const uint64_t due = fCalmShown + every * period;
+		if (touched == 0 || (began > touched && began - touched > usToAbs(CALM_AFTER_MS * 1000ull))) {
+			every = MAX(1u, (uint32_t) ((usToAbs(1000000 / gCalmHz) + period / 4) / period));
+		}
+	}
+	if (paceWait(every, ready - given > usToAbs(50), ready)) {
+		began = mach_absolute_time();
+	} else if (every > 1) {
+		const uint64_t due = fCalmShown + every * period;
 
-			if (began < due && due - began <= every * period) {
-				clock_delay_until(due);
-				fCalmShown = due;
-				began = mach_absolute_time();
-			} else {
-				fCalmShown = began;
-			}
+		if (began < due && due - began <= every * period) {
+			clock_delay_until(due);
+			fCalmShown = due;
+			began = mach_absolute_time();
+		} else {
+			fCalmShown = began;
 		}
 	}
 	shown = began;
@@ -2374,6 +2466,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
 		OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+		if (s->drawn != 0 && s->drawn != s->cpuSynced) {
+			MiniIOSurfaceFlushPixels(s);
+			s->cpuSynced = s->drawn;
+		}
 		if (drawYUV(s, src, dst)) {
 			fOver = true;
 		}
@@ -2461,6 +2557,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				PE_initialize_console(NULL, kPEReleaseScreen);
 			}
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
+			if (s->drawn != 0 && s->drawn != s->cpuSynced) {
+				MiniIOSurfaceFlushPixels(s);
+				s->cpuSynced = s->drawn;
+			}
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 			/*
@@ -2548,8 +2648,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate);
-		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
-		    fStatStale, fStatStaleShown);
+		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it, %u left out "
+		    "for a newer one\n", fStatStale, fStatStaleShown, fStatStaleLeft);
+		if (fPace.going) {
+			IOLog("MiniIOMobileFramebuffer: pace: %u of %u frames a step on the panel that was not theirs; %u missed their refresh, "
+			    "%u delays taken back, %llu us waited a frame; %llu us of GPU a frame, shown at every %srefresh\n", fPace.statUneven,
+			    fStatFrames, fPace.statLate, fPace.statTaken, fStatPaced != 0 ? micros(fStatPaceWait) / fStatPaced : 0,
+			    micros(fPace.cost), fPace.halved ? "second " : "");
+		}
+		fPace.statUneven = fPace.statLate = fPace.statTaken = fStatPaced = fStatStaleLeft = 0;
+		fStatPaceWait = 0;
 		if (fFlipCount != 0) {
 			IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);

@@ -215,6 +215,72 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	return done;
 }
 
+bool
+MiniIOSurfaceGiven(MiniIOSurface * surface, uint64_t milliseconds)
+{
+	uint64_t deadline;
+	bool given;
+
+	if (gGPULock == NULL) {
+		return true;
+	}
+	clock_interval_to_deadline((uint32_t) milliseconds, NSEC_PER_MSEC, &deadline);
+	IOLockLock(gGPULock);
+	while (!(given = surface->promised == 0) && mach_absolute_time() < deadline) {
+		(void) IOLockSleepDeadline(gGPULock, &surface->promised, deadline, THREAD_UNINT);
+	}
+	IOLockUnlock(gGPULock);
+	return given;
+}
+
+void
+DarwinGPUUserClient::kept(unsigned place)
+{
+	MiniIOSurface * s = fPromised[place];
+
+	fPromised[place] = NULL;
+	if (--s->promised == 0) {
+		IOLockWakeup(gGPULock, &s->promised, false);
+	}
+	MiniIOSurfaceDrop(s);
+}
+
+IOReturn
+DarwinGPUUserClient::promise(struct darwin_promise * request)
+{
+	MiniIOSurface * s = NULL;
+	unsigned place = 0;
+
+	if (request->made != 0 && (s = MiniIOSurfaceCopy(request->surface)) == NULL) {
+		return kIOReturnNotFound;
+	}
+	IOLockLock(gGPULock);
+	if (s == NULL) {
+		while (place < GPU_PROMISES && (fPromised[place] == NULL || fPromised[place]->sid != request->surface)) {
+			place++;
+		}
+		if (place < GPU_PROMISES) {
+			kept(place);
+		}
+		IOLockUnlock(gGPULock);
+		return place < GPU_PROMISES ? kIOReturnSuccess : kIOReturnNotFound;
+	}
+	while (place < GPU_PROMISES && fPromised[place] != NULL) {
+		place++;
+	}
+	if (place < GPU_PROMISES && (s->everShown || s->displayFrame) && !fClosed) {
+		fPromised[place] = s;
+		s->promised++;
+		s = NULL;
+	}
+	IOLockUnlock(gGPULock);
+	if (s != NULL) {
+		request->made = 0;
+		MiniIOSurfaceDrop(s);
+	}
+	return kIOReturnSuccess;
+}
+
 /*
  * Boot-arg touch_lat=1: a line for every wait of a program's for the GPU that took a millisecond or
  * more ("tl: f KIND US at US"), for telling apart what holds a frame up (tools/frames.py).
@@ -1001,6 +1067,11 @@ DarwinGPUUserClient::reap(void)
 void
 DarwinGPUUserClient::giveBack(void)
 {
+	for (unsigned i = 0; i < GPU_PROMISES; i++) {
+		if (fPromised[i] != NULL) {
+			kept(i);
+		}
+	}
 	for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL) {
 			freeBuffer(&fBuffers[i]);
@@ -1098,7 +1169,7 @@ DarwinGPUUserClient::buffer(uint32_t handle)
  */
 struct gpu_buffer *
 DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-    uint64_t shift, uint64_t length)
+    uint64_t shift, uint64_t length, bool owned, bool * pinned)
 {
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
@@ -1148,12 +1219,19 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
 		}
 
-		mapped = phys != 0 && darwin_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+		mapped = phys != 0 && (owned ? darwin_gpu_map_owned(b->address + offset, phys, flags & MSM_BO_GPU_READONLY) :
+		    darwin_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY));
 	}
 	darwin_gpu_mapped();
 	if (!mapped) {
-		(void)darwin_gpu_unmap(b->address, size);
-		darwin_gpu_address_free(b->address, size);
+		if (darwin_gpu_unmap(b->address, size) || !darwin_gpu_llc_quarantined()) {
+			darwin_gpu_address_free(b->address, size);
+		} else {
+			memory->retain();
+			if (pinned != NULL) {
+				*pinned = true;
+			}
+		}
 		IOLog("DarwinGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
 	}
@@ -1268,6 +1346,15 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
+	/* Size classes an eighth of a power of two apart so kept buffers serve slightly varying frame sizes (hxnu 9ff3e45b). */
+	if (size > (128u << 10)) {
+		const uint64_t step = (1ull << (63 - __builtin_clzll(size))) >> 3;
+		const uint64_t fits = round_page_64((size + step - 1) & ~(step - 1));
+
+		if (fits <= GPU_BUFFER_MAX) {
+			size = fits;
+		}
+	}
 	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
 	IOLockLock(gGPULock);
 	if (fClosed) {
@@ -1365,7 +1452,7 @@ DarwinGPUUserClient::gemNew(struct msm_gem_new * request)
 		return kIOReturnNoMemory;
 	}
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+	b = newBuffer(memory, 0, size, request->flags, &request->handle, 0, 0, true);
 	if (b != NULL) {
 		b->memory = memory;
 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
@@ -1412,8 +1499,9 @@ DarwinGPUUserClient::hostBuffer(struct darwin_host * request)
 		memory->release();
 		return kIOReturnVMError;
 	}
+	bool pinned = false;
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle);
+	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle, 0, 0, false, &pinned);
 	if (b != NULL) {
 		b->memory = memory;
 		b->map = map;
@@ -1424,7 +1512,9 @@ DarwinGPUUserClient::hostBuffer(struct darwin_host * request)
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
 		map->release();
-		memory->complete();
+		if (!pinned) {
+			memory->complete();
+		}
 		memory->release();
 		return kIOReturnNoMemory;
 	}
@@ -1672,8 +1762,9 @@ DarwinGPUUserClient::userBuffer(struct darwin_user_memory * request)
 		}
 		return kIOReturnVMError;
 	}
+	bool pinned = false;
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, request->size, request->flags, &request->handle);
+	b = newBuffer(memory, 0, request->size, request->flags, &request->handle, 0, 0, false, &pinned);
 	if (b != NULL) {
 		b->memory = memory;             /* (its pages unwired as it goes: IOGeneralMemoryDescriptor::free) */
 		b->kernel = NULL;
@@ -1690,7 +1781,9 @@ DarwinGPUUserClient::userBuffer(struct darwin_user_memory * request)
 			IOLog("DarwinGPU: pages at %#llx (%llu bytes) of the client's: no room for them in the GPU\n",
 			    request->address, request->size);
 		}
-		memory->complete();
+		if (!pinned) {
+			memory->complete();
+		}
 		memory->release();
 		return kIOReturnNoMemory;
 	}
@@ -1784,6 +1877,7 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		struct darwin_show show;
 		struct darwin_worked worked;
 		struct darwin_boot_progress progress;
+		struct darwin_promise promise;
 	} r;
 	size_t size = args->structureInputSize;
 	struct gpu_buffer * b;
@@ -1925,6 +2019,9 @@ DarwinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	case kDarwinShow:
 		ret = show(&r.show);
+		break;
+	case kDarwinPromise:
+		ret = promise(&r.promise);
 		break;
 	case kDarwinBootProgress:
 		darwin_boot_progress(r.progress.done, r.progress.expected);
