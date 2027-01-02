@@ -141,7 +141,8 @@ adreno_block_stop(void)
 		step_say("the 3D core before it is stopped: status %#x, interrupts %#x, ring read up to %u of %u; the GMU "
 		    "sees it busy: %#x\n", rd(adreno_core.base + RBBM_STATUS), rd(adreno_core.base + RBBM_INT_0_STATUS),
 		    rd(adreno_core.base + CP_RB_RPTR), adreno_ring_at, rd(adreno_gmu.base + GMU_AO_GPU_CX_BUSY_STATUS));
-		adreno_core_bus_halt(adreno_is.core_stuck);
+		bool drained = adreno_core_bus_halt(adreno_is.core_stuck);
+		(void)adreno_kll_stop(drained);
 		step_say("the GPU block's bus has been halted%s (rbbm_gbif_halt_ack %#x, gbif halt_ack %#x)\n",
 		    adreno_is.core_stuck ? ", the 3D core's side too, and stays so" : " and let go again",
 		    rd(adreno_core.base + RBBM_GBIF_HALT_ACK), rd(adreno_gbif.base + GBIF_HALT_ACK));
@@ -199,7 +200,10 @@ darwin_adreno_quiesce(void)
 		 * register of a block whose power is off hangs the bus)
 		 */
 		if (rd(adreno_gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
-			adreno_core_bus_halt(true);
+			bool drained = adreno_core_bus_halt(true);
+			(void)adreno_kll_stop(drained);
+		} else {
+			(void)adreno_kll_stop(false);
 		}
 		adreno_is.core_running = false;
 	}
@@ -234,6 +238,31 @@ static bool(*const steps[])(void) = {
 static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: adreno { } tsens; 0: none to read */
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))
 #define TSENS_VALID             (1u << 21)
+
+int32_t
+adreno_gpu_tenths(void)
+{
+	int32_t hottest = -2730;
+
+	if (!adreno_is.kept || tsens.phys == 0) {
+		return -2730;
+	}
+	need(&tsens);
+	for (unsigned i = 0; i < 2; i++) {
+		int32_t t = -2730;
+		for (unsigned again = 0; again < 8 && t == -2730; again++) {
+			uint32_t status = rd(tsens.base + TSENS_STATUS(1 + i));
+
+			if (status & TSENS_VALID) {
+				t = (int32_t)(status << 20) >> 20;
+			}
+		}
+		if (t > hottest) {
+			hottest = t;
+		}
+	}
+	return hottest;
+}
 
 void
 darwin_adreno_minute(void)

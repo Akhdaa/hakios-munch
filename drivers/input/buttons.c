@@ -239,6 +239,8 @@ now_text(char *text, size_t size, uint64_t now)
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
 }
 
+__attribute__((weak)) extern void darwin_cpufreq_hint(void);
+
 static void
 button_look(struct button *b, bool pressed)
 {
@@ -246,6 +248,12 @@ button_look(struct button *b, bool pressed)
 	bool steady = pressed == b->last;
 	char when[64];
 
+	if (b == &power && pressed && b->live && !b->down) {
+		/* Pre-warm CPU governor on the very first 16 ms sample of a power-button wake press. */
+		if (darwin_cpufreq_hint != NULL) {
+			darwin_cpufreq_hint();
+		}
+	}
 	b->last = pressed;
 	if (!b->usable || !steady) {
 		return;

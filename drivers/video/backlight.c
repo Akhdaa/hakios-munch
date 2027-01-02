@@ -573,6 +573,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
+		const bool woke_from_dark = dark;
 		dark = false;
 
 		if (by_hand) {
@@ -584,7 +585,10 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		goal = on == 2 && target > BL_DIMMED_MAX ? BL_DIMMED_MAX : target;
 		goal = goal > cap ? cap : goal;
-		if (now != goal << 10) {
+		if (woke_from_dark) {
+			now = goal << 10;
+			behind = true;
+		} else if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
 			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
 			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);

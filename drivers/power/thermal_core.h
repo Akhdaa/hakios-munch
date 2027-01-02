@@ -63,6 +63,31 @@ struct th_policy {
 	int32_t trip, clear, critical;
 };
 
+/*
+ * The policy for a phone whose battery is at BATTERY degrees (whole ones; -273 not known).
+ * From WARM on, and until it is 2 degrees under it again (*IS_WARM), the policy is no laxer than
+ * TH_WARM_TRIP and TH_WARM_CLEAR. WARM 0: never. Not known: as it was last (and warm to begin with).
+ */
+#define TH_WARM_TRIP            700
+#define TH_WARM_CLEAR           620
+
+static inline struct th_policy
+th_policy_for(struct th_policy p, int battery, int warm, bool *is_warm)
+{
+	if (warm <= 0) {
+		*is_warm = false;
+	} else if (battery != -273) {
+		*is_warm = battery >= warm - (*is_warm ? 1 : 0);
+	}
+	if (*is_warm && p.trip > TH_WARM_TRIP) {
+		p.trip = TH_WARM_TRIP;
+	}
+	if (*is_warm && p.clear > TH_WARM_CLEAR) {
+		p.clear = TH_WARM_CLEAR;
+	}
+	return p;
+}
+
 static inline uint32_t
 th_next_step(uint32_t step, uint32_t most, int32_t hottest, const struct th_policy *p)
 {

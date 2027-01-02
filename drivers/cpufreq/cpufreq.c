@@ -460,6 +460,7 @@ static struct {
 	uint32_t looks, unparked, parks;        /* since the last line in the log */
 } park_stat;
 static bool park_wanted;
+static uint32_t park_moving = 1;        /* parked while the interface moves (gov_moves) */
 
 /*
  * The speed of each group of cores by its load (boot-arg cpu_gov=0: every group at its top row all along, as
@@ -533,6 +534,7 @@ static struct gov_group {
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+static bool gov_moves;                  /* the last look's: the interface moves under a finger */
 
 /* the lowest row of G at PCT of its top speed or more */
 static uint32_t
@@ -686,6 +688,7 @@ gov_look(const uint32_t *busy)
 	const bool moving = touch != 0 && (now - touch < gov_hint_span || (drawing && now - touch < gov_touch_span));
 
 	gov_hinted += moving;
+	gov_moves = moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
 		uint32_t most = 0, want, need;
@@ -796,6 +799,13 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		if (!parking) {
 			/* (no parking: the governor alone) */
+		} else if (gov_moves && park_moving != 0) {
+			calm = 0;
+			if (!parked) {
+				sched_perfcontrol_update_recommended_cores(big);
+				parked = true;
+				park_stat.parks++;
+			}
 		} else if (parked && least >= PARK_BUSY) {
 			sched_perfcontrol_update_recommended_cores(all);
 			parked = false;
@@ -851,6 +861,7 @@ park_start(void)
 	thread_t thread;
 
 	PE_parse_boot_argn("park_small", &on, sizeof(on));
+	PE_parse_boot_argn("park_moving", &park_moving, sizeof(park_moving));
 	park_wanted = on != 0;
 	if ((park_wanted || gov_on) && kernel_thread_start(park_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

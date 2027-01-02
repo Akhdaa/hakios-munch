@@ -37,6 +37,7 @@ static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25,
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
 static uint32_t gpu_dcvs;               /* boot-arg gpu_dcvs=1: scale GPU clock every 50 ms from busy share */
+static uint32_t adreno_hot = 70;        /* boot-arg adreno_hot=60..80 (default 70 C; 0: follow CPU thermal step only) */
 static uint64_t gpu_dcvs_ticks;         /* accumulated GPU busy ticks for the current DCVS window */
 static volatile bool gpu_dcvs_stop;
 static volatile bool gpu_dcvs_running;
@@ -226,6 +227,7 @@ gpu_dcvs_thread(void *arg, wait_result_t wait)
 	uint32_t khz[6];
 	uint32_t down_count = 0;
 	uint32_t changes = 0;
+	bool gpu_warm = false;
 
 	if (adreno_profile == NULL || adreno_speed_count <= 2) {
 		gpu_dcvs_running = false;
@@ -235,8 +237,8 @@ gpu_dcvs_thread(void *arg, wait_result_t wait)
 	for (unsigned i = 0; i < adreno_speed_count && i < 6; i++) {
 		khz[i] = adreno_profile->speeds[i].khz;
 	}
-	printf("adreno: gpu_dcvs: watching busy share every %u ms (%u..%u MHz, hot cap %u MHz)\n",
-	    ADRENO_DCVS_WINDOW_MS, khz[1] / 1000, khz[adreno_speed_count - 1] / 1000, ADRENO_DCVS_HOT_KHZ / 1000);
+	printf("adreno: gpu_dcvs: watching busy share every %u ms (%u..%u MHz, hot cap %u MHz at %u C)\n",
+	    ADRENO_DCVS_WINDOW_MS, khz[1] / 1000, khz[adreno_speed_count - 1] / 1000, ADRENO_DCVS_HOT_KHZ / 1000, adreno_hot);
 	while (!gpu_dcvs_stop && adreno_is.kept && adreno_is.core_running && !adreno_is.core_lost) {
 		sleep_ms(ADRENO_DCVS_WINDOW_MS);
 		if (gpu_dcvs_stop || !adreno_is.kept || !adreno_is.core_running || adreno_is.core_lost) {
@@ -252,7 +254,19 @@ gpu_dcvs_thread(void *arg, wait_result_t wait)
 			pct = 100;
 		}
 		uint32_t of = 0;
-		bool hot = darwin_thermal_step(&of) != 0;
+		if (adreno_hot >= 60 && adreno_hot <= 80) {
+			int32_t gt = adreno_gpu_tenths();
+			if (gt != -2730) {
+				if (gt >= (int32_t)adreno_hot * 10) {
+					gpu_warm = true;
+				} else if (gt <= (int32_t)(adreno_hot - 5) * 10) {
+					gpu_warm = false;
+				}
+			}
+		} else {
+			gpu_warm = false;
+		}
+		bool hot = gpu_warm || darwin_thermal_step(&of) != 0;
 		uint32_t cur = adreno_speed_index;
 		uint32_t next = adreno_dcvs_next(khz, cur, pct, &down_count, adreno_speed_count - 1, 1, hot);
 		if (next != cur && adreno_gmu_set_speed(next)) {
@@ -275,6 +289,14 @@ adreno_queue_start(void)
 	PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 	PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 	PE_parse_boot_argn("gpu_dcvs", &gpu_dcvs, sizeof(gpu_dcvs));
+	{
+		uint32_t trip = 0;
+		if (PE_parse_boot_argn("adreno_hot", &trip, sizeof(trip))) {
+			if (trip == 0 || (trip >= 60 && trip <= 80)) {
+				adreno_hot = trip;
+			}
+		}
+	}
 	adreno_addresses_start();
 	adreno_is.kept = true;
 	if (gpu_dcvs != 0) {

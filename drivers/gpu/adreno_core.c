@@ -154,6 +154,7 @@ adreno_step_core_space(void)
 	adreno_to_memory(core_sqe.memory, core_sqe.size);
 
 	announce("give the SMMU's context 0 these tables and send the 3D core's requests (stream 0) through it");
+	adreno_kll_prepare();
 	adreno_is.core_space_on = true;
 	if (!adreno_space_on(&adreno_core_space, CORE_MATCH, CORE_STREAM)) {
 		return false;
@@ -175,7 +176,12 @@ adreno_step_core_space(void)
 		}
 	}
 	get(&adreno_core, "rbbm_status", RBBM_STATUS);
-	return !adreno_space_faulted(&adreno_core_space);
+	if (adreno_space_faulted(&adreno_core_space)) {
+		return false;
+	}
+	adreno_kll_probe();
+	adreno_kll_start();
+	return true;
 }
 
 /*

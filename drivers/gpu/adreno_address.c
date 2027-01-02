@@ -202,15 +202,31 @@ darwin_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *ho
  */
 static unsigned gpu_unmanaged_said;
 
-bool
-darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+static bool
+gpu_map_page(uint64_t address, uint64_t phys, bool read_only, bool owned)
 {
 	if (gpu_unmanaged_said < 8 && !pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
 		gpu_unmanaged_said++;
 		printf("adreno: gpu: %#llx mapped to %#llx%s, a page the kernel does not manage\n", address, phys,
 		    read_only ? " (read only)" : "");
 	}
-	return adreno_space_map(&adreno_core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+	uint64_t attr = PTE_CORE | (read_only ? PTE_READ_ONLY : 0);
+	if (owned && adreno_kll_mapping_active()) {
+		attr |= (4ull << 2);
+	}
+	return adreno_space_map(&adreno_core_space, address, phys, attr);
+}
+
+bool
+darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+{
+	return gpu_map_page(address, phys, read_only, false);
+}
+
+bool
+darwin_gpu_map_owned(uint64_t address, uint64_t phys, bool read_only)
+{
+	return gpu_map_page(address, phys, read_only, true);
 }
 
 void
@@ -238,6 +254,7 @@ darwin_gpu_unmap(uint64_t address, uint64_t size)
 		spin_us(10);
 	}
 	if (rd(adreno_smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
+		adreno_kll_note_tlb_fail();
 		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and they "
 		    "stay its own\n", address, address + size);
 		return false;

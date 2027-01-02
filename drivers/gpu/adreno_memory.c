@@ -18,6 +18,101 @@ struct block adreno_smmu = { "smmu", 0, 0x20000 };                      /* soc: 
 
 static uint32_t smmu_page, smmu_pages, smmu_contexts, smmu_matches;
 
+/*
+ * SM8250 (Kona) LLCC GPU cache slices (port of xiongnemo/hakios-alioth27 a8c78cbd,
+ * a4db4bb8, 047a27ed, b6d3a1bd). Opt-in (gpu_llc=0 by default): inspect banks read-only
+ * first with gpu_llc_probe=1 before enabling gpu_llc=1 on a board.
+ */
+#define KLL_BANKS               4u
+#define KLL_BANK(n)             (0x09200000u + 0x80000u * (n))
+#define KLL_BCAST               0x09600000u
+#define KLL_VERSION             0x30000u
+#define KLL_STATUS              0x3000cu
+#define KLL_ACT(i)              (0x1000u * (i))
+#define KLL_STATE(i)            (KLL_ACT(i) + 4u)
+#define KLL_A0(i)               (0x21000u + 8u * (i))
+#define KLL_A1(i)               (KLL_A0(i) + 4u)
+#define KLL_DIS                 0x21f00u
+#define KLL_PCB                 0x21f04u
+#define KLL_WRSC                0x21f20u
+#define KLL_SLICES              (3u << 11)
+#define KLL_IDS                 0x00c6318cu     /* five copies of slice 12 */
+#define KLL_ID_MASK             0x01ffffffu
+#define GBIF_SCACHE_CNTL1       (4 * 0x02)
+#define KLL_NWA                 0xe4u           /* MAIR1 attr 4: outer WB-NWA, inner NC */
+#define KLL_INDEX               (4ull << 2)
+#define KLL_PAGES_PER_CHUNK     8192u
+#define KLL_OWNED               0x8000u
+
+struct kll_snapshot {
+	uint32_t control[2], state[2], a0[2], a1[2];
+	uint32_t dis, pcb, wrsc;
+};
+
+static vm_offset_t kll_bank[KLL_BANKS], kll_bc;
+static uint16_t *kll_refs[2048];                /* 36-bit PA refcounts */
+static bool kll_mair, kll_mapping, kll_tlb_failed;
+uint64_t adreno_kll_pages;
+
+static struct {
+	struct kll_snapshot saved;
+	uint32_t route, started;
+	bool changed, routed, online, poisoned, dis_attempted;
+} kll;
+
+static bool
+kll_ref(uint64_t phys, bool owned, bool add)
+{
+	if ((phys & 4095) || (phys >> 36)) {
+		return false;
+	}
+	uint16_t **chunk = &kll_refs[phys >> 25];
+	if (*chunk == NULL && add) {
+		vm_offset_t mem = 0;
+		if (kmem_alloc(kernel_map, &mem, KLL_PAGES_PER_CHUNK * sizeof(uint16_t),
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+			*chunk = (uint16_t *)mem;
+		}
+	}
+	if (*chunk == NULL) {
+		return false;
+	}
+	uint16_t *r = &(*chunk)[(phys >> 12) % KLL_PAGES_PER_CHUNK];
+	if (add) {
+		if (kll_tlb_failed || (owned && *r != 0) || *r >= KLL_OWNED - 1) {
+			return false;
+		}
+		*r = owned ? KLL_OWNED : (uint16_t)(*r + 1u);
+	} else {
+		if (*r == 0 || (*r == KLL_OWNED) != owned) {
+			return false;
+		}
+		*r = owned ? 0 : (uint16_t)(*r - 1u);
+	}
+	return true;
+}
+
+bool
+adreno_kll_mapping_active(void)
+{
+	return kll_mapping;
+}
+
+void
+adreno_kll_note_tlb_fail(void)
+{
+	if (kll_mapping && !kll_tlb_failed) {
+		kll_tlb_failed = true;
+		printf("gpu-llc: TLB sync failed, quarantine=1\n");
+	}
+}
+
+bool
+darwin_gpu_llc_quarantined(void)
+{
+	return kll_tlb_failed || kll.poisoned;
+}
+
 /* The layout of the SMMU's register space from its ID registers; false if it is not what the device tree says. */
 bool
 adreno_smmu_layout(void)
@@ -227,7 +322,20 @@ adreno_space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint6
 		space->last_entry = NULL;
 		return unmap;
 	}
-	level3[address >> 12 & 0x1ff] = unmap ? 0 : phys | attributes | PTE_PAGE;
+	uint64_t *leaf = &level3[address >> 12 & 0x1ff];
+	if (space == &adreno_core_space && (kll_mapping || (*leaf & KLL_INDEX) != 0)) {
+		uint64_t old_entry = *leaf;
+		if ((old_entry & PTE_PAGE) == PTE_PAGE && (old_entry & PTE_ADDRESS) != 0) {
+			(void)kll_ref(old_entry & PTE_ADDRESS, (old_entry & KLL_INDEX) != 0, false);
+		}
+		if (!unmap && !kll_ref(phys, (attributes & KLL_INDEX) != 0, true)) {
+			return false;
+		}
+		if (!unmap && (attributes & KLL_INDEX) != 0) {
+			adreno_kll_pages++;
+		}
+	}
+	*leaf = unmap ? 0 : phys | attributes | PTE_PAGE;
 	space_changed(space, level3);
 	return true;
 }
@@ -330,7 +438,7 @@ adreno_space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 	put(&adreno_smmu, "cb ttbr1, low", context + SMMU_CB_TTBR1, 0);
 	put(&adreno_smmu, "cb ttbr1, high", context + SMMU_CB_TTBR1 + 4, 0);
 	put(&adreno_smmu, "cb mair0", context + SMMU_CB_MAIR0, SMMU_MAIR0);
-	put(&adreno_smmu, "cb mair1", context + SMMU_CB_MAIR1, 0);
+	put(&adreno_smmu, "cb mair1", context + SMMU_CB_MAIR1, !space->context && kll_mair ? KLL_NWA : 0);
 	put(&adreno_smmu, "cb fsr", context + SMMU_CB_FSR, SMMU_FSR_ALL);
 	put(&adreno_smmu, "cb tlbiasid", context + SMMU_CB_TLBIASID, space->context);
 	put(&adreno_smmu, "cb tlbsync", context + SMMU_CB_TLBSYNC, 1);
@@ -408,4 +516,358 @@ adreno_smmu_off(uint32_t count)
 		adreno_stream_off(match);
 		put(&adreno_smmu, "cb sctlr", (smmu_pages + match) * smmu_page + SMMU_CB_SCTLR, 0);
 	}
+}
+
+/* ---- SM8250 Kona LLCC probe, opt-in start, and safe restore ---- */
+
+static void
+kll_read(vm_offset_t base, struct kll_snapshot *s)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		s->control[i] = rd(base + KLL_ACT(11 + i));
+		s->state[i] = rd(base + KLL_STATE(11 + i)) & 3u;
+		s->a0[i] = rd(base + KLL_A0(11 + i));
+		s->a1[i] = rd(base + KLL_A1(11 + i));
+	}
+	s->dis = rd(base + KLL_DIS);
+	s->pcb = rd(base + KLL_PCB);
+	s->wrsc = rd(base + KLL_WRSC);
+}
+
+static bool
+kll_layout(void)
+{
+	const struct darwin_board *b = darwin_board();
+
+	return b != NULL && b->soc != NULL && strcmp(b->soc, "sm8250") == 0 && adreno_is_a650() &&
+	    adreno_gbif.phys == 0x03d0f000 && adreno_gbif.base != 0 &&
+	    adreno_smmu.phys == 0x03da0000 && adreno_smmu.base != 0 && adreno_smmu.size == 0x10000 &&
+	    smmu_page == 4096 && smmu_pages == 8 && adreno_is.core_on && adreno_is.core_space_on;
+}
+
+static bool
+kll_map(void)
+{
+	if (kll_bank[0] == 0) {
+		kll_bank[0] = ml_io_map(KLL_BANK(0), 0x31000);
+	}
+	if (kll_bc == 0) {
+		kll_bc = ml_io_map(KLL_BCAST, 0x31000);
+	}
+	if (kll_bank[0] == 0 || kll_bc == 0) {
+		return false;
+	}
+	uint32_t version = rd(kll_bc + KLL_VERSION);
+	uint32_t count = rd(kll_bank[0] + KLL_STATUS) >> 28;
+	printf("gpu-llc: hw=%#x banks=%u\n", version, count);
+	if ((version >> 16) != 0x0200 || count != KLL_BANKS) {
+		return false;
+	}
+	for (unsigned i = 1; i < KLL_BANKS; i++) {
+		if (kll_bank[i] == 0) {
+			kll_bank[i] = ml_io_map(KLL_BANK(i), 0x31000);
+		}
+		if (kll_bank[i] == 0 || (rd(kll_bank[i] + KLL_STATUS) >> 28) != count) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+kll_requested(void)
+{
+	uint32_t value = 0;
+
+	if (!PE_parse_boot_argn("gpu_llc", &value, sizeof(value)) || value != 1) {
+		return false;
+	}
+	if (PE_parse_boot_argn("gpu_llc_probe", &value, sizeof(value)) ||
+	    (PE_parse_boot_argn("gpu_cached", &value, sizeof(value)) && value != 0) ||
+	    (PE_parse_boot_argn("gpu_recover", &value, sizeof(value)) && value != 0) ||
+	    (PE_parse_boot_argn("llcc", &value, sizeof(value)) && value != 0)) {
+		printf("gpu-llc: conflicting arguments, off\n");
+		return false;
+	}
+	return true;
+}
+
+void
+adreno_kll_prepare(void)
+{
+	kll_mair = adreno_is_a650() && kll_requested();
+}
+
+void
+adreno_kll_probe(void)
+{
+	uint32_t option = 0;
+
+	if (!PE_parse_boot_argn("gpu_llc_probe", &option, sizeof(option)) || option != 1) {
+		return;
+	}
+	if (!kll_layout() || !kll_map()) {
+		printf("gpu-llc: read-only probe refused\n");
+		return;
+	}
+	vm_offset_t cb = adreno_smmu.base + adreno_smmu_context(&adreno_core_space);
+	uint32_t route = rd(adreno_gbif.base + GBIF_SCACHE_CNTL1);
+	printf("gpu-llc: read-only gbif=%#x/%#x cb0 tcr=%#x mair=%#x/%#x\n",
+	    rd(adreno_gbif.base + GBIF_SCACHE_CNTL0), route,
+	    rd(cb + SMMU_CB_TCR), rd(cb + SMMU_CB_MAIR0), rd(cb + SMMU_CB_MAIR1));
+	struct kll_snapshot first, s;
+	bool stable = true, idle = true;
+	kll_read(kll_bank[0], &first);
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		kll_read(kll_bank[i], &s);
+		printf("gpu-llc: bank=%u ctrl=%#x/%#x state=%u/%u a0=%#x/%#x a1=%#x/%#x dis=%#x pcb=%#x wrsc=%#x\n",
+		    i, s.control[0], s.control[1], s.state[0], s.state[1], s.a0[0], s.a0[1], s.a1[0], s.a1[1],
+		    s.dis, s.pcb, s.wrsc);
+		idle &= s.state[0] == 2 && s.state[1] == 2 && !((s.control[0] | s.control[1]) & 1u);
+		stable &= memcmp(&first, &s, sizeof(s)) == 0;
+	}
+	kll_read(kll_bank[0], &s);
+	stable &= memcmp(&first, &s, sizeof(s)) == 0 && rd(adreno_gbif.base + GBIF_SCACHE_CNTL1) == route;
+	printf("gpu-llc: read-only uniform=%u inactive=%u\n", stable, idle);
+}
+
+static bool
+kll_uniform(const struct kll_snapshot *want)
+{
+	struct kll_snapshot have;
+
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		kll_read(kll_bank[i], &have);
+		if (memcmp(&have, want, sizeof(have)) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+kll_bits(uint32_t regno, uint32_t value)
+{
+	uint32_t old = rd(kll_bank[0] + regno);
+
+	for (unsigned i = 1; i < KLL_BANKS; i++) {
+		if (rd(kll_bank[i] + regno) != old) {
+			return false;
+		}
+	}
+	uint32_t next = (old & ~KLL_SLICES) | (value & KLL_SLICES);
+	if (old != next) {
+		wr(kll_bc + regno, next);
+	}
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		if (rd(kll_bank[i] + regno) != next) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+kll_dis_restore(void)
+{
+	if (!kll.dis_attempted) {
+		return true;
+	}
+	const uint32_t saved = kll.saved.dis;
+	bool repair = false;
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		uint32_t now = rd(kll_bank[i] + KLL_DIS);
+		if ((now ^ saved) & ~KLL_SLICES) {
+			return false;
+		}
+		repair |= now != saved;
+	}
+	if (repair) {
+		wr(kll_bc + KLL_DIS, saved);
+	}
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		if (rd(kll_bank[i] + KLL_DIS) != saved) {
+			return false;
+		}
+	}
+	kll.dis_attempted = false;
+	printf("gpu-llc: capacity restored dis=%#x banks=4\n", saved);
+	return true;
+}
+
+static bool
+kll_slice(unsigned id, bool on)
+{
+	uint32_t op = on ? 2u : 4u;
+
+	wr(kll_bc + KLL_ACT(id), op | 1u);
+	wr(kll_bc + KLL_ACT(id), op);
+	for (unsigned n = 0; n < 200; n++) {
+		bool all = true;
+		for (unsigned i = 0; i < KLL_BANKS; i++) {
+			all &= (rd(kll_bank[i] + KLL_STATE(id)) & 3u) == (on ? 1u : 2u);
+		}
+		if (all) {
+			return true;
+		}
+		spin_us(5);
+	}
+	printf("gpu-llc: slice=%u on=%u timed out\n", id, on);
+	return false;
+}
+
+static void
+kll_attrs(const struct kll_snapshot *values)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		wr(kll_bc + KLL_A1(11 + i), values->a1[i]);
+		wr(kll_bc + KLL_A0(11 + i), values->a0[i]);
+	}
+}
+
+bool
+adreno_kll_stop(bool drained)
+{
+	if (!kll.changed || kll.poisoned) {
+		return !kll.poisoned;
+	}
+	kll.online = kll_mapping = false;
+	if (!drained) {
+		goto fault;
+	}
+	if (kll.routed) {
+		uint32_t now = rd(adreno_gbif.base + GBIF_SCACHE_CNTL1);
+		if (now != kll.route && now != ((kll.route & ~KLL_ID_MASK) | KLL_IDS)) {
+			goto fault;
+		}
+		if (now != kll.route) {
+			wr(adreno_gbif.base + GBIF_SCACHE_CNTL1, kll.route);
+		}
+		if (rd(adreno_gbif.base + GBIF_SCACHE_CNTL1) != kll.route) {
+			goto fault;
+		}
+		kll.routed = false;
+	}
+	while (kll.started > 0) {
+		unsigned i = kll.started - 1;
+		if (!kll_slice(11 + i, false)) {
+			goto fault;
+		}
+		wr(kll_bc + KLL_ACT(11 + i), kll.saved.control[i]);
+		kll.started--;
+	}
+	bool ok = kll_dis_restore();
+	ok &= kll_bits(KLL_WRSC, kll.saved.wrsc);
+	ok &= kll_bits(KLL_PCB, kll.saved.pcb);
+	kll_attrs(&kll.saved);
+	if (!ok) {
+		goto fault;
+	}
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		struct kll_snapshot now, old = kll.saved;
+		kll_read(kll_bank[i], &now);
+		now.wrsc &= KLL_SLICES; now.pcb &= KLL_SLICES; now.dis &= KLL_SLICES;
+		old.wrsc &= KLL_SLICES; old.pcb &= KLL_SLICES; old.dis &= KLL_SLICES;
+		if (memcmp(&old, &now, sizeof(now)) != 0) {
+			goto fault;
+		}
+	}
+	kll.changed = false;
+	printf("gpu-llc: restored=1 route=%#x inactive=2/2 pages=%llu\n", kll.route, (unsigned long long)adreno_kll_pages);
+	return true;
+fault:
+	kll.poisoned = true;
+	printf("gpu-llc: restored=0 drained=%u started=%u quarantine=1\n", drained, kll.started);
+	return false;
+}
+
+void
+adreno_kll_start(void)
+{
+	if (!kll_mair || kll.changed || kll.poisoned || kll_tlb_failed || !kll_layout() || !kll_map()) {
+		return;
+	}
+	vm_offset_t cb = adreno_smmu.base + adreno_smmu_context(&adreno_core_space);
+	if (!(rd(cb + SMMU_CB_SCTLR) & 1) || rd(cb + SMMU_CB_MAIR0) != SMMU_MAIR0 ||
+	    rd(cb + SMMU_CB_MAIR1) != KLL_NWA || rd(cb + SMMU_CB_TCR) != SMMU_TCR_39_BITS) {
+		return;
+	}
+	struct kll_snapshot *pre = &kll.saved;
+	kll_read(kll_bank[0], pre);
+	kll.route = rd(adreno_gbif.base + GBIF_SCACHE_CNTL1);
+	if ((kll.route & KLL_ID_MASK) != 0 || !kll_uniform(pre)) {
+		return;
+	}
+	if ((pre->dis & KLL_SLICES) != 0) {
+		if (pre->dis != 0xffffffffu || (pre->pcb & KLL_SLICES) != KLL_SLICES ||
+		    (pre->wrsc & KLL_SLICES) != KLL_SLICES) {
+			return;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			if (pre->control[i] != 0 || pre->a0[i] != 0 || pre->a1[i] != 0) {
+				return;
+			}
+		}
+	}
+	struct kll_snapshot next = *pre;
+	for (unsigned i = 0; i < 2; i++) {
+		next.a0[i] = 0x0fff0000u;
+		next.a1[i] = i ? 0x10000010u : 0x10000018u;
+		if (pre->state[i] != 2 || (pre->control[i] != 0 && pre->control[i] != 4)) {
+			return;
+		}
+		if ((pre->a0[i] != 0 || pre->a1[i] != 0) &&
+		    (pre->a0[i] != next.a0[i] || pre->a1[i] != next.a1[i])) {
+			return;
+		}
+	}
+	next.dis &= ~KLL_SLICES;
+	next.pcb |= KLL_SLICES;
+	next.wrsc = (next.wrsc & ~KLL_SLICES) | (1u << 12);
+	if (rd(adreno_gbif.base + GBIF_SCACHE_CNTL1) != kll.route || !kll_uniform(pre)) {
+		return;
+	}
+	kll.changed = true;
+	adreno_kll_pages = 0;
+	kll_attrs(&next);
+	if (!kll_bits(KLL_PCB, next.pcb) || !kll_bits(KLL_WRSC, next.wrsc)) {
+		goto undo;
+	}
+	if (next.dis != pre->dis) {
+		for (unsigned i = 0; i < KLL_BANKS; i++) {
+			if (rd(kll_bank[i] + KLL_DIS) != pre->dis) {
+				goto undo;
+			}
+		}
+		kll.dis_attempted = true;
+		wr(kll_bc + KLL_DIS, next.dis);
+	}
+	if (!kll_uniform(&next)) {
+		goto undo;
+	}
+	if (kll.dis_attempted) {
+		printf("gpu-llc: capacity dis=%#x->%#x pcb=%#x wrsc=%#x banks=4\n",
+		    pre->dis, next.dis, next.pcb, next.wrsc);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		kll.started = i + 1;
+		if (!kll_slice(11 + i, true)) {
+			goto undo;
+		}
+		next.state[i] = 1;
+		next.control[i] = 2;
+	}
+	if (!kll_uniform(&next) || rd(adreno_gbif.base + GBIF_SCACHE_CNTL1) != kll.route) {
+		goto undo;
+	}
+	kll.routed = true;
+	wr(adreno_gbif.base + GBIF_SCACHE_CNTL1, kll.route | KLL_IDS);
+	if (rd(adreno_gbif.base + GBIF_SCACHE_CNTL1) != (kll.route | KLL_IDS)) {
+		goto undo;
+	}
+	kll.online = kll_mapping = true;
+	printf("gpu-llc: active route=%#x->%#x banks=4\n", kll.route, kll.route | KLL_IDS);
+	return;
+undo:
+	(void)adreno_kll_stop(true);
 }

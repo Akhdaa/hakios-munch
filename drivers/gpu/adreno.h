@@ -211,7 +211,14 @@ void adreno_space_off(struct gpu_space *space, uint32_t match);
 void adreno_stream_off(uint32_t match);
 void adreno_stream_cut(uint32_t match); /* both at once and without a word: the kernel is going back to the loader */
 void adreno_space_cut(const struct gpu_space *space, uint32_t match);
-void adreno_smmu_off(uint32_t count);   /* the first COUNT contexts and entries, whoever left them */
+void adreno_smmu_off(uint32_t count);
+void adreno_kll_prepare(void);
+void adreno_kll_probe(void);
+void adreno_kll_start(void);
+bool adreno_kll_stop(bool drained);
+void adreno_kll_note_tlb_fail(void);
+bool adreno_kll_mapping_active(void);
+extern uint64_t adreno_kll_pages;   /* the first COUNT contexts and entries, whoever left them */
 bool adreno_space_faulted(const struct gpu_space *space);       /* says what the SMMU refused; false: nothing */
 
 bool adreno_step_smmu(void);
@@ -299,6 +306,7 @@ void adreno_queue_start(void);          /* the steps are over and the GPU is the
 
 /* Everything the steps have started stopped again, in reverse, and the CX half switched off. */
 void adreno_block_stop(void);
+int32_t adreno_gpu_tenths(void);
 /* What step 4 does when it finds the GPU block running: an earlier kernel's is stopped in the same way. */
 void adreno_stale_stop(void);
 
