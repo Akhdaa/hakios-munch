@@ -1050,7 +1050,7 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	if (pool.free_count == 0) {
 		static uint64_t last_warn_ms;
 		static uint32_t suppressed;
-		uint64_t now_ms = (uint64_t)lx_os_now_ns() / 1000000ull;
+		uint64_t now_ms = (uint64_t)lx_os_nanoseconds() / 1000000ull;
 
 		suppressed++;
 		if (now_ms - last_warn_ms >= 2000ull) {

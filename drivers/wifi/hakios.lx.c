@@ -295,7 +295,12 @@ lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 			if (lx_transmit(frame->bytes, frame->length) != ENOBUFS) {
 				break;
 			}
-			IOSleep(1);
+			uint64_t deadline;
+			nanoseconds_to_absolutetime(1000000ull, &deadline);
+			deadline += mach_absolute_time();
+			lck_mtx_lock(&lx_queue_lock);
+			lck_mtx_sleep_deadline(&lx_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_queue_out, THREAD_UNINT, deadline);
+			lck_mtx_unlock(&lx_queue_lock);
 		}
 		lck_mtx_lock(&lx_queue_lock);
 		lx_queue_out++;
