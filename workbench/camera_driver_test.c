@@ -796,6 +796,47 @@ munch_live_no_tlmm(void)
 	CHECK(in[0] == 0xaa && in[1] == 0x55, "no stray writes when camera_tlmm is NULL");
 }
 
+/*
+ * Verify the Titan 480 Lite ring-buffer handoff invariant: on every RUP0, place_started() advances
+ * writing = next and selects a fresh next != writing that is never PLACE_READING, and retiring the
+ * prior writing slot only transitions it to PLACE_READY once next >= 0 is distinct from writing.
+ */
+static void
+munch_live_ring_handoff(void)
+{
+	int writing = 0, next = 0;
+
+	for (int i = 0; i < RING; i++) {
+		place[i].state = PLACE_FREE;
+		place[i].sequence = 0;
+	}
+	place[0].state = PLACE_WRITING;
+	darwin_frames_done = 0;
+	darwin_writes_late = 0;
+
+	/* First RUP0: latches slot 0 as writing and queues slot 1 as next. */
+	place_started(&writing, &next);
+	CHECK(writing == 0 && next == 1, "first RUP0 keeps writing=0 and queues next=1 (%d, %d)", writing, next);
+	CHECK(place[0].state == PLACE_WRITING && place[1].state == PLACE_QUEUED, "slot states after first RUP0");
+
+	/* Frame 1 DONE0 + Frame 2 RUP0: slot 0 retires to READY, writing becomes 1, next becomes 2. */
+	darwin_frames_done = 1;
+	CHECK(place_written(writing, next), "slot 0 retires on RUP0 after DONE0");
+	CHECK(place[0].state == PLACE_READY, "slot 0 is READY");
+	place[0].state = PLACE_READING;   /* reader pins slot 0 while DMA continues */
+	place_started(&writing, &next);
+	CHECK(writing == 1 && next == 2, "second RUP0 moves writing=1 and queues next=2 (%d, %d)", writing, next);
+	CHECK(place[0].state == PLACE_READING && place[1].state == PLACE_WRITING && place[2].state == PLACE_QUEUED,
+	    "reader-pinned slot 0 is never touched");
+
+	/* Frame 2 DONE0 + Frame 3 RUP0 while reader still holds slot 0: next must skip slot 0. */
+	darwin_frames_done = 2;
+	CHECK(place_written(writing, next), "slot 1 retires on RUP0");
+	place_started(&writing, &next);
+	CHECK(writing == 2 && next == 1 && next != 0, "third RUP0 never queues PLACE_READING slot 0 (%d, %d)", writing, next);
+	CHECK(place[0].state == PLACE_READING, "slot 0 remains safely pinned for reader");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -803,6 +844,7 @@ main(int argc, char **argv)
 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
 		{ "second_bus", second_bus }, { "csiphy_kinds", csiphy_kinds }, { "munch_live_no_tlmm", munch_live_no_tlmm },
+		{ "munch_live_ring_handoff", munch_live_ring_handoff },
 	};
 
 	if (argc < 2) {

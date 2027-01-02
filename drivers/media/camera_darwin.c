@@ -436,7 +436,9 @@ darwin_session(void)
 	darwin_started_sensor = camera_hw_index;
 	darwin_started_mode = darwin_mode_n;
 	darwin_longest_lines = darwin_now.frame_lines;
-	unsigned warmup = camera_munch_live ? 4 : 0;
+	unsigned warmup = camera_munch_live ? 2 : 0;
+	bool munch_started = false, munch_complete = false, munch_discard = false;
+	unsigned munch_drops = 0;
 	last_frame = darwin_ms();
 	if (!camera_munch_live) {
 		camera_put(camera_ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
@@ -447,16 +449,17 @@ darwin_session(void)
 	darwin_last_read = darwin_ms();
 	lck_mtx_unlock(&darwin_lock);
 	while (!camera_broken && darwin_open && darwin_switch_to == 0) {
-		uint32_t top = 0, bus = 0;
+		uint32_t top = 0, bus = 0, m_ping = 0, m_pong = 0;
+		bool publish = false;
 		uint64_t now;
 
 		wait_ms(1);
 		now = darwin_ms();
 		if (camera_munch_live) {
-			bool sof = false, done = false;
+			bool rup = false, done = false;
 
-			camera_munch_stream_status(&sof, &done);
-			top = sof ? RDI0_SOF : 0;
+			camera_munch_stream_status(&rup, &done, &m_ping, &m_pong);
+			top = rup ? RDI0_SOF : 0;
 			bus = done ? WM0_DONE : 0;
 		} else {
 			top = rd(camera_ife + IFE_IRQ_STATUS0);
@@ -485,50 +488,89 @@ darwin_session(void)
 		}
 		lck_mtx_lock(&darwin_lock);
 		if (bus & WM0_DONE) {
-			uint32_t ping = camera_munch_live ? 0 : rd(camera_csid + CSID_RDI0_BYTES_PING);
-			uint32_t pong = camera_munch_live ? 0 : rd(camera_csid + CSID_RDI0_BYTES_PONG);
+			uint32_t ping = camera_munch_live ? m_ping : rd(camera_csid + CSID_RDI0_BYTES_PING);
+			uint32_t pong = camera_munch_live ? m_pong : rd(camera_csid + CSID_RDI0_BYTES_PONG);
 			uint32_t data = darwin_mode->width * 10 / 8 * darwin_mode->height;
 
-			last_frame = now;
-			darwin_frames_done++;
-			{
-				static uint64_t first_at, from_frame;
-				uint64_t t = mach_absolute_time();
+			if (camera_munch_live && !munch_started) {
+				/* Frame completed during sensor bring-up before loop sync; wait for first RUP0. */
+				last_frame = now;
+			} else if (camera_munch_live && munch_complete) {
+				/*
+				 * Second DONE0 before RUP0 retired the slot: with WM0_FRAME_INC=0 hardware may have
+				 * overwritten the same slot, so quarantine it until the next RUP0 (port of alioth_camera.h).
+				 */
+				munch_discard = true;
+				bus &= ~WM0_DONE;
+				if (++munch_drops <= 4 || !(munch_drops & 63)) {
+					say("camera: munch: drop duplicate DONE0 n=%u rup=%u elapsed=%llu ms\n",
+					    munch_drops, (unsigned)((top & RDI0_SOF) != 0), now - last_frame);
+				}
+			} else {
+				last_frame = now;
+				darwin_frames_done++;
+				{
+					static uint64_t first_at, from_frame;
+					uint64_t t = mach_absolute_time();
 
-				if (darwin_frames_done <= 1 || first_at == 0) {
-					first_at = t;
-					from_frame = darwin_frames_done;
-				} else if (darwin_frames_done - from_frame == 150) {
-					uint64_t ns;
+					if (darwin_frames_done <= 1 || first_at == 0) {
+						first_at = t;
+						from_frame = darwin_frames_done;
+					} else if (darwin_frames_done - from_frame == 150) {
+						uint64_t ns;
 
-					absolutetime_to_nanoseconds(t - first_at, &ns);
-					say("camera: 150 frames in %llu ms: one every %llu us\n", ns / 1000000, ns / 150000);
-					first_at = t;
-					from_frame = darwin_frames_done;
+						absolutetime_to_nanoseconds(t - first_at, &ns);
+						say("camera: 150 frames in %llu ms: one every %llu us\n", ns / 1000000, ns / 150000);
+						first_at = t;
+						from_frame = darwin_frames_done;
+					}
+				}
+				if (!camera_munch_live && darwin_frames_done == 60) {
+					smia_look();
+				}
+				if ((ping != data || (pong != data && darwin_frames_done > 1)) && darwin_odd_frames++ < 8) {
+					say("camera: frame %llu: the CSID counted %u and %u bytes (the mode's frame is %u)\n",
+					    darwin_frames_done, ping, pong, data);
+				}
+				if (darwin_frames_done >= darwin_next.from && darwin_next.from != 0) {
+					darwin_now = darwin_next;
+					darwin_next.from = 0;
+					/* (the last written has taken over: none other is to come) */
+					darwin_longest_lines = darwin_now.frame_lines;
+				}
+				if (camera_munch_live) {
+					munch_complete = true;
+				} else if (warmup > 0) {
+					warmup--;
+				} else {
+					publish = place_written(writing, next);
 				}
 			}
-			if (!camera_munch_live && darwin_frames_done == 60) {
-				smia_look();
-			}
-			if (!camera_munch_live && (ping != data || (pong != data && darwin_frames_done > 1)) && darwin_odd_frames++ < 8) {
-				say("camera: frame %llu: the CSID counted %u and %u bytes (the mode's frame is %u)\n",
-				    darwin_frames_done, ping, pong, data);
-			}
-			if (darwin_frames_done >= darwin_next.from && darwin_next.from != 0) {
-				darwin_now = darwin_next;
-				darwin_next.from = 0;
-				/* (the last written has taken over: none other is to come) */
-				darwin_longest_lines = darwin_now.frame_lines;
-			}
-			if (warmup > 0) {
-				warmup--;
-			} else {
-				(void)place_written(writing, next);
-			}
 		}
-		if (camera_munch_live && (bus & WM0_DONE)) {
+		if (camera_munch_live && (top & RDI0_SOF)) {
+			/*
+			 * DONE0 alone is not a safe hand-off on Titan 480 Lite: only the next RUP0 proves the write
+			 * master latched `next` and left `writing` idle. Retire `writing` now, advance to `next`,
+			 * and program the new `next` (never `writing`) for the frame after.
+			 */
+			if (munch_started) {
+				if (munch_complete && !munch_discard) {
+					if (warmup > 0) {
+						warmup--;
+						place[writing].state = PLACE_FREE;
+					} else if (place_written(writing, next)) {
+						publish = true;
+					}
+				} else if (munch_discard) {
+					place[writing].state = PLACE_FREE;
+				}
+				munch_complete = munch_discard = false;
+			}
+			munch_started = true;
 			place_started(&writing, &next);
-			camera_munch_stream_queue((uint64_t)writing * ring_place_bytes);
+			if (next >= 0) {
+				camera_munch_stream_queue((uint64_t)next * ring_place_bytes);
+			}
 		} else if (!camera_munch_live && (top & RDI0_SOF)) {
 			place_started(&writing, &next);
 			if (next >= 0) {
@@ -551,7 +593,7 @@ darwin_session(void)
 				camera_af_move(position);
 			}
 		}
-		if (bus & WM0_DONE) {
+		if (publish) {
 			wakeup(&darwin_frames_done);
 		}
 		if (ask && darwin_source != SOURCE_CSID_TPG) {

@@ -250,7 +250,7 @@ void camera_serve_darwin(void);         /* the camera's thread, for as long as t
 extern bool camera_munch_live, camera_munch_imx582;
 bool camera_munch_stream_start(vm_offset_t buffer, uint64_t size, uint32_t stride, uint32_t height, unsigned sensor, bool imx582);
 void camera_munch_stream_stop(void);
-void camera_munch_stream_status(bool *sof, bool *done);
+void camera_munch_stream_status(bool *rup, bool *done, uint32_t *ping, uint32_t *pong);
 void camera_munch_stream_queue(uint64_t offset);
 bool camera_munch_stream_faulted(void);
 bool camera_munch_stream_exposure(uint32_t lines, uint32_t gain, uint32_t frame_lines);

@@ -1660,6 +1660,9 @@ smmu_down(void)
 #define BUS_IRQ_STATUS0         0x1a28          /* [0..3] register update done, [4 + n] comp group n (RDI n) done */
 #define BUS_IRQ_STATUS1         0x1a2c
 #define BUS_IRQ_GLOBAL_CLEAR    0x1a30
+#define BUS_ADDR_SYNC           0x1a34
+#define BUS_RUP0                (1u << 0)
+#define BUS_DONE0               (1u << 4)
 #define BUS_CCIF_VIOLATION      0x1a64
 #define BUS_OVERFLOW_STATUS     0x1a68
 #define BUS_IMAGE_SIZE_VIOLATION 0x1a70
@@ -1793,7 +1796,7 @@ csid_config(bool tpg, uint32_t rx)
 static bool
 ife_config(uint32_t stride, uint32_t height, uint32_t address)
 {
-	uint32_t frame_bytes = stride * height;
+	(void)height;
 
 	blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 17, false);
 	blk_put(ife, "IFE", IFE_GLOBAL_RESET, 2, false);
@@ -1806,7 +1809,15 @@ ife_config(uint32_t stride, uint32_t height, uint32_t address)
 	blk_put(ife, "IFE", IFE_IRQ_CLEAR2, 0xffffffff, false);
 	blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
 	say("camera: munch: IFE-lite 0 reset (version %#x, bus %#x)\n", mc_rd(ife + IFE_HW_VERSION), mc_rd(ife + BUS_HW_VERSION));
-	if (!blk_put(ife, "IFE", BUS_CGC_OVD, 0x3ffffff, false) || !blk_put(ife, "IFE", BUS_TEST_CTRL, 0, false) ||
+	/*
+	 * WM0_FRAME_INC MUST be 0: every frame's destination IOVA is programmed explicitly at RUP0
+	 * (with PLACE_SPARE padding between ring slots). A non-zero frame_inc advances WM0 across the
+	 * guard region into the next slot if an update is late, corrupting active preview buffers.
+	 */
+	if (!blk_put(ife, "IFE", BUS_CGC_OVD, 0x3ffffff, false) || !blk_put(ife, "IFE", BUS_ADDR_SYNC, 0, false) ||
+	    !blk_put(ife, "IFE", BUS_TEST_CTRL, 0, false) ||
+	    !blk_put(ife, "IFE", BUS_IRQ_CLEAR0, BUS_RUP0 | BUS_DONE0, false) ||
+	    !blk_put(ife, "IFE", BUS_IRQ_GLOBAL_CLEAR, 1, false) ||
 	    !blk_put(ife, "IFE", BUS_IRQ_MASK0, 0x1f, false) || !blk_put(ife, "IFE", IFE_IRQ_MASK1, 3, false) ||
 	    !blk_put(ife, "IFE", WM0_BURST_LIMIT, 0xf, false) || !blk_put(ife, "IFE", WM0_IMAGE_CFG_0, 0xffff, true) ||
 	    !blk_put(ife, "IFE", WM0_PACKER_CFG, 0, true) || !blk_put(ife, "IFE", WM0_IMAGE_CFG_2, stride, true) ||
@@ -1814,7 +1825,7 @@ ife_config(uint32_t stride, uint32_t height, uint32_t address)
 	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PATTERN, 1, true) || !blk_put(ife, "IFE", WM0_IRQ_SUB_PERIOD, 0, true) ||
 	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PATTERN, 1, true) ||
 	    !blk_put(ife, "IFE", WM0_IMAGE_ADDR, address, false) ||
-	    !blk_put(ife, "IFE", WM0_FRAME_INC, frame_bytes, true) || !blk_put(ife, "IFE", WM0_CFG, 1u << 16 | 1u, true)) {
+	    !blk_put(ife, "IFE", WM0_FRAME_INC, 0, true) || !blk_put(ife, "IFE", WM0_CFG, 1u << 16 | 1u, true)) {
 		return false;
 	}
 	ife_running = true;
@@ -2436,20 +2447,23 @@ fail:
 }
 
 void
-camera_munch_stream_status(bool *sof, bool *done)
+camera_munch_stream_status(bool *rup, bool *done, uint32_t *ping, uint32_t *pong)
 {
-	uint32_t top = mc_rd(ife + IFE_IRQ_STATUS1);
-	uint32_t bus = mc_rd(ife + BUS_IRQ_STATUS0);
+	/*
+	 * On Titan 480 IFE-lite 0, RDI0 register-update-done (RUP0, bit 0) and composite DONE0 (bit 4)
+	 * share BUS_IRQ_STATUS0. Only RUP0 proves the write master latched the queued WM0_IMAGE_ADDR.
+	 */
+	uint32_t bus = mc_rd(ife + BUS_IRQ_STATUS0) & (BUS_RUP0 | BUS_DONE0);
 
-	*sof = (top & 1) != 0;
-	*done = (bus & (1u << 4)) != 0;
-	if (*sof) {
-		mc_wr(ife + IFE_IRQ_CLEAR1, 1);
-		mc_wr(ife + IFE_IRQ_GLOBAL_CLEAR, 1);
-	}
-	if (*done) {
-		mc_wr(ife + BUS_IRQ_CLEAR0, 1u << 4);
+	*rup = (bus & BUS_RUP0) != 0;
+	*done = (bus & BUS_DONE0) != 0;
+	if (bus != 0) {
+		mc_wr(ife + BUS_IRQ_CLEAR0, bus);
 		mc_wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
+	}
+	if (*done && ping != NULL && pong != NULL) {
+		*ping = mc_rd(csid + CSID_RDI0_BYTES_PING);
+		*pong = mc_rd(csid + CSID_RDI0_BYTES_PONG);
 	}
 }
 

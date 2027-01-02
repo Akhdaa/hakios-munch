@@ -482,7 +482,13 @@ uint64_t camera_ring_pool_bytes;
 #else
 bool camera_munch_stream_start(vm_offset_t b __unused, uint64_t sz __unused, uint32_t st __unused, uint32_t h __unused, unsigned s __unused, bool i __unused) { return false; }
 void camera_munch_stream_stop(void) {}
-void camera_munch_stream_status(bool *sof, bool *done) { *sof = false; *done = false; }
+void camera_munch_stream_status(bool *rup, bool *done, uint32_t *ping, uint32_t *pong)
+{
+	*rup = false;
+	*done = false;
+	if (ping != NULL) *ping = 0;
+	if (pong != NULL) *pong = 0;
+}
 void camera_munch_stream_queue(uint64_t o __unused) {}
 bool camera_munch_stream_faulted(void) { return false; }
 bool camera_munch_stream_exposure(uint32_t l __unused, uint32_t g __unused, uint32_t f __unused) { return false; }
