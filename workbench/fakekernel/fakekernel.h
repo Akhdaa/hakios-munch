@@ -447,4 +447,7 @@ void set(const char *name, uint32_t value);
 void set_as_root(const char *name, int32_t value);
 int try_as_root(const char *name, int32_t value);       /* the same, with what the sysctl's handler answered (an errno) */
 uint64_t get64(const char *name);                       /* a 64-bit counter (SYSCTL_QUAD) */
+#ifndef __offsetof
+#define __offsetof(type, field) __builtin_offsetof(type, field)
+#endif
 #endif

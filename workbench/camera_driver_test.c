@@ -774,13 +774,35 @@ csiphy_kinds(void)
 	phy_writes = NULL;
 }
 
+/*
+ * Munch live camera mode runs its own I2C/TLMM path and leaves camera_tlmm == 0.
+ * Verify both camera_i2c() and smia_look() bail out safely without touching address 0.
+ */
+static void
+munch_live_no_tlmm(void)
+{
+	uint8_t out[2] = { 0x00, 0x00 };
+	uint8_t in[2] = { 0xaa, 0x55 };
+	struct camera_sensor_hw fake_hw = { .regs = CAMERA_REGS_SMIA };
+
+	camera_tlmm = 0;
+	camera_munch_live = true;
+	camera_hw = &fake_hw;
+	CHECK(!camera_i2c(&camera_cci_bus, 0x10, out, sizeof(out), in, sizeof(in)),
+	    "camera_i2c must fail cleanly when camera_tlmm is NULL");
+	smia_look();
+	camera_munch_live = false;
+	smia_look();
+	CHECK(in[0] == 0xaa && in[1] == 0x55, "no stray writes when camera_tlmm is NULL");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
-		{ "second_bus", second_bus }, { "csiphy_kinds", csiphy_kinds },
+		{ "second_bus", second_bus }, { "csiphy_kinds", csiphy_kinds }, { "munch_live_no_tlmm", munch_live_no_tlmm },
 	};
 
 	if (argc < 2) {

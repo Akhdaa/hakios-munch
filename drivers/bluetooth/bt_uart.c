@@ -744,10 +744,10 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 }
 
 static bool
-wait_event(bool version)
+wait_event(bool version, bool final_try)
 {
 	uint8_t event[258];
-	uint64_t deadline = now_us() + 500000;
+	uint64_t deadline = now_us() + 1000000;
 	static const uint8_t reset[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 
 	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
@@ -764,7 +764,11 @@ wait_event(bool version)
 			return true;
 		}
 	}
-	darwin_say("bt-uart: %s response timed out (500 ms/event budget)\n", version ? "getver" : "reset");
+	if (final_try) {
+		darwin_say("bt-uart: %s response timed out (1000 ms/event budget)\n", version ? "getver" : "reset");
+	} else {
+		darwin_say("bt-uart: no %s answer on this UART mode; retrying\n", version ? "getver" : "reset");
+	}
 	return false;
 }
 
@@ -882,7 +886,7 @@ firmware(void)
 		}
 	}
 	darwin_say("bt-uart: sending HCI_Reset after the firmware\n");
-	return transmit(reset, sizeof(reset)) && wait_event(false);
+	return transmit(reset, sizeof(reset)) && wait_event(false, true);
 }
 
 /* Shared rollback: locks and sleeping are bypassed only at loader return. */
@@ -1120,10 +1124,10 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				wr(SE(0x630), START_RFR);
 				/* QCA6390 ROM bootloader expects EDL_PATCH_GETVER first (proven on origin/munch hakios.munch_bt.c). */
 				darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-				answered = transmit(getver, sizeof(getver)) && wait_event(true);
+				answered = transmit(getver, sizeof(getver)) && wait_event(true, w + 1 == sizeof(ways) / sizeof(ways[0]));
 			} else {
 				darwin_say("bt-uart: sending HCI_Reset\n");
-				answered = transmit(reset, sizeof(reset)) && wait_event(false);
+				answered = transmit(reset, sizeof(reset)) && wait_event(false, w + 1 == sizeof(ways) / sizeof(ways[0]));
 			}
 			uart_state(answered ? "answered" : "no answer");
 		}
@@ -1133,7 +1137,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	}
 	if (strcmp(b->soc, "sm8250") != 0) {
 		darwin_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-		if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+		if (!transmit(getver, sizeof(getver)) || !wait_event(true, true)) {
 			goto failed;
 		}
 	}

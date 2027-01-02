@@ -131,7 +131,7 @@ smia_look(void)
 	char line[256];
 	size_t at = 0;
 
-	if (camera_hw->regs != CAMERA_REGS_SMIA) {
+	if (camera_munch_live || camera_tlmm == 0 || camera_hw->regs != CAMERA_REGS_SMIA) {
 		return;
 	}
 	for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
@@ -507,7 +507,7 @@ darwin_session(void)
 					from_frame = darwin_frames_done;
 				}
 			}
-			if (darwin_frames_done == 60) {
+			if (!camera_munch_live && darwin_frames_done == 60) {
 				smia_look();
 			}
 			if (!camera_munch_live && (ping != data || (pong != data && darwin_frames_done > 1)) && darwin_odd_frames++ < 8) {

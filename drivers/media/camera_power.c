@@ -214,7 +214,7 @@ camera_i2c(struct camera_bus *b, uint8_t address, const uint8_t *out, unsigned o
 {
 	bool answered;
 
-	if (!bus_take(b)) {
+	if (camera_tlmm == 0 || !bus_take(b)) {
 		return false;
 	}
 	i2c_start(b);

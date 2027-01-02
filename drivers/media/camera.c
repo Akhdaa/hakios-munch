@@ -477,5 +477,17 @@ bool camera_munch_imx582;
 vm_offset_t camera_ring_pool;
 uint64_t camera_ring_pool_bytes;
 
+#ifndef DARWIN_MMIO_TEST
 #include "camera_munch.inc"
+#else
+bool camera_munch_stream_start(vm_offset_t b __unused, uint64_t sz __unused, uint32_t st __unused, uint32_t h __unused, unsigned s __unused, bool i __unused) { return false; }
+void camera_munch_stream_stop(void) {}
+void camera_munch_stream_status(bool *sof, bool *done) { *sof = false; *done = false; }
+void camera_munch_stream_queue(uint64_t o __unused) {}
+bool camera_munch_stream_faulted(void) { return false; }
+bool camera_munch_stream_exposure(uint32_t l __unused, uint32_t g __unused, uint32_t f __unused) { return false; }
+void camera_munch_stream_focus(uint32_t p __unused) {}
+uint32_t camera_munch_focus_position(uint32_t *mn, uint32_t *mx) { *mn = 0; *mx = 0; return 0; }
+void camera_munch_quiesce(void) {}
+#endif
 
