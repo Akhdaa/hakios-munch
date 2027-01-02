@@ -7324,3 +7324,209 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
    return c.nir;
 }
+
+static bool
+infer_llvm_type_name(const struct air_type *t, char *buf, size_t sz, unsigned *is_struct)
+{
+   if (sz)
+      buf[0] = '\0';
+   if (is_struct)
+      *is_struct = 0;
+   if (!t || !sz)
+      return false;
+   switch (t->kind) {
+   case AIR_TYPE_VOID:
+      return true;
+   case AIR_TYPE_FLOAT:
+      snprintf(buf, sz, "float");
+      return true;
+   case AIR_TYPE_HALF:
+      snprintf(buf, sz, "half");
+      return true;
+   case AIR_TYPE_INT:
+      if (t->bits == 32)
+         snprintf(buf, sz, "int");
+      else if (t->bits == 16)
+         snprintf(buf, sz, "short");
+      else if (t->bits == 8)
+         snprintf(buf, sz, "char");
+      else if (t->bits == 1)
+         snprintf(buf, sz, "bool");
+      else
+         return false;
+      return true;
+   case AIR_TYPE_VECTOR: {
+      char elem[32];
+      if (!infer_llvm_type_name(t->elem, elem, sizeof(elem), NULL) || !elem[0])
+         return false;
+      snprintf(buf, sz, "%s%llu", elem, (unsigned long long)t->count);
+      return true;
+   }
+   case AIR_TYPE_STRUCT: {
+      const char *nm = t->name ? t->name : "";
+      if (!strncmp(nm, "struct.", 7))
+         nm += 7;
+      snprintf(buf, sz, "%s", nm);
+      if (is_struct)
+         *is_struct = 1;
+      return nm[0] != '\0';
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+fn_type_is_known_value(const char *tn)
+{
+   static const char *const scalars[] = {
+      "float", "half", "int", "uint", "short", "ushort", "char", "uchar", "bool",
+   };
+   if (!tn || !tn[0])
+      return false;
+   if (!strcmp(tn, "sample_t") || !strcmp(tn, "coreimage::sample_t") ||
+       !strcmp(tn, "sample_h") || !strcmp(tn, "coreimage::sample_h"))
+      return true;
+   if (!strncmp(tn, "packed_", 7))
+      tn += 7;
+   for (unsigned i = 0; i < ARRAY_SIZE(scalars); i++) {
+      size_t n = strlen(scalars[i]);
+      if (strncmp(tn, scalars[i], n))
+         continue;
+      const char *rest = tn + n;
+      if (!*rest)
+         return true;
+      if (rest[0] >= '2' && rest[0] <= '4') {
+         if (!rest[1])
+            return true;
+         if (rest[1] == 'x' && rest[2] >= '2' && rest[2] <= '4' && !rest[3])
+            return true;
+      }
+   }
+   return false;
+}
+
+bool
+air_module_fn_signature(void *mem_ctx, const void *bitcode, size_t size,
+                        const char *entry, char *ret_type, size_t ret_type_size,
+                        struct air_fn_arg *out, unsigned max, unsigned *count,
+                        const char **error)
+{
+   if (count)
+      *count = 0;
+   if (ret_type && ret_type_size)
+      ret_type[0] = '\0';
+   if (error)
+      *error = NULL;
+   if (!bitcode || size < 4) {
+      if (error)
+         *error = ralloc_strdup(mem_ctx, "signature: empty bitcode");
+      return false;
+   }
+   void *ctx = ralloc_context(mem_ctx);
+   if (!ctx) {
+      if (error)
+         *error = "signature: out of memory";
+      return false;
+   }
+   struct air_module *m = air_module_read(ctx, bitcode, size, error);
+   if (!m) {
+      if (error && *error)
+         *error = ralloc_strdup(mem_ctx, *error);
+      ralloc_free(ctx);
+      return false;
+   }
+
+   const struct air_md *entry_md = NULL, *first_md = NULL;
+   for (unsigned s = 0; s < ARRAY_SIZE(stages) && !entry_md; s++) {
+      const struct air_named_md *n = named_md(m, stages[s].md_name);
+      if (!n)
+         continue;
+      for (unsigned k = 0; k < n->num_ops; k++) {
+         const struct air_md *op = n->ops[k];
+         if (!op || op->kind != AIR_MD_NODE || !op->num_ops ||
+             !op->ops[0] || op->ops[0]->kind != AIR_MD_VALUE ||
+             op->ops[0]->value->kind != AIR_VALUE_FUNCTION)
+            continue;
+         if (!first_md)
+            first_md = op;
+         if (entry && entry[0]) {
+            const struct air_function *cand = (const struct air_function *)op->ops[0]->value;
+            if (cand->base.name && !strcmp(cand->base.name, entry)) {
+               entry_md = op;
+               break;
+            }
+         } else {
+            entry_md = op;
+            break;
+         }
+      }
+   }
+   if (!entry_md)
+      entry_md = first_md;
+   if (!entry_md) {
+      if (error)
+         *error = ralloc_strdup(mem_ctx, "signature: no entry metadata");
+      ralloc_free(ctx);
+      return false;
+   }
+
+   const struct air_function *fn = (const struct air_function *)entry_md->ops[0]->value;
+   if (ret_type && ret_type_size) {
+      const struct air_md *out_md = entry_md->num_ops > 1 ? entry_md->ops[1] : NULL;
+      const char *rt_name = (out_md && out_md->num_ops > 0)
+         ? md_key_str(out_md->ops[0], "air.arg_type_name") : NULL;
+      if (rt_name && rt_name[0]) {
+         snprintf(ret_type, ret_type_size, "%s", rt_name);
+      } else if (fn->fn_type) {
+         infer_llvm_type_name(fn->fn_type->elem, ret_type, ret_type_size, NULL);
+      }
+   }
+
+   const struct air_md *in_md = entry_md->num_ops > 2 ? entry_md->ops[2] : NULL;
+   unsigned n_out = fn->num_args < max ? fn->num_args : max;
+   for (unsigned i = 0; i < n_out && out; i++) {
+      struct air_fn_arg *arg = &out[i];
+      memset(arg, 0, sizeof(*arg));
+      const struct air_md *n = arg_md(in_md, i);
+      const char *aname = n ? md_key_str(n, "air.arg_name") : NULL;
+      if (aname && aname[0])
+         snprintf(arg->name, sizeof(arg->name), "%s", aname);
+      else
+         snprintf(arg->name, sizeof(arg->name), "arg%u", i);
+
+      const struct air_type *t = fn->args[i].type;
+      const struct air_type *ut = (t && t->kind == AIR_TYPE_POINTER && t->elem) ? t->elem : t;
+      const char *sname = (ut && ut->kind == AIR_TYPE_STRUCT) ? ut->name : NULL;
+      const char *tname = n ? md_key_str(n, "air.arg_type_name") : NULL;
+      unsigned inferred_struct = 0;
+      if (tname && tname[0]) {
+         snprintf(arg->type_name, sizeof(arg->type_name), "%s", tname);
+      } else {
+         infer_llvm_type_name(ut, arg->type_name, sizeof(arg->type_name), &inferred_struct);
+      }
+
+      if ((n && md_key(n, "air.texture") >= 0) ||
+          (sname && !strncmp(sname, "struct.metal::texture", 21)) ||
+          !strncmp(arg->type_name, "texture", 7)) {
+         arg->kind = 2;
+         arg->is_struct = 0;
+      } else if ((n && md_key(n, "air.sampler") >= 0) ||
+                 (sname && !strcmp(sname, "struct.metal::sampler")) ||
+                 !strcmp(arg->type_name, "sampler")) {
+         arg->kind = 3;
+         arg->is_struct = 0;
+      } else {
+         arg->kind = 0;
+         if (((ut && ut->kind == AIR_TYPE_STRUCT) ||
+              (n && md_key_node(n, "air.struct_type_info") != NULL) ||
+              inferred_struct) && !fn_type_is_known_value(arg->type_name))
+            arg->is_struct = 1;
+      }
+   }
+
+   if (count)
+      *count = n_out;
+   ralloc_free(ctx);
+   return true;
+}

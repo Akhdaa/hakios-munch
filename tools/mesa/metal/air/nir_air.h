@@ -565,6 +565,20 @@ bool air_fp_contract_enabled(void);
 bool air_scalar_clip_enabled(void);
 bool air_integer_bits_enabled(void);
 
+struct air_fn_arg {
+   char name[64];
+   char type_name[96];
+   unsigned kind;       /* 0 = buffer/value, 2 = texture, 3 = sampler */
+   unsigned is_struct;  /* 1 if struct (excluding metal::texture/sampler) */
+};
+
+/* Extracts lightweight signature reflection (return type and argument names/types/kinds)
+ * directly from AIR bitcode without translating the body to NIR. */
+bool air_module_fn_signature(void *mem_ctx, const void *bitcode, size_t size,
+                             const char *entry, char *ret_type, size_t ret_type_size,
+                             struct air_fn_arg *out, unsigned max, unsigned *count,
+                             const char **error);
+
 #ifdef __cplusplus
 }
 #endif

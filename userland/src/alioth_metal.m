@@ -383,6 +383,12 @@ struct rwa_struct_member {
 	unsigned offset, size;
 	unsigned is_struct;
 };
+struct rwa_fn_arg {
+	char name[64];
+	char type_name[96];
+	unsigned kind;       /* 0 = buffer/value, 2 = texture, 3 = sampler */
+	unsigned is_struct;  /* 1 if struct (excluding metal::texture/sampler) */
+};
 struct rwa_argument {
 	unsigned kind;                    /* MTLArgumentType's own numbers */
 	unsigned index;
@@ -713,6 +719,9 @@ static struct {
 	int (*render_arguments)(struct rwa_render *, unsigned, struct rwa_argument *, unsigned, unsigned *, char *,
 	    size_t);
 	int (*compute_arguments)(struct rwa_compute *, struct rwa_argument *, unsigned, unsigned *, char *, size_t);
+	/* Lightweight AIR bitcode function-signature reflection (no GPU lock needed) */
+	int (*module_fn_signature)(const void *, size_t, const char *, char *, size_t,
+				   struct rwa_fn_arg *, unsigned, unsigned *, char *, size_t);
 	/* (the K40's) a texture view over the same memory; looked up, not required */
 	struct rwa_texture *(*texture_view)(struct rwa_texture *, const struct rwa_texture_shape *, char *, size_t);
 	/* (the K40's) the same over a range of levels and slices (air_metal.h rwa_texture_subview) */
@@ -4479,6 +4488,7 @@ mesa_available(void)
 	*(void **)&mesa.texture_resolve = dlsym(mesa.handle, "rwa_texture_resolve");
 	*(void **)&mesa.render_arguments = dlsym(mesa.handle, "rwa_render_arguments");
 	*(void **)&mesa.compute_arguments = dlsym(mesa.handle, "rwa_compute_arguments");
+	*(void **)&mesa.module_fn_signature = dlsym(mesa.handle, "rwa_module_fn_signature");
 	*(void **)&mesa.texture_view = dlsym(mesa.handle, "rwa_texture_view");
 	*(void **)&mesa.texture_subview = dlsym(mesa.handle, "rwa_texture_subview");
 	*(void **)&mesa.texture_mipmaps = dlsym(mesa.handle, "rwa_texture_mipmaps");
@@ -19379,6 +19389,187 @@ rw_function_argument_encoder_reflection(id self, SEL cmd, NSUInteger index, id *
  * Metal is there) and again before the first device is made (a library can also be
  * brought in by hand, before Metal). A process without Metal's class simply has no
  * MTLFunction to answer for. */
+static id (*rw_orig_function_arguments)(id, SEL);
+static id (*rw_orig_function_return_type)(id, SEL);
+static char kAliothFnRetKey;
+static char kAliothFnArgsKey;
+static char kAliothFnParsedKey;
+
+static NSUInteger
+alioth_fn_data_type(const char *type, unsigned is_struct)
+{
+	if (type == NULL || type[0] == '\0' || strcmp(type, "void") == 0) {
+		return MTLDataTypeNone;
+	}
+	if (strcmp(type, "sample_t") == 0 || strcmp(type, "coreimage::sample_t") == 0) {
+		return MTLDataTypeFloat4;
+	}
+	if (strcmp(type, "sample_h") == 0 || strcmp(type, "coreimage::sample_h") == 0) {
+		return MTLDataTypeHalf4;
+	}
+	if (is_struct != 0) {
+		return MTLDataTypeStruct;
+	}
+	return alioth_data_type(type);
+}
+
+@interface AliothMetalDataType : NSObject {
+@public
+	NSUInteger dataType;
+	NSString *typeName;
+}
+@end
+
+@implementation AliothMetalDataType
+- (NSUInteger)dataType                  { return dataType; }
+- (NSString *)typeName                  { return typeName; }
+- (NSArray *)members                    { return @[]; }
+
+- (void)dealloc
+{
+	[typeName release];
+	[super dealloc];
+}
+@end
+
+@interface AliothMetalFunctionArg : NSObject {
+@public
+	NSString *name;
+	NSUInteger type, index;
+	AliothMetalDataType *dataTypeDescription;
+}
+@end
+
+@implementation AliothMetalFunctionArg
+- (NSString *)name                      { return name; }
+- (NSUInteger)type                      { return type; }
+- (id)dataTypeDescription               { return dataTypeDescription; }
+- (NSUInteger)index                     { return index; }
+- (BOOL)isActive                        { return YES; }
+- (BOOL)isUsed                          { return YES; }
+
+- (void)dealloc
+{
+	[name release];
+	[dataTypeDescription release];
+	[super dealloc];
+}
+@end
+
+static void
+alioth_function_populate_reflection(id fn, AliothMetalDataType **ret_out, NSArray **args_out)
+{
+	static SEL bitcode_sel;
+
+	if (bitcode_sel == NULL) {
+		bitcode_sel = sel_getUid("bitcodeData");
+	}
+	@synchronized(fn) {
+		if (objc_getAssociatedObject(fn, &kAliothFnParsedKey) != nil) {
+			if (ret_out != NULL) {
+				*ret_out = objc_getAssociatedObject(fn, &kAliothFnRetKey);
+			}
+			if (args_out != NULL) {
+				*args_out = objc_getAssociatedObject(fn, &kAliothFnArgsKey);
+			}
+			return;
+		}
+		objc_setAssociatedObject(fn, &kAliothFnParsedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+		if (mesa.module_fn_signature == NULL || ![fn respondsToSelector:bitcode_sel]) {
+			return;
+		}
+		NSData *air = ((NSData *(*)(id, SEL))objc_msgSend)(fn, bitcode_sel);
+		if (air == nil || [air length] == 0) {
+			return;
+		}
+		NSString *fname = ((NSString *(*)(id, SEL))objc_msgSend)(fn, sel_getUid("name"));
+		const char *entry = fname != nil ? [fname UTF8String] : NULL;
+		char ret_type[96] = "";
+		struct rwa_fn_arg args[32];
+		unsigned count = 0;
+		char why[256] = "";
+
+		if (mesa.module_fn_signature([air bytes], [air length], entry,
+		    ret_type, sizeof(ret_type), args, 32, &count, why, sizeof(why)) != 0) {
+			return;
+		}
+
+		AliothMetalDataType *ret = [[AliothMetalDataType alloc] init];
+		ret->dataType = alioth_fn_data_type(ret_type, 0);
+		ret->typeName = [[NSString alloc] initWithUTF8String:ret_type];
+
+		NSMutableArray *list = [[NSMutableArray alloc] initWithCapacity:count];
+		unsigned next_buf = 0, next_tex = 0, next_samp = 0;
+
+		for (unsigned i = 0; i < count; i++) {
+			AliothMetalFunctionArg *a = [[AliothMetalFunctionArg alloc] init];
+			AliothMetalDataType *dt = [[AliothMetalDataType alloc] init];
+
+			a->name = [[NSString alloc] initWithUTF8String:args[i].name];
+			a->type = args[i].kind;
+			if (args[i].kind == 2) {
+				a->index = next_tex++;
+			} else if (args[i].kind == 3) {
+				a->index = next_samp++;
+			} else {
+				a->index = next_buf++;
+			}
+			dt->dataType = args[i].kind == 0 ? alioth_fn_data_type(args[i].type_name, args[i].is_struct) : MTLDataTypeNone;
+			dt->typeName = [[NSString alloc] initWithUTF8String:args[i].type_name];
+			a->dataTypeDescription = dt;
+			[list addObject:a];
+			[a release];
+		}
+
+		objc_setAssociatedObject(fn, &kAliothFnRetKey, ret, OBJC_ASSOCIATION_RETAIN);
+		objc_setAssociatedObject(fn, &kAliothFnArgsKey, list, OBJC_ASSOCIATION_RETAIN);
+		if (ret_out != NULL) {
+			*ret_out = ret;
+		}
+		if (args_out != NULL) {
+			*args_out = list;
+		}
+		[ret release];
+		[list release];
+	}
+}
+
+static id
+rw_function_arguments(id self, SEL cmd)
+{
+	id orig = rw_orig_function_arguments != NULL ? rw_orig_function_arguments(self, cmd) : nil;
+	if (orig != nil && [orig count] > 0) {
+		return orig;
+	}
+	id device = ((id (*)(id, SEL))objc_msgSend)(self, sel_getUid("device"));
+	if ([device isKindOfClass:[AliothMetalDevice class]]) {
+		NSArray *args = nil;
+		alioth_function_populate_reflection(self, NULL, &args);
+		if (args != nil) {
+			return args;
+		}
+	}
+	return orig;
+}
+
+static id
+rw_function_return_type(id self, SEL cmd)
+{
+	id orig = rw_orig_function_return_type != NULL ? rw_orig_function_return_type(self, cmd) : nil;
+	if (orig != nil && ((NSUInteger (*)(id, SEL))objc_msgSend)(orig, sel_getUid("dataType")) != 0) {
+		return orig;
+	}
+	id device = ((id (*)(id, SEL))objc_msgSend)(self, sel_getUid("device"));
+	if ([device isKindOfClass:[AliothMetalDevice class]]) {
+		AliothMetalDataType *ret = nil;
+		alioth_function_populate_reflection(self, &ret, NULL);
+		if (ret != nil) {
+			return ret;
+		}
+	}
+	return orig;
+}
+
 static void
 ensure_function_encoder(void)
 {
@@ -19393,6 +19584,19 @@ ensure_function_encoder(void)
 			    (IMP)rw_function_argument_encoder, "@@:Q");
 	class_replaceMethod(fn, sel_getUid("newArgumentEncoderWithBufferIndex:reflection:"),
 			    (IMP)rw_function_argument_encoder_reflection, "@@:Q^@");
+	SEL args_sel = sel_getUid("arguments");
+	Method args_m = class_getInstanceMethod(fn, args_sel);
+	if (args_m != NULL) {
+		rw_orig_function_arguments = (id (*)(id, SEL))method_getImplementation(args_m);
+	}
+	class_replaceMethod(fn, args_sel, (IMP)rw_function_arguments, "@@:");
+
+	SEL ret_sel = sel_getUid("returnType");
+	Method ret_m = class_getInstanceMethod(fn, ret_sel);
+	if (ret_m != NULL) {
+		rw_orig_function_return_type = (id (*)(id, SEL))method_getImplementation(ret_m);
+	}
+	class_replaceMethod(fn, ret_sel, (IMP)rw_function_return_type, "@@:");
 }
 
 /*

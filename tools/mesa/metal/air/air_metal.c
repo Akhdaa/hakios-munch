@@ -8172,9 +8172,9 @@ build_vertex_state(const struct air_shader_info *vinfo,
           * 3.1 read, taken conservatively: a refusal can be lifted by a measurement on
           * the phone, and a stride truncated in the ringbuffer cannot be seen at all.
           */
-         say(why, why_size, "buffer index %u of %s's vertex descriptor has a stride of "
+         say(why, why_size, "buffer index %u of %s's vertex descriptor (%s) has a stride of "
                             "%u bytes, and a6xx's vertex fetch stride is twelve bits "
-                            "(4095)", d->buffer_index, vname, stride);
+                            "(4095)", d->buffer_index, vname, sf, stride);
          return false;
       }
       if (l->step_function != 0 && stride == 0) {
@@ -12616,4 +12616,44 @@ rwa_compute_arguments(struct rwa_compute *compute, struct rwa_argument *out, uns
       return -1;
    }
    return reflect_arguments(&compute->info, compute->mem_ctx, out, max, count, why, why_size);
+}
+
+int
+rwa_module_fn_signature(const void *bitcode, size_t size, const char *entry,
+                        char *ret_type, size_t ret_type_size,
+                        struct rwa_fn_arg *out, unsigned max, unsigned *count,
+                        char *why, size_t why_size)
+{
+   if (count)
+      *count = 0;
+   if (ret_type && ret_type_size)
+      ret_type[0] = '\0';
+   if (!bitcode || size < 4) {
+      say(why, why_size, "%zu bytes is not a shader module", size);
+      return -1;
+   }
+   if (!out && max) {
+      say(why, why_size, "nowhere to put %u function arguments", max);
+      return -1;
+   }
+   void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx) {
+      say(why, why_size, "out of memory reading function signature");
+      return -1;
+   }
+   const char *error = NULL;
+   unsigned n = 0;
+   STATIC_ASSERT(sizeof(struct rwa_fn_arg) == sizeof(struct air_fn_arg));
+   bool ok = air_module_fn_signature(mem_ctx, bitcode, size, entry, ret_type,
+                                     ret_type_size, (struct air_fn_arg *)out,
+                                     max, &n, &error);
+   if (!ok) {
+      say(why, why_size, "%s", error ? error : "could not read function signature");
+      ralloc_free(mem_ctx);
+      return -1;
+   }
+   if (count)
+      *count = n;
+   ralloc_free(mem_ctx);
+   return 0;
 }

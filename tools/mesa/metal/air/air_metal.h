@@ -1825,6 +1825,18 @@ int rwa_compute_arguments(struct rwa_compute *compute, struct rwa_argument *out,
  * attachment to *clear_depth / *clear_stencil where those are given and the format has the
  * aspect -- rwa_draw's three load actions, with no pipeline and no draw. 0, or -1 and why.
  */
+struct rwa_fn_arg {
+	char name[64];
+	char type_name[96];
+	unsigned kind;       /* 0 = buffer/value, 2 = texture, 3 = sampler */
+	unsigned is_struct;  /* 1 if struct (excluding metal::texture/sampler) */
+};
+
+int rwa_module_fn_signature(const void *bitcode, size_t size, const char *entry,
+			    char *ret_type, size_t ret_type_size,
+			    struct rwa_fn_arg *out, unsigned max, unsigned *count,
+			    char *why, size_t why_size);
+
 int rwa_render_clear(struct rwa_device *device, struct rwa_texture *const *color,
 		     unsigned color_count, const float *clear_color, struct rwa_texture *depth,
 		     const float *clear_depth, const unsigned *clear_stencil,
