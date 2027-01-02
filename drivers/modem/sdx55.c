@@ -285,7 +285,7 @@ program_wanted(uint64_t number, uint64_t *size)
 {
 	for (unsigned i = 0; i < program_count; i++) {
 		if (programs[i].number == number) {
-			const uint8_t *data = program_load(&sahara_fw, programs[i].name, 64u << 20, size);
+			const uint8_t *data = program_load(&sahara_fw, programs[i].name, 128u << 20, size);
 
 			say("mdm: 5: the modem asks for program %llu: %s, %llu bytes%s\n", number, programs[i].name, *size, data ? "" : ": NOT IN THE IMAGE");
 			return data;
