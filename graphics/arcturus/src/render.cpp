@@ -459,10 +459,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         // one the last vertex, which an indexed draw names only in its index buffer -- there the check is the GPU's own
         // (VFD_FETCH_SIZE bounds the fetch: an index past it reads zeros, robust-buffer style, not what follows)
         // (an indirect draw's counts are the GPU's to read: every attribute is bounded by the fetch size alone, as above)
-        if ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr) {
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
-            f->stepRate[loc] = perInstance ? l.stepRate : 0;
-        } else {
+        if (draw.indirect == nullptr && (perInstance || draw.indexBuffer == nullptr)) {
             const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
             const uint64_t need = last * l.stride + a.offset + fi->bytes;
@@ -470,11 +467,13 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
                 return refuse(why, name + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
                                        n(need) + " of buffer " + n(a.bufferIndex) + "; " + n(bytes) + " are bound");
             }
-            // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
-            // per vertex: turnip's divisor 0, unread when not INSTANCED (fd6 writes 1, fd6_context.cc:97-98)
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
-            f->stepRate[loc] = perInstance ? l.stepRate : 0;
         }
+        if (!vd.canFetch(loc, a.format)) {
+            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] cannot read a 32-bit integer format as a float");
+        }
+        const bool asFloat = fi->isFloat || vd.floatInput(loc);
+        f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, asFloat);
+        f->stepRate[loc] = perInstance ? l.stepRate : 0;
         f->dest[loc] = vfdDestCntlInstr(in.compmask, in.regid);
         f->count = std::max(f->count, loc + 1);
         f->usedMask |= 1u << a.bufferIndex;
@@ -584,7 +583,15 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         out->ifmt = R2D_FLOAT32;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = fui(float(colour[i]));
         return true;
-    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_32_UINT:
+    case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT:
+        out->ifmt = R2D_INT32;
+        for (uint32_t i = 0; i < channels; i++) {
+            out->value[i] = f.element == kElemInt
+                ? uint32_t(int32_t(std::clamp(colour[i], -2147483648.0, 2147483647.0)))
+                : uint32_t(std::clamp(colour[i], 0.0, 4294967295.0));
+        }
+        return true;
+    case FMT6_32_UINT: case FMT6_32_32_UINT:
         out->ifmt = R2D_INT32;
         for (uint32_t i = 0; i < channels; i++) {
             const double c = colour[i];
@@ -1472,9 +1479,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.sampleMaskInRegid != kRegidNone) {
         return refuse(why, std::string(stageName(fs)) + " reads the sample mask: not served");
     }
-    if (validReg(fs.ijRegid[IJ_PERSP_SAMPLE]) || validReg(fs.ijRegid[IJ_PERSP_CENTROID]) || validReg(fs.ijRegid[IJ_LINEAR_SAMPLE]) ||
-        validReg(fs.ijRegid[IJ_LINEAR_CENTROID])) {
-        return refuse(why, std::string(stageName(fs)) + " reads centroid or per-sample barycentrics: no multisampling is served");
+    if (validReg(fs.ijRegid[IJ_PERSP_SAMPLE]) || validReg(fs.ijRegid[IJ_LINEAR_SAMPLE])) {
+        return refuse(why, std::string(stageName(fs)) + " reads per-sample barycentrics: not served");
     }
     // (a stage that runs once a sample -- one that reads a multisample target, compiler.cpp lowerFbRead -- is drawn so:
     // PER_SAMP_MODE, the draw's fs inputs below)
@@ -1505,6 +1511,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // builds its orb's pipelines at 1 sample and draws them into a 4-sample target. Nothing a stage was compiled into
     // depends on the count (the MSAA state is the attachments', below), so the attachments' is the one taken.
     const uint32_t samples = firstAttachment(pass)->samples();
+    if (samples > 1 && (validReg(fs.ijRegid[IJ_PERSP_CENTROID]) || validReg(fs.ijRegid[IJ_LINEAR_CENTROID]))) {
+        return refuse(why, std::string(stageName(fs)) + " reads centroid barycentrics on a multisample target: not served");
+    }
     const bool dual = fs.dualSrcBlend != 0;
     const uint32_t numRt = dual ? 1u : std::max<uint32_t>(fs.numColorOutputs, 1);   // the attachments drawn into
     const uint32_t numOut = dual ? 2u : numRt;                                      // the registers the stage hands the RB

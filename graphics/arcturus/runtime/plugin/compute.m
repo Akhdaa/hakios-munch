@@ -290,17 +290,22 @@
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self darwinDispatch:groups indirect:nil offset:0 threads:threads];
+	[self darwinDispatch:groups indirect:nil offset:0 threads:threads gridInThreads:NO];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)darwinDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* Direct counts are in groups or threads. An indirect dispatch reads three group counts on the GPU. */
+- (void)darwinDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads gridInThreads:(BOOL)gridInThreads
 {
 	arcturus_engine_cb *cb = [_commandBuffer darwinCommandBuffer];
 	arcturus_engine_buffer *buffers[HM_MAX_BUFFERS];
 	uint64_t offsets[HM_MAX_BUFFERS];
 	arcturus_engine_texture *textures[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *samplers[HM_MAX_SAMPLERS];
+	if (groups.width > UINT32_MAX || groups.height > UINT32_MAX || groups.depth > UINT32_MAX ||
+	    threads.width > UINT32_MAX || threads.height > UINT32_MAX || threads.depth > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a compute grid dimension exceeds 32 bits");
+		return;
+	}
 	unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 
@@ -341,47 +346,43 @@
 	}
 	/* rgb_to_420f writes 2x2 luma + 1 chroma per thread; skip groups wholly past the chroma plane edges
 	 * (lopro104/hakios_kernel_google_sunfish 381be8fa). */
-	if ([_pipeline darwinPastTheEdge] && args == nil && t[0] != 0 && t[1] != 0 && _highestTexture > 3 && textures[3] != NULL) {
+	if ([_pipeline darwinPastTheEdge] && args == nil && !gridInThreads && t[0] != 0 && t[1] != 0 && _highestTexture > 3 && textures[3] != NULL) {
 		const unsigned w = (arcturus_engine_texture_width(textures[3]) + t[0] - 1) / t[0];
 		const unsigned h = (arcturus_engine_texture_height(textures[3]) + t[1] - 1) / t[1];
 
 		g[0] = g[0] > w ? w : g[0];
 		g[1] = g[1] > h ? h : g[1];
 	}
-	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline darwinKernel], [(ArcturusBuffer *)args darwinBuffer], (uint64_t)offset, t,
-							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: arcturus_engine_cb_dispatch2(cb, [_pipeline darwinKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
-						    samplers, _highestSampler) != 0) {
-		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
-			 arcturus_engine_kernel_name([_pipeline darwinKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
-			 _highestSampler, arcturus_engine_error());
+	int result;
+	if (args != nil) {
+		result = arcturus_engine_cb_dispatch_indirect(cb, [_pipeline darwinKernel], [(ArcturusBuffer *)args darwinBuffer], (uint64_t)offset, t,
+		    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler);
+	} else if (gridInThreads) {
+		result = arcturus_engine_cb_dispatch_threads(cb, [_pipeline darwinKernel], g, t, buffers, offsets, _highest,
+		    textures, _highestTexture, samplers, _highestSampler);
+	} else {
+		result = arcturus_engine_cb_dispatch2(cb, [_pipeline darwinKernel], g, t, buffers, offsets, _highest,
+		    textures, _highestTexture, samplers, _highestSampler);
+	}
+	if (result != 0) {
+		hm_print("refused: a dispatch of %s over %ux%ux%u %s with groups of %ux%ux%u, %u buffer, %u texture and %u sampler slots: %s\n",
+			 arcturus_engine_kernel_name([_pipeline darwinKernel]), g[0], g[1], g[2], gridInThreads ? "threads" : "groups",
+			 t[0], t[1], t[2], _highest, _highestTexture, _highestSampler, arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	MTLSize groups;
-
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer darwinCommandBuffer], "a thread grid that does not divide into its threadgroups");
-		return;
-	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+	[self darwinDispatch:threads indirect:nil offset:0 threads:size gridInThreads:YES];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self darwinDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self darwinDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size gridInThreads:NO];
 }
 
 /*

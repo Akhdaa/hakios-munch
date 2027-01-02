@@ -177,9 +177,49 @@ HM_REFUSES_OUT_LOUD
 		[self release];
 		return nil;
 	}
+	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
+	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down.
+	 * Set device policy (split locals, narrow fragment waves) BEFORE pruning or warming the shader cache. */
+	hm_set_gpu_chip_id(arcturus_engine_on_processor(_gpu) ? 0 : arcturus_engine_gpu_id(_gpu));
+	{
+		const uint64_t chip = hm_gpu_chip_id();
+		const char *proc = getprogname();
+		char val[256] = "";
+		bool split_on = ((chip >> 16) == 0x0605ull);
+		if (hm_boot_arg_value("metal_split_locals=", val, sizeof(val))) {
+			if (strcmp(val, "0") == 0) {
+				split_on = false;
+			} else if (strcmp(val, "1") == 0) {
+				split_on = true;
+			} else if (proc != NULL) {
+				split_on = false;
+				const size_t plen = strlen(proc);
+				for (const char *at = val; *at != '\0'; ) {
+					const size_t w = strcspn(at, ",");
+					if (w == plen && strncmp(at, proc, plen) == 0) {
+						split_on = true;
+						break;
+					}
+					at += w + (at[w] == ',');
+				}
+			}
+		}
+		if (split_on && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
+		    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS", "1", 1) == 0) {
+			hm_print("split locals: enabled for %s\n", proc ? proc : "?");
+		}
+
+		unsigned wave = ((chip >> 16) == 0x0605ull) ? 256u : 0u;
+		if (hm_boot_arg_value("metal_fs_wave=", val, sizeof(val))) {
+			wave = (unsigned)strtoul(val, NULL, 10);
+		}
+		if (wave != 0) {
+			arcturus_engine_set_fs_waves(wave);
+		}
+	}
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var.
-	 * After the device is open: which stages are this one's depends on who runs them, the GPU or the processor) */
+	 * After the device is open and policy set: generation depends on executor, chip, and split_locals) */
 	if (strcmp(getprogname(), "backboardd") == 0) {
 		static dispatch_once_t pruned;
 
@@ -193,19 +233,6 @@ HM_REFUSES_OUT_LOUD
 				hm_prewarm_start();
 			});
 		});
-	}
-	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
-	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	hm_set_gpu_chip_id(arcturus_engine_on_processor(_gpu) ? 0 : arcturus_engine_gpu_id(_gpu));
-	{
-		char val[32] = "";
-		unsigned wave = ((hm_gpu_chip_id() >> 16) == 0x0605ull) ? 256u : 0u;
-		if (hm_boot_arg_value("metal_fs_wave=", val, sizeof(val))) {
-			wave = (unsigned)strtoul(val, NULL, 10);
-		}
-		if (wave != 0) {
-			arcturus_engine_set_fs_waves(wave);
-		}
 	}
 	_name = arcturus_engine_on_processor(_gpu)
 	    ? [[NSString alloc] initWithString:@"Processor (Arcturus Engine 2.0)"]

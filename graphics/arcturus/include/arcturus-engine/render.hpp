@@ -111,7 +111,7 @@ struct Stage {
     uint32_t fragCoordRegid;  // SYSTEM_VALUE_FRAG_COORD -> HLSQ_CONTROL_4_REG.XYCOORDREGID (ZWCOORDREGID = +2); kRegidNone when unread
     uint8_t fragcoordCompmask;   // GRAS_CNTL.COORD_MASK, RB_RENDER_CONTROL0.COORD_MASK
     uint8_t pad1[3];
-    uint32_t ijRegid[kIjCount];  // SYSTEM_VALUE_BARYCENTRIC_* -> HLSQ_CONTROL_3/4_REG, GRAS_CNTL, RB_RENDER_CONTROL0; sample/centroid ones refused
+    uint32_t ijRegid[kIjCount];  // SYSTEM_VALUE_BARYCENTRIC_* -> HLSQ_CONTROL_3/4_REG, GRAS_CNTL, RB_RENDER_CONTROL0; centroid on single-sample targets
     uint32_t faceRegid;       // SYSTEM_VALUE_FRONT_FACE -> HLSQ_CONTROL_2_REG.FACEREGID, RB_RENDER_CONTROL1.FACENESS
     uint32_t sampleIdRegid, sampleMaskInRegid;   // the sample id read (a stage run once a sample); the mask refused when valid
     uint32_t colorRegid[kMaxColorOutputs];       // FRAG_RESULT_DATA0 + i -> SP_FS_OUTPUT_REG[i].REGID (| HALF_PRECISION when colorHalf)
@@ -218,6 +218,13 @@ struct VertexLayout {
 struct VertexDescriptor {
     VertexAttribute attributes[kMaxVertexAttributes];
     VertexLayout layouts[kMaxVertexBuffers];
+    // The shader's input type comes from AIR, independently of the descriptor's format in memory.
+    uint32_t floatInputs = 0;
+    bool floatInput(uint32_t loc) const { return loc < kMaxVertexAttributes && (floatInputs & (1u << loc)) != 0; }
+    bool canFetch(uint32_t loc, VertexFormat format) const {
+        // Only 8- and 16-bit integer components widen to float. Int..UInt4 are the 32-bit integer formats.
+        return !floatInput(loc) || format < VertexFormat::kInt || format > VertexFormat::kUInt4;
+    }
 };
 
 // MTLRenderPipelineColorAttachmentDescriptor's blend state for attachment 0, Metal's numbers: MTLBlendOperation (Add 0,

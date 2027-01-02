@@ -529,8 +529,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             CHECK(sid.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL) & A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID);
         }
         p = handProgram();
-        p.fs.ijRegid[a6xx::IJ_PERSP_CENTROID] = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs reads centroid or per-sample barycentrics: no multisampling is served");
+        p.fs.ijRegid[a6xx::IJ_PERSP_SAMPLE] = regid(1, 0);
+        refused(r, p, pass, d, "hand_fs reads per-sample barycentrics: not served");
         p = handProgram();
         p.fs.perSamp = 1;   // served: PER_SAMP_MODE in both sample registers, the fragment coordinate at the sample
         {
@@ -2407,6 +2407,63 @@ TEST(each_vertex_format_family_decodes_as_metal_names_it) {
     }
 }
 
+TEST(vertex_integer_widening_depends_on_each_shader_input_and_not_the_storage_format_alone) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    std::string why;
+    const uint16_t indices[] = {0, 1, 2};
+    auto ib = newBuffer(*r.gpu, sizeof indices, &why);
+    CHECK(ib != nullptr);
+    if (ib) memcpy(ib->contents(), indices, sizeof indices);
+    auto vb = newBuffer(*r.gpu, 3 * 16, &why);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    struct Case {
+        VertexFormat format;
+        a6xx_format fmt;
+    };
+    const Case cases[] = {
+        {VertexFormat::kUChar2, FMT6_8_8_UINT}, {VertexFormat::kChar2, FMT6_8_8_SINT},
+        {VertexFormat::kUShort2, FMT6_16_16_UINT}, {VertexFormat::kShort2, FMT6_16_16_SINT},
+        {VertexFormat::kUChar4, FMT6_8_8_8_8_UINT}, {VertexFormat::kChar4, FMT6_8_8_8_8_SINT},
+        {VertexFormat::kUShort4, FMT6_16_16_16_16_UINT}, {VertexFormat::kShort4, FMT6_16_16_16_16_SINT},
+        {VertexFormat::kUChar, FMT6_8_UINT}, {VertexFormat::kShort3, FMT6_16_16_16_SINT},
+    };
+    Program p = attrProgram();
+    auto& vd = p.vertexDescriptor;
+    vd.layouts[0].stride = 16;
+    for (const Case& c : cases) {
+        vd.attributes[0].format = vd.attributes[1].format = c.format;
+        for (uint32_t mask : {0u, 1u, 2u, 3u}) {
+            vd.floatInputs = mask;
+            for (bool indexed : {false, true}) {
+                Draw dr = wholeDraw(3);
+                if (indexed) dr.indexBuffer = ib.get();
+                Encoded e(r, p, pass, dr, render::Options{}, vsb);
+                CHECK(e.ok);
+                for (uint32_t i = 0; i < 2; ++i) {
+                    const uint32_t want = vfdDecodeInstr(0, i * 8, false, c.fmt, WZYX, false) |
+                                          (mask & (1u << i) ? A6XX_VFD_DECODE_INSTR_FLOAT : 0u);
+                    CHECK_EQ(e.reg(regVfdDecodeInstr(i)), want);
+                }
+            }
+        }
+    }
+    vd.attributes[1].format = VertexFormat::kUChar4Normalized;
+    Encoded normalized(r, p, pass, wholeDraw(3), render::Options{}, vsb);
+    CHECK(normalized.ok);
+    CHECK_EQ(normalized.reg(regVfdDecodeInstr(1)), vfdDecodeInstr(0, 8, false, FMT6_8_8_8_8_UNORM, WZYX, true));
+    for (VertexFormat f : {VertexFormat::kInt, VertexFormat::kUInt2}) {
+        vd.attributes[1].format = f;
+        Encoded bad(r, p, pass, wholeDraw(3), render::Options{}, vsb);
+        CHECK(!bad.ok);
+        CHECK(has(bad.error, "32-bit integer format"));
+    }
+}
+
 TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     Rig r;
     auto t = target(r);
@@ -2587,6 +2644,26 @@ TEST(a_clear_fills_the_target_through_the_2d_engine_before_the_draw) {
     CHECK_EQ(r.fake->stats().fills, 1u);
 }
 
+TEST(integer_varying_draw_accepts_a_half_clear_on_rgba32) {
+    for (auto format : {PixelFormat::kRGBA32Sint, PixelFormat::kRGBA32Uint}) {
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, format);
+        if (!t) { CHECK(false); continue; }
+        seed(*t);
+        Program p = handProgram();
+        p.fs.outputs[0].pad = kElemUint;
+        render::Options sysmem;
+        sysmem.gmem = false;
+        auto cb = drawOnce(r, p, clearPass(t.get(), 0.5, 0.5, 0.5, 0.5), wholeDraw(), sysmem);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const uint8_t zero[16] = {};
+        CHECK(allPixels(*t, zero, 16));
+        CHECK_EQ(r.fake->stats().fills, 1u);
+        CHECK_EQ(r.fake->stats().draws, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
 TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
     struct Case {
         PixelFormat format;
@@ -2610,6 +2687,9 @@ TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
         {PixelFormat::kRGBA32Float, {1.5, -0.0, 0.0, 1.0}, 16, {0, 0, 0xc0, 0x3f, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x3f}},
         {PixelFormat::kR32Uint, {7.0, 0.0, 0.0, 0.0}, 4, {7, 0, 0, 0}},
         {PixelFormat::kRGBA32Uint, {1.0, 2.0, 4294967295.0, 0.0}, 16, {1, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}},
+        {PixelFormat::kRGBA32Uint, {0.5, 1.75, -4.0, 4294967296.0}, 16, {0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+        {PixelFormat::kRGBA32Sint, {-3.75, 0.5, -2147483649.0, 2147483648.0}, 16,
+         {0xfd, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0xff, 0xff, 0x7f}},
     };
     for (const Case& c : cases) {
         Rig r;
@@ -5259,6 +5339,35 @@ std::shared_ptr<Texture> msTarget(Rig& r, uint32_t samples = 4) {
     return t;
 }
 }  // namespace
+
+TEST(centroid_barycentrics_follow_the_single_sample_target) {
+    using namespace a6xx;
+    Rig r;
+    auto one = target(r);
+    auto ms = msTarget(r);
+    for (const bool linear : {false, true}) {
+        Program p = handProgram();
+        const uint32_t ij = regid(1, 0);
+        p.fs.k.maxReg = 1;
+        p.fs.ijRegid[linear ? IJ_LINEAR_CENTROID : IJ_PERSP_CENTROID] = ij;
+        RenderPass pass;
+        pass.color0 = one.get();
+        Encoded e(r, p, pass, wholeDraw());
+        CHECK(e.ok);
+        if (!e.ok) continue;
+        CHECK_EQ(e.reg(REG_A6XX_HLSQ_CONTROL_3_REG),
+                 hlsqControl3Reg(kRegidNone, kRegidNone, linear ? kRegidNone : ij, linear ? ij : kRegidNone));
+        const uint32_t bit = linear ? A6XX_GRAS_CNTL_IJ_LINEAR_CENTROID : A6XX_GRAS_CNTL_IJ_PERSP_CENTROID;
+        CHECK(e.reg(REG_A6XX_GRAS_CNTL) & bit);
+        CHECK(e.reg(REG_A6XX_RB_RENDER_CONTROL0) & bit);
+        CHECK(drawOnce(r, p, pass, wholeDraw())->status() == CommandBuffer::kCompleted);
+        pass.color0 = ms.get();
+        Encoded multi(r, p, pass, wholeDraw());
+        CHECK(!multi.ok);
+        expectRefusal(multi.error, "hand_fs reads centroid barycentrics on a multisample target: not served");
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
 
 TEST(a_multisample_pass_draws_under_its_count) {
     using namespace a6xx;

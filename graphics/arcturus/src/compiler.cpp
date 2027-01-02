@@ -81,7 +81,7 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 
 bool hasCompiler() { return false; }
 
-std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&) {
+std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&, bool) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
@@ -456,7 +456,13 @@ unsigned illegalWidth(nir_shader* nir) {
     return 0;
 }
 
-bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr) {
+constexpr uint32_t kSplitLocalsTag = 0x53504c34u;
+bool splitLocals() {
+    const char* flag = getenv("ARCTURUS_ENGINE_SPLIT_LOCALS");
+    return flag && strcmp(flag, "1") == 0 && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;
+}
+
+bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr, bool splitGrid = false) {
     phase(nullptr);
     const nir_shader_compiler_options* nirOptions = backend()->options(why);
     if (nirOptions == nullptr) return false;
@@ -477,6 +483,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
         }
         key ^= size;
+        if (splitLocals()) key ^= kSplitLocalsTag;
         if (translatedAgain(key, t, nirOptions)) {
             phase("air_to_nir (a copy)");
         }
@@ -510,6 +517,8 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             }
         }
         air_to_nir_options options{};
+        options.split_grid = splitGrid;
+        options.split_locals = splitLocals();
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -805,10 +814,10 @@ bool hasCompiler() {
     return backend()->options(&why) != nullptr;
 }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
     if (backend()->options(why) == nullptr) return nullptr;
     Translation t;
-    if (!translate(bitcode, size, t, why, constants)) return nullptr;
+    if (!translate(bitcode, size, t, why, constants, nullptr, splitGrid)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
         refuse(why, std::string(t.info.entry_point ? t.info.entry_point : "the function") +
                         " is not a compute kernel; a vertex or fragment function goes through compileStage");
@@ -886,6 +895,7 @@ struct CacheReader {
     }
 };
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
+constexpr uint32_t kVaryingNamesMagic = 0x314e4156;   // "VAN1"
 // What the compiler is, for the cache's key: the Makefile's hash of this file, the driver's headers and the Mesa
 // archives linked in (ARCTURUS_ENGINE_CACHE_BUILD), so that a stage compiled before stays good across a rebuild of the
 // library that changed nothing of the compiler -- with __DATE__ and __TIME__ every rebuild of the plug-in (any file
@@ -921,7 +931,7 @@ static uint32_t stageCacheGeneration() {
         g = h | 1;
         kept.store(uint64_t(mark) << 32 | g, std::memory_order_relaxed);
     }
-    return g;
+    return splitLocals() ? g ^ kSplitLocalsTag : g;
 }
 
 // The file name of a stage in the cache (no directory), "" when no cache is configured: the writable directory
@@ -988,6 +998,9 @@ std::string stageCacheWritable(const std::string& name) {
     return std::string(dir) + name;
 }
 
+static_assert(kMaxVertexAttributes <= 31);
+constexpr uint32_t kVertexInputTypes = 1u << 31;
+
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
@@ -1007,6 +1020,7 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
     }
+    w.u32(kVaryingNamesMagic);
     w.u32(uint32_t(s.varyingNames.size()));
     for (const std::string& v : s.varyingNames) w.str(v);
     w.u32(uint32_t(s.inlineSamplers.size()));
@@ -1018,6 +1032,7 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
+    if (s.stage.kind == kStageVertex && s.stage.numAttributes) w.u32(kVertexInputTypes | s.floatVertexAttributes);
     // (a name of this thread's own: two threads may compile the same stage at once, and each renames whole files)
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
@@ -1074,7 +1089,10 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
     }
-    s->varyingNames.resize(r.count(4));
+    if (r.u32() != kVaryingNamesMagic) return nullptr;
+    const uint32_t names = r.count(4);
+    if (names > kMaxStageOutputs) return nullptr;
+    s->varyingNames.resize(names);
     for (std::string& v : s->varyingNames) v = r.str();
     s->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
     for (auto& is : s->inlineSamplers) {
@@ -1085,6 +1103,11 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     s->writesMemory = r.u32() != 0;
     s->name = r.str();
     s->listing = r.str();
+    if (s->stage.kind == kStageVertex && s->stage.numAttributes) {
+        const uint32_t types = r.u32();
+        if (!(types & kVertexInputTypes)) return nullptr;
+        s->floatVertexAttributes = types & ~kVertexInputTypes;
+    }
     if (!r.ok || r.p != r.end) return nullptr;
     s->stage.k.words = s->words.data();
     s->stage.k.numWords = uint32_t(s->words.size());
@@ -1180,14 +1203,16 @@ unsigned stageCachePrune() {
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    char mine[16];
-    snprintf(mine, sizeof(mine), "%08x-", stageCacheGeneration());
+    char mine[16], peer[16];
+    const uint32_t generation = stageCacheGeneration();
+    snprintf(mine, sizeof(mine), "%08x-", generation);
+    snprintf(peer, sizeof(peer), "%08x-", generation ^ kSplitLocalsTag);
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
         const bool isCacheFile = (n >= 6 && strcmp(e->d_name + n - 6, ".stage") == 0) ||
                                  (n >= 7 && strcmp(e->d_name + n - 7, ".kernel") == 0);
-        if (!isCacheFile || strncmp(e->d_name, mine, 9) == 0) continue;
+        if (!isCacheFile || strncmp(e->d_name, mine, 9) == 0 || strncmp(e->d_name, peer, 9) == 0) continue;
         const std::string path = std::string(dir) + "/" + e->d_name;
         if (unlink(path.c_str()) == 0) gone++;
     }
@@ -1375,9 +1400,10 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
 
 namespace {
 constexpr uint32_t kKernelCacheMagic = 0x4b434d48;   // "HMCK"
+constexpr uint32_t kSplitGridTag = 0x31445247;       // "GRD1"
 
 // Deterministic .kernel cache filename keyed on compiler build, kernel ABI layout, AIR bitcode, constants, and stageIn.
-std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn) {
+std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn, bool splitGrid) {
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -1387,6 +1413,7 @@ std::string kernelCacheName(const void* bitcode, size_t size, const FunctionCons
         }
     };
     const uint32_t layout[2] = {uint32_t(sizeof(CompiledKernel)), uint32_t(sizeof(Kernel))};
+    if (splitGrid) mix(&kSplitGridTag, sizeof(kSplitGridTag));
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
     const Target who = target();
@@ -1434,7 +1461,7 @@ bool kernelWithinLimits(const CompiledKernel& c) {
 }
 
 // Atomically serialize a compiled compute kernel to disk for cross-boot reuse.
-void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
+void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool splitGrid) {
     if (path.empty()) return;
     CacheWriter w;
     w.u32(kKernelCacheMagic);
@@ -1464,6 +1491,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     w.u32(k.threadgroupArgBase);
     w.u32(k.numThreadgroupArgs);
     w.u32(k.threadgroupBasesUbo);
+    if (splitGrid) w.u32(kSplitGridTag);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     if (!k.runtimeAddressBindings.empty()) w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
     w.str(k.name);
@@ -1477,7 +1505,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
 }
 
 // Deserialize and bounds-check a cached compute kernel from writable cache or read-only seed.
-std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted) {
+std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted, bool splitGrid) {
     FILE* f = fopen(path.c_str(), "rb");
     if (f == nullptr) return nullptr;
     struct stat st;
@@ -1520,6 +1548,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->threadgroupArgBase = r.u32();
     k->numThreadgroupArgs = r.u32();
     k->threadgroupBasesUbo = r.u32();
+    if (splitGrid && r.u32() != kSplitGridTag) return nullptr;
     k->runtimeAddressBindings.resize(r.count(4));
     if (!k->runtimeAddressBindings.empty()) r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();
@@ -1547,7 +1576,7 @@ KernelMemCache& kernelMemCache() {
     return *c;
 }
 
-std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
+std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name, bool splitGrid) {
     if (name.empty()) return nullptr;
     {
         std::lock_guard<std::mutex> lk(kernelMemCache().mu);
@@ -1562,7 +1591,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
     };
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
-        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(cached, false)) {
+        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(cached, false, splitGrid)) {
             store(std::make_shared<const CompiledKernel>(*cloneKernel(*k)));
             return k;
         }
@@ -1573,7 +1602,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
         const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (dir.empty()) continue;
-        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(dir + name, true)) {
+        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(dir + name, true, splitGrid)) {
             store(std::make_shared<const CompiledKernel>(*cloneKernel(*k)));
             return k;
         }
@@ -1582,10 +1611,10 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
 }
 }  // namespace
 
-std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
     if (backend()->options(why) == nullptr) return nullptr;
-    const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);
-    if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return k;
+    const std::string name = kernelCacheName(bitcode, size, constants, tStageIn, splitGrid);
+    if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name, splitGrid)) return k;
     bool enteredInFlight = false;
     {
         KernelMemCache& c = kernelMemCache();
@@ -1593,7 +1622,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         while (c.inFlight.count(name) != 0) {
             c.cv.wait(lk);
             lk.unlock();
-            if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return k;
+            if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name, splitGrid)) return k;
             lk.lock();
         }
         c.inFlight.insert(name);
@@ -1613,10 +1642,10 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledKernel> out = compileAirOnce(bitcode, size, why, constants);
+    std::unique_ptr<CompiledKernel> out = compileAirOnce(bitcode, size, why, constants, splitGrid);
     if (out != nullptr) {
         const std::string cached = stageCacheWritable(name);
-        if (!cached.empty()) kernelCacheSave(cached, *out);
+        if (!cached.empty()) kernelCacheSave(cached, *out, splitGrid);
         KernelMemCache& c = kernelMemCache();
         std::lock_guard<std::mutex> lk(c.mu);
         if (c.mem.size() >= 1024 && c.mem.find(name) == c.mem.end()) c.mem.clear();
@@ -1673,6 +1702,16 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!backend()->fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!backend()->fillStage(t, classes, out->stage, why)) return nullptr;
+    // ir3 preserves a slot and register but not the source language type. AIR supplies the destination
+    // type of each fetch. Index by Metal location, not by argument order or the dense driver_location.
+    if (out->stage.kind == kStageVertex && out->stage.numAttributes) {
+        for (unsigned i = 0; i < t.info.num_vertex_attributes; ++i) {
+            const air_vertex_attribute& a = t.info.vertex_attributes[i];
+            if (a.used && a.index < kMaxVertexAttributes && a.base_type == AIR_ATTRIB_FLOAT) {
+                out->floatVertexAttributes |= 1u << a.index;
+            }
+        }
+    }
     phase("fillKernel, fillStage");
     // the fetch slots lowerFbRead made: sampled 2D floats the draw fills with the targets (2D multisample ones, read a
     // sample at a time, for a multisample target), and a stage that reads its targets (the barrier before its draws keys
@@ -1689,14 +1728,9 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         out->stage.k.numTextureSlots = std::max(out->stage.k.numTextureSlots, i + 1);
         out->stage.fbRead = 1;
     }
-    // The varyings' names, VAR0 first. The front end records the VERTEX side as the mangled string after the
-    // air.vertex_output key ("generated(5colorDv4_f)", air_to_nir.c:2571-2573) and the FRAGMENT side as air.arg_name
-    // ("color", :2499-2511) -- two different strings for one varying, and air_shader_info has no field for the FS's
-    // mangled name (nir_air.h: air_varying holds one name). A by-name link needs the same string on both sides, so the
-    // FS's names are left EMPTY here rather than filled with a name that cannot match (the gap air-vs-fs.md names:
-    // the front end would have to record md_str(node, key + 1) for an air.fragment_input). With one varying both
-    // sides land on VAR0 by order and the link is by slot (render::link), which is what the milestone needs.
-    if (out->stage.kind == kStageVertex) {
+    // Keep the complete AIR linkage spelling (including generated/user)
+    // for each stage's own slots. The two local argument names may differ.
+    if (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment) {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
@@ -1706,6 +1740,35 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         }
     }
     return out;
+}
+
+bool linkVaryingNames(const CompiledStage& vs, const CompiledStage& fs, Stage& linked, std::string* why) {
+    if (vs.varyingNames.empty() || fs.varyingNames.empty()) return true;
+    uint8_t owner[kMaxStageOutputs] = {};
+    for (uint32_t i = 0; i < linked.numInputs; i++) {
+        StageInput& in = linked.inputs[i];
+        if (!in.bary || !in.compmask || in.inloc >= linked.totalIn || in.slot < VARYING_SLOT_VAR0) continue;
+        const uint32_t index = in.slot - VARYING_SLOT_VAR0;
+        if (index >= kMaxStageOutputs) continue;
+        uint32_t target = index;
+        if (index < fs.varyingNames.size() && !fs.varyingNames[index].empty()) {
+            const std::string& name = fs.varyingNames[index];
+            bool found = false;
+            for (uint32_t j = 0; j < vs.varyingNames.size() && j < kMaxStageOutputs; j++) {
+                if (vs.varyingNames[j] != name) continue;
+                if (found) return refuse(why, "ambiguous vertex varying " + name);
+                target = j;
+                found = true;
+            }
+            if (!found && index < vs.varyingNames.size() && !vs.varyingNames[index].empty())
+                return refuse(why, "the vertex stage does not export fragment varying " + name);
+        }
+        if (owner[target] && owner[target] != in.slot)
+            return refuse(why, "two fragment varyings map to vertex slot " + std::to_string(target));
+        owner[target] = in.slot;
+        in.slot = uint8_t(VARYING_SLOT_VAR0 + target);
+    }
+    return true;
 }
 }  // namespace
 
@@ -1795,11 +1858,13 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();
-    if (!render::link(V, F, &out->program.link, why)) return nullptr;
+    out->program.fs = F;
+    if (!linkVaryingNames(*vs, *fs, out->program.fs, why)) return nullptr;
+    if (!render::link(V, out->program.fs, &out->program.link, why)) return nullptr;
     {
         // (the executor's own compiler may have a second opinion of the link: Mesa's is asked for an Adreno's)
         std::string differs;
-        if (!backend()->linked(V, F, out->program.link, &differs)) {
+        if (!backend()->linked(V, out->program.fs, out->program.link, &differs)) {
             refuse(why, differs + " for " + vs->name + "+" + fs->name);
             return nullptr;
         }
@@ -1808,8 +1873,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->fs = fs;
     out->name = vs->name + "+" + fs->name;
     out->program.vs = V;
-    out->program.fs = F;
     out->program.fsIboBase = fs->iboBase;
+    out->program.vertexDescriptor.floatInputs = vs->floatVertexAttributes;
     out->program.ssboWrites = uint8_t((vs->writesMemory ? 1 : 0) | (fs->writesMemory ? 2 : 0));
     out->program.name = out->name.c_str();
     return out;

@@ -477,7 +477,7 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_stage_in(const vo
 
 arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
     std::string why;
-    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
+    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count), true);
     if (k == nullptr) {
         failed(why);
         return nullptr;
@@ -1380,6 +1380,16 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
 }
 
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned grid[3], const unsigned local[3],
+                                       arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                       arcturus_engine_texture* const* textures, unsigned textureCount,
+                                       arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
+    syncAll(cb);
+    if (!grid[0] || !grid[1] || !grid[2]) return 0;
+    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+                        [&](const Bindings& b) { return cb->cb->dispatchThreads(k->kernel->kernel, grid, local, b); });
+}
+
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],
                                       arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                                       arcturus_engine_texture* const* textures, unsigned textureCount,
@@ -1655,7 +1665,12 @@ int arcturus_engine_program_set_vertex_attribute(arcturus_engine_program* p, uns
         failed("vertex attribute " + std::to_string(index) + ": MTLVertexDescriptor's attributes are 0 to 30");
         return -1;
     }
-    p->program->program.vertexDescriptor.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
+    VertexDescriptor& vd = p->program->program.vertexDescriptor;
+    if (!vd.canFetch(index, VertexFormat(format))) {
+        failed("vertex attribute " + std::to_string(index) + ": a 32-bit integer format cannot feed a floating-point input");
+        return -1;
+    }
+    vd.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
     return 0;
 }
 
