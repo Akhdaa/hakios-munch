@@ -180,6 +180,18 @@ fi
 if [ "${STORE_PAGES:-0}" != "1" ]; then
 	rm -f "$T/lib/libdarwin-storepages.dylib"
 fi
+if [ "${EDGEBACK:-0}" != "1" ]; then
+	rm -f "$T/lib/libdarwin-edgeback.dylib" "$T/lib/libdarwin-edgeback-app.dylib"
+fi
+if [ -z "${STOREFRONT:-}" ]; then
+	rm -f "$T/lib/libdarwin-store.dylib" "$T/lib/libdarwin-mescal.dylib" "$T/lib/libdarwin-fairplay.dylib"
+fi
+if [ -z "${SIGNIN:-}" ] && [ "${APPLE_AUTH:-0}" != "1" ]; then
+	rm -f "$T/lib/libdarwin-kc.dylib"
+fi
+if [ -z "${LAYERS:-}" ]; then
+	rm -f "$T/lib/libdarwin-layers.dylib"
+fi
 # Opt-in Phase 11A: installerd + procursus arm64 ldid
 if [ "${INSTALLER:-0}" = "1" ]; then
 	cp "$OBJ/installerd" "$T/bin/installerd"
