@@ -317,7 +317,65 @@ flashlight_init(void)
 static bool camera;                     /* /dev/darwin-camera is there */
 extern OSStatus darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 #ifdef DARWIN_IOS27
+/* Use class-checked object getters only. Never log a sample or a client object. */
+static id
+graph_object(id obj, const char *name)
+{
+	SEL sel = sel_registerName(name);
+	if (!obj || !types_are(class_getInstanceMethod(object_getClass(obj), sel), "@@:")) return NULL;
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static bool
+graph_has_still(id self)
+{
+	id still = graph_object(self, "parsedStillImageSinkConfigurations");
+	SEL count = sel_registerName("count");
+
+	return still && types_are(class_getInstanceMethod(object_getClass(still), count), "Q@:") &&
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(still, count) != 0;
+}
+
+static void
+graph_missing(id input, id stage)
+{
+	id node = graph_object(input, "node");
+	id name = graph_object(node, "name");
+	SEL utf8 = sel_registerName("UTF8String");
+	const char *label = NULL;
+
+	if (name && types_are(class_getInstanceMethod(object_getClass(name), utf8), "*@:"))
+		label = ((const char *(*)(id, SEL))objc_msgSend)(name, utf8);
+	say("darwin: cameracaptured: skip nil output stage=%.56s node=%.56s name=%.64s\n",
+	    stage ? object_getClassName(stage) : "-", node ? object_getClassName(node) : "-", label ? label : "-");
+}
+
+#include "camera_graph.h"
+#include "camera_preview.h"
 #include "camera_iris.h"
+
+#ifdef __OBJC__
+/* This method returns an OSStatus to the graph builder. Only translate
+ * the synchronous 24B119 pool mismatch at this boundary. */
+static IMP was_pools;
+static int32_t
+prepare_pools(id node, SEL cmd, id prior)
+{
+	typedef int32_t (*allocate_fn)(id, SEL, id);
+	if (!darwin_camera_single_live()) return ((allocate_fn)was_pools)(node, cmd, prior);
+	@try {
+		return ((allocate_fn)was_pools)(node, cmd, prior);
+	} @catch (id ex) {
+		id name = graph_object(ex, "name");
+		id reason = graph_object(ex, "reason");
+		if (!name || !reason || !CFEqual((CFStringRef)name, CFSTR("NSInternalInconsistencyException")) ||
+		    !CFStringHasPrefix((CFStringRef)reason, CFSTR("Internal inconsistency, output pixel format (")) ||
+		    !CFStringFind((CFStringRef)reason, CFSTR("pixelBufferPool"), 0).length) @throw;
+		say("darwin: cameracaptured: pool format mismatch, refusing session\n");
+		return -12780;
+	}
+}
+#endif
 #endif
 
 typedef id (*factory_fn)(Class, SEL, void *);
@@ -540,6 +598,14 @@ camera_init(void)
 		return;
 	}
 	original_factory = (factory_fn)was;
+#ifdef DARWIN_IOS27
+	graph_hooks();
+	preview_hooks();
+#ifdef __OBJC__
+	replace("BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:",
+	    "i@:@", (IMP)prepare_pools, &was_pools);
+#endif
+#endif
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
 	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
@@ -599,6 +665,11 @@ static int stitcher_rotation = -1;
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
+#ifdef DARWIN_IOS27
+	static unsigned lines;
+	if (preview_trace && darwin_camera_single_live() && __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 12)
+		say("darwin: cameracaptured: preview stitcherRotation=%d\n", degrees);
+#endif
 	stitcher_rotation = degrees;
 	original_stitcher_rotation(self, sel, degrees);
 }
@@ -607,6 +678,12 @@ static void
 set_crop_mode(id self, SEL sel, int mode)
 {
 	static int told;
+
+#ifdef DARWIN_IOS27
+	static unsigned lines;
+	if (preview_trace && darwin_camera_single_live() && __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 12)
+		say("darwin: cameracaptured: preview transferCrop=%d\n", mode);
+#endif
 
 	if (mode == 1 && !told) {
 		told = 1;

@@ -509,6 +509,9 @@ sensor_of(const struct camera *camera, const struct darwin_camera_frame *head)
 }
 
 struct stream {
+#ifdef DARWIN_IOS27
+	CFDictionaryRef other_configs;
+#endif
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
 	CFDictionaryRef colour_info;    /* from VideoOutputsColorInfo */
@@ -553,6 +556,102 @@ output_index(CFStringRef name)
 	}
 	return -1;
 }
+
+#ifdef DARWIN_IOS27
+/* The pool builder reads the requested formats back BEFORE it installs
+ * pools. At this point a supported port can still have no videoFormat:
+ * its request contains NSNumber(0). Choose our first advertised format,
+ * as the builder does for that port. A subsequent pool-only update is
+ * a delta, not a new format request. Do not change an explicit FourCC.
+ * Ported from xiongnemo/hakios-alioth27@646d863. */
+static bool
+format_code(CFTypeRef obj, int64_t *code)
+{
+	if (!obj) return true;
+	if (CFGetTypeID(obj) == CFArrayGetTypeID()) {
+		if (!CFArrayGetCount(obj)) return false;
+		obj = CFArrayGetValueAtIndex(obj, 0);
+	}
+	return CFGetTypeID(obj) == CFNumberGetTypeID() && CFNumberGetValue(obj, kCFNumberSInt64Type, code);
+}
+
+static void
+config_entry(const void *key, const void *value, void *dest)
+{
+	CFDictionarySetValue(dest, key, value);
+}
+
+static CFDictionaryRef
+picture_config(struct output *out, CFDictionaryRef request)
+{
+	CFTypeRef pf = CFDictionaryGetValue(request, CFSTR("PixelFormat"));
+	CFTypeRef pool = CFDictionaryGetValue(request, CFSTR("BufferPool"));
+	CFDictionaryRef attrs = pool && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID() ?
+	    CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : NULL;
+	int64_t format = 0, provided = 0, prior = 0;
+	bool delta = !pf && out->config &&
+	    (pool || CFDictionaryGetValue(request, CFSTR("GeometricDistortionCorrectionEnabled")));
+	static unsigned reports;
+
+	if (!format_code(pf, &format) ||
+	    (attrs && !format_code(CFDictionaryGetValue(attrs, kCVPixelBufferPixelFormatTypeKey), &provided)) ||
+	    (delta && !format_code(CFDictionaryGetValue(out->config, CFSTR("PixelFormat")), &prior))) return NULL;
+	int64_t selected = format ? format : prior ? prior : provided ? provided : PF_420F;
+	if ((selected != PF_420F && selected != PF_420V && selected != PF_BGRA) ||
+	    (provided && provided != selected)) {
+		say("%s: incompatible pixel format %llx pool %llx", out->name, (long long)selected, (long long)provided);
+		return NULL;
+	}
+	CFMutableDictionaryRef config = CFDictionaryCreateMutableCopy(NULL, 0, delta ? out->config : request);
+	if (!config) return NULL;
+	if (delta) CFDictionaryApplyFunction(request, config_entry, config);
+	put(config, "PixelFormat", number_i(selected));
+	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 32)
+		say("%s: PixelFormat %s -> %c%c%c%c pool=%d", out->name,
+		    format ? "explicit" : pf ? "zero" : "absent", (int)(selected >> 24),
+		    (int)(selected >> 16) & 255, (int)(selected >> 8) & 255, (int)selected & 255, !!pool);
+	return config;
+}
+
+/* Commit the whole request together. Preserve opaque configuration
+ * dictionaries (including nested Metadata) for the graph's own readback. */
+static OSStatus
+picture_configs(struct stream *s, CFIndex n, const void **keys, const void **values)
+{
+	CFDictionaryRef next[OUTPUTS] = { NULL };
+	bool replace[OUTPUTS] = { false };
+	CFMutableDictionaryRef other = (CFMutableDictionaryRef)new_dict();
+	OSStatus status = ERR_PARAM;
+	if (!other) return status;
+	for (CFIndex i = 0; i < n; i++) {
+		if (CFGetTypeID(keys[i]) != CFStringGetTypeID()) goto done;
+		int k = output_index(keys[i]);
+		if (k < 0) {
+			if (CFGetTypeID(values[i]) == CFDictionaryGetTypeID())
+				CFDictionarySetValue(other, keys[i], values[i]);
+			continue;
+		}
+		replace[k] = true;
+		if (CFGetTypeID(values[i]) != CFDictionaryGetTypeID()) continue;
+		next[k] = picture_config(&s->out[k], values[i]);
+		if (!next[k]) goto done;
+	}
+	for (int k = 0; k < OUTPUTS; k++) {
+		if (!replace[k]) continue;
+		let_go(&s->out[k]);
+		if (s->out[k].config) CFRelease(s->out[k].config);
+		s->out[k].config = next[k];
+		next[k] = NULL;
+	}
+	if (s->other_configs) CFRelease(s->other_configs);
+	s->other_configs = other;
+	return 0;
+done:
+	for (int k = 0; k < OUTPUTS; k++) if (next[k]) CFRelease(next[k]);
+	CFRelease(other);
+	return status;
+}
+#endif
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -607,6 +706,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
 
 		pthread_mutex_lock(&s->lock);
+#ifdef DARWIN_IOS27
+		if (configs && s->other_configs) CFDictionaryApplyFunction(s->other_configs, config_entry, d);
+#endif
 		for (int i = 0; i < OUTPUTS; i++) {
 			CFStringRef name = CFStringCreateWithCString(NULL, output_names[i], kCFStringEncodingUTF8);
 
@@ -817,7 +919,22 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		CFIndex n = CFDictionaryGetCount(value);
 		const void **keys = calloc((size_t)n + 1, sizeof(void *)), **values = calloc((size_t)n + 1, sizeof(void *));
 
+		if (!keys || !values) {
+			free(keys);
+			free(values);
+			pthread_mutex_unlock(&s->lock);
+			return ERR_PARAM;
+		}
 		CFDictionaryGetKeysAndValues(value, keys, values);
+#ifdef DARWIN_IOS27
+		if (configs) {
+			OSStatus status = picture_configs(s, n, keys, values);
+			free(keys);
+			free(values);
+			pthread_mutex_unlock(&s->lock);
+			return status;
+		}
+#endif
 		for (CFIndex i = 0; i < n; i++) {
 			int k = CFGetTypeID(keys[i]) == CFStringGetTypeID() ? output_index(keys[i]) : -1;
 			struct output *out;
@@ -2066,6 +2183,9 @@ stream_finalize(CMBaseObjectRef o)
 	if (s->supported) {
 		CFRelease(s->supported);
 	}
+#ifdef DARWIN_IOS27
+	if (s->other_configs) CFRelease(s->other_configs);
+#endif
 	if (s->colour_info) {
 		CFRelease(s->colour_info);
 	}
@@ -2255,6 +2375,18 @@ static const struct base_class device_base = {
 static const struct device_class device_derived = { 3, NULL, device_request_streams, device_relinquish_streams, NULL };
 static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
 
+#ifdef DARWIN_IOS27
+/* Single rear wide camera (+ optional front) without ultra-wide spatial over-capture pair. */
+static bool single_live_camera;
+bool darwin_camera_single_live(void);
+
+bool
+darwin_camera_single_live(void)
+{
+	return __atomic_load_n(&single_live_camera, __ATOMIC_ACQUIRE);
+}
+#endif
+
 /* The vendor's device create function (as H10ISPCaptureDeviceCreate is called). */
 OSStatus darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out);
 
@@ -2296,6 +2428,9 @@ darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	CFRelease(stream[0]);
 	CFRelease(stream[1]);
+#ifdef DARWIN_IOS27
+	__atomic_store_n(&single_live_camera, true, __ATOMIC_RELEASE);
+#endif
 	*out = device;
 	say("the device made: two streams, the back camera and the front one");
 	return 0;

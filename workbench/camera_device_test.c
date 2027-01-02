@@ -528,6 +528,13 @@ CMSetAttachment(CFTypeRef target, CFStringRef key, CFTypeRef value, CMAttachment
 #define CVBufferGetAttachment   CMGetAttachment
 #define CVBufferSetAttachment   CMSetAttachment
 
+#define kCVPixelBufferPixelFormatTypeKey CFSTR("PixelFormatType")
+static __attribute__((unused)) CFDictionaryRef
+CVPixelBufferPoolGetPixelBufferAttributes(CVPixelBufferPoolRef pool)
+{
+	return pool->attachments;
+}
+
 static CVPixelBufferPoolRef
 pool_make(uint32_t width, uint32_t height, uint32_t format)
 {
@@ -536,6 +543,11 @@ pool_make(uint32_t width, uint32_t height, uint32_t format)
 	p->width = width;
 	p->height = height;
 	p->format = format;
+	int64_t fmt = format;
+	CFNumberRef code = CFNumberCreate(NULL, kCFNumberSInt64Type, &fmt);
+	p->attachments = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(p->attachments, kCVPixelBufferPixelFormatTypeKey, code);
+	CFRelease(code);
 	return p;
 }
 
