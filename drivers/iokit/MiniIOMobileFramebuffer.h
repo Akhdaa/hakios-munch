@@ -252,7 +252,7 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
-	bool            fPipeScaled, fScanoutOK;
+	bool            fPipeScaled, fStrideOnly, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */

@@ -162,6 +162,7 @@ qmi() { "$HERE/qmi/run.sh" 2>&1 | grep -v "said once"; }
 job "qmi (drivers/soc/qmi.c under the sanitizers)" qmi
 
 run backlight_test -I"$SRC" "$HERE/backlight_test.c"
+run statusbar_native_test "$HERE/statusbar_native_test.c" -lm
 run thermal_test -I"$SRC" "$HERE/thermal_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 run qmi_message_test -I"$SRC" "$HERE/qmi_message_test.c"

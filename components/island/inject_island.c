@@ -29,6 +29,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -241,6 +242,27 @@ our_minimum_screen_edge_inset(id self, SEL _cmd)
 	return island_top * points_y;
 }
 
+static bool
+bootarg_positive_int(const char *args, const char *key, int *out)
+{
+	const size_t n = strlen(key);
+	const char *delims = " \t\r\n";
+
+	while (*(args += strspn(args, delims))) {
+		size_t len = strcspn(args, delims);
+		if (len > n && memcmp(args, key, n) == 0) {
+			char *end = NULL;
+			long v = strtol(args + n, &end, 10);
+			if (end == args + len && v > 0 && v <= 8192) {
+				*out = (int)v;
+				return true;
+			}
+		}
+		args += len;
+	}
+	return false;
+}
+
 static void
 place(const char *args)
 {
@@ -248,8 +270,17 @@ place(const char *args)
 	Method size = metrics != Nil ? class_getInstanceMethod(metrics, sel_registerName("sensorRegionSize")) : NULL;
 	Method inset = metrics != Nil ? class_getInstanceMethod(metrics, sel_registerName("_minimumScreenEdgeInset")) : NULL;
 	const char *at = strstr(args, "island_px=");
+	int fbw = 0, fbh = 0;
 	char line[160];
 
+	/* Match MiniIOMobileFramebuffer's logical point space (N104 ownScale = 2):
+	 * fbwidth=720 fbheight=1600 fbscale=3 -> 1080x2400 @3x = 360x800 pt (points = 1/3). */
+	if (bootarg_positive_int(args, "fbwidth=", &fbw)) {
+		points_x = (fbw / 2.0) / 1080.0;
+	}
+	if (bootarg_positive_int(args, "fbheight=", &fbh)) {
+		points_y = (fbh / 2.0) / 2400.0;
+	}
 	if (at != NULL) {
 		int top, width, height;
 

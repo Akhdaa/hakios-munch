@@ -109,7 +109,7 @@
 	boot {
 		fastboot-product = "munch";
 		cpus = <7>;
-		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "gpu_fair_ms=8", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=900", "th_clear=840", "th_critical=1050", "th_battery=43", "backlight=2", "fb_hz=120", "haptic=5", "torch=3", "wifi=1", "battery=1", "battery_stop=15", "adsp=1", "sound=4", "mic=4", "bt=2", "cam=5", "sensors=1", "nfc=2", "ir=2", "metal_procs=SystemCheck";
+		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "gpu_fair_ms=8", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=900", "th_clear=840", "th_critical=1050", "th_battery=43", "backlight=2", "fb_hz=120", "fbwidth=720", "fbheight=1600", "fbscale=3", "statusbar_native=1", "scroll_fixed=1", "app_120=1", "exec_deny=PerfPowerServices,spotlightknowledged.updater,hybridsearchd,knowledgeconstructiond", "haptic=5", "torch=3", "wifi=1", "battery=1", "battery_stop=15", "adsp=1", "sound=4", "mic=4", "bt=2", "cam=5", "sensors=1", "nfc=2", "ir=2", "metal_procs=SystemCheck";
 	};
 
 	// FocalTech FT3658U touch wiring (QUP0 SE4, SPI 6 MHz, verified from device FDT & gcc-kona.c).

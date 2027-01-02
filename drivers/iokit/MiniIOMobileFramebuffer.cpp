@@ -947,6 +947,27 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 	/* enable, Y/RGB filter bilinear (3 << 16), blend (bit 31), not a DX format (bit 14), alpha on (bit 10) filtered bilinear (1 << 29) */
 	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29;
 
+	/* Firmware geometry is already native panel size: only update the surface pitch and leave QSEED off
+	 * (ported from xiongnemo/hakios-alioth27 db5a65d). */
+	if (w == fPanelWidth && h == fPanelHeight) {
+		if (!fStrideOnly || stride != fScaledStride) {
+			if (fPipeScaled) {
+				pipeUnscaled();
+			}
+			fStrideOnly = true;
+			fScaledW = w;
+			fScaledH = h;
+			fScaledStride = stride;
+			pipeWrite(SSPP_SRC_YSTRIDE0, (fPipeSaved[2] & 0xffff0000u) | stride, "native stride");
+			if (fStatScanned == 0) {
+				IOLog("MiniIOMobileFramebuffer: scanout: native %ux%u (stride %u), QSEED off\n", w, h, stride);
+			}
+		}
+		return;
+	}
+	if (fStrideOnly) {
+		pipeUnscaled();
+	}
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
 		return;
 	}
@@ -984,6 +1005,11 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
+	if (fStrideOnly) {
+		pipeWrite(SSPP_SRC_YSTRIDE0, fPipeSaved[2], "firmware stride");
+		fStrideOnly = false;
+		return;
+	}
 	if (!fPipeScaled) {
 		return;
 	}
