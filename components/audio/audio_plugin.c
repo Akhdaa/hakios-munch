@@ -235,6 +235,7 @@ static const char *const mic_names[] = { "Bottom" };
 #define MIC_SOURCES             (sizeof(mic_sources) / sizeof(mic_sources[0]))
 static UInt32 mic_selected[MIC_SOURCES] = { MIC_SOURCE };
 static UInt32 mic_selected_count = 1;
+static unsigned mic_active_mask = 1u;   /* bitmask of mic_sources[] selected by VirtualAudio, read atomically on I/O thread */
 #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
 #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
 
@@ -893,11 +894,15 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		if (size == 0 || size % sizeof(UInt32) != 0 || count > MIC_SOURCES) {
 			return kAudioHardwareBadPropertySizeError;
 		}
+		unsigned mask = 0;
 		for (UInt32 i = 0; i < count; i++) {
 			bool known = false;
 
 			for (UInt32 j = 0; j < MIC_SOURCES; j++) {
-				known = known || items[i] == mic_sources[j];
+				if (items[i] == mic_sources[j]) {
+					known = true;
+					mask |= 1u << j;
+				}
 			}
 			if (!known) {
 				return kAudioHardwareIllegalOperationError;
@@ -907,6 +912,12 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		memcpy(mic_selected, items, size);
 		mic_selected_count = count;
 		pthread_mutex_unlock(&lock);
+		__atomic_store_n(&mic_active_mask, mask ? mask : 1u, __ATOMIC_RELEASE);
+		static unsigned source_logged;
+		if (source_logged < 16) {
+			source_logged++;
+			say("darwin: audio: codec mic source selected (count=%u mask=%#x)\n", (unsigned)count, mask);
+		}
 		if (host != NULL) {
 			host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &changed);
 		}
@@ -994,20 +1005,34 @@ codec_read_mono(int16_t *samples, UInt32 frames)
 	mic_heard += have;
 }
 
-/* the codec's input: the microphone's samples in each of its CODEC_CHANNELS channels */
+/*
+ * The codec's input: map our single mono microphone cleanly onto CODEC_CHANNELS without triggering
+ * differential beamforming cancellation. On N104 (iOS 27), n104_beam_mic_general (used by VoiceMemos)
+ * selects channels [1, 2] ('smic', 'fmic') and feeds them into AUBeam2 (bypass=0): duplicating identical
+ * samples into both ch1 and ch2 causes AUBeam2 to cancel the correlated signal (~-50 dB, peak 82/32768).
+ * Feeding mono to primary ch0 ('imic') and ch1 ('smic') while leaving reference ch2/ch3 silent (unless
+ * 'fmic' alone is selected) preserves full volume for bottom, back, front, and beamformed recordings.
+ */
 static void
 codec_read(int16_t *samples, UInt32 frames)
 {
 #if CODEC_CHANNELS > 1
 	static int16_t mono[4096];
+	const unsigned mask = __atomic_load_n(&mic_active_mask, __ATOMIC_ACQUIRE);
+	const bool front_only = mask == (1u << 2);
 
 	for (UInt32 done = 0; done < frames;) {
 		UInt32 n = frames - done < 4096 ? frames - done : 4096;
 
 		codec_read_mono(mono, n);
 		for (UInt32 i = 0; i < n; i++) {
-			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
-				samples[(done + i) * CODEC_CHANNELS + c] = mono[i];
+			int16_t *dst = samples + (done + i) * CODEC_CHANNELS;
+
+			dst[0] = mono[i];
+			dst[1] = front_only ? 0 : mono[i];
+			dst[2] = front_only ? mono[i] : 0;
+			for (UInt32 c = 3; c < CODEC_CHANNELS; c++) {
+				dst[c] = 0;
 			}
 		}
 		done += n;
