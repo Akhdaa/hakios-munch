@@ -216,6 +216,7 @@ fb_backlight	ku
 fb_beam	k
 fb_beat	k
 fb_bind	k
+fb_blank_black	k
 fb_ca_hz	k
 fb_clear_sync	k
 fb_cmd_sync	k
@@ -469,6 +470,7 @@ metal_ir3_debug	u
 metal_ir3_no_ei	u
 metal_ir3_stats	u
 metal_ir3_threads	u
+metal_isam_ssbo	u
 metal_keep_desc	u
 metal_lazy_memoryless	u
 metal_loop_cap	u
@@ -740,6 +742,7 @@ psci_probe	k
 ramfs_keep_mb	k
 ramfs_mb	k
 ramfs_physmap	k
+ramfs_seclude	k
 ramfs_swap	k
 rd	kl
 rec_mb	k
@@ -753,6 +756,7 @@ rec_step	k
 refresh_idle	k
 refresh_idle_ms	k
 regtrace	k
+replay_display	u
 return_cpu	k
 return_panic	k
 return_trace	k
@@ -815,6 +819,7 @@ state_shaders	u
 surf_clear	k
 surf_events	k
 surf_wrap	k
+surface_port_use	k
 surftrace	k
 surftrace_of	k
 switcher_wallpaper	u

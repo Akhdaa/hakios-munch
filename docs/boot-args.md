@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **985 arguments**: 722 read by the kernel, 43 by the loader, 288 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **990 arguments**: 725 read by the kernel, 43 by the loader, 290 by user space (one is read in more than one place).
 
 ## Defaults on POCO F4 (`munch`)
 
@@ -205,7 +205,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 ## Complete source catalogue
 
-### GPU and display (211)
+### GPU and display (213)
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
@@ -249,6 +249,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fb_beam` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BEAM` |  | frames written to the panel's memory whenever their beat comes, as before |
 | `fb_beat` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BEAT` |  |  |
 | `fb_bind` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BIND` |  | bind the first three helpers to XNU CPUs 1-3 when they are online |
+| `fb_blank_black` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BLANK_BLACK` |  |  |
 | `fb_ca_hz` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CA_HZ` |  | the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's |
 | `fb_clear_sync` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CLEAR_SYNC` |  | compose a cleared layer on black before publishing the remaining layers (default 0) |
 | `fb_cmd_sync` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CMD_SYNC` |  | stage single-buffer Munch composition and wait for a command-mode copy window (default 0) |
@@ -413,6 +414,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `surf_clear` | K | `MiniIOSurface.cpp` | `CONFIG_SURF_CLEAR` |  | kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) |
 | `surf_events` | K | `MiniIOSurface.cpp` | `CONFIG_SURF_EVENTS` |  | 1 enables MiniIOSurface shared events and listener delivery. |
 | `surf_wrap` | K | `MiniIOSurface.cpp` | `CONFIG_SURF_WRAP` |  |  |
+| `surface_port_use` | K | `MiniIOSurface.cpp` | `CONFIG_SURFACE_PORT_USE` |  |  |
 | `surftrace` | K | `MiniIOSurface.cpp` | `CONFIG_SURFTRACE` |  | log the first N surfaces created (default 24) |
 | `surftrace_of` | K | `MiniIOSurface.cpp` | `CONFIG_SURFTRACE_OF` |  |  |
 | `touch_lat` | KU | `HakiosMetalCA.m`, `MiniIOMobileFramebuffer.cpp`, `eagl.c`, `eagl_app.c`, `hakios.goodix.c`, `hakios.gpu.cpp`, `hakios.input.c`, `hakios.munch_touch.c`, `inject.c`, `inject_sb.c` | `CONFIG_TOUCH_LAT` |  | a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up |
@@ -939,7 +941,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  | 1 permits DSU HFS+ formatting when the first block is empty. |
 
-### User space (341)
+### User space (344)
 
 | Argument | Layer | Read by | Configuration | Set by | Summary |
 |---|---|---|---|---|---|
@@ -1082,6 +1084,7 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `metal_ir3_no_ei` | U | `alioth_metal.m` | `CONFIG_METAL_IR3_NO_EI` |  |  |
 | `metal_ir3_stats` | U | `alioth_metal.m` | `CONFIG_METAL_IR3_STATS` |  | 1 prints per-shader ir3 compile/cache statistics to the console. |
 | `metal_ir3_threads` | U | `alioth_metal.m` | `CONFIG_METAL_IR3_THREADS` |  |  |
+| `metal_isam_ssbo` | U | `alioth_metal.m` | `CONFIG_METAL_ISAM_SSBO` |  | a 16- or 32-bit load from a `device const` buffer goes through the texture cache (ir3's isam), not past it (ldib), in a stage that writes no device |
 | `metal_keep_desc` | U | `alioth_metal.m` | `CONFIG_METAL_KEEP_DESC` |  |  |
 | `metal_lazy_memoryless` | U | `alioth_metal.m` | `CONFIG_METAL_LAZY_MEMORYLESS` |  |  |
 | `metal_loop_cap` | U | `alioth_metal.m` | `CONFIG_METAL_LOOP_CAP` |  |  |
@@ -1247,7 +1250,9 @@ Use the phone's matching `cdsp.mdt`, `cdsp.bNN` and `fastrpc_shell_unsigned_3` i
 | `ramfs_keep_mb` | K | `ramfs.c` | `CONFIG_RAMFS_KEEP_MB` |  |  |
 | `ramfs_mb` | K | `ramfs.c` | `CONFIG_RAMFS_MB` |  |  |
 | `ramfs_physmap` | K | `ramfs.c` | `CONFIG_RAMFS_PHYSMAP` |  |  |
+| `ramfs_seclude` | K | `ramfs.c` | `CONFIG_RAMFS_SECLUDE` |  |  |
 | `ramfs_swap` | K | `ramfs.c` | `CONFIG_RAMFS_SWAP` |  |  |
+| `replay_display` | U | `init.c`, `inject.c` | `CONFIG_REPLAY_DISPLAY` |  |  |
 | `return_trace` | K | `hakios.munch_flip.c` | `CONFIG_RETURN_TRACE` |  | on the way back to the loader (loader_return.c), whether INTF_1 still sends frames after each step |
 | `sb_delay` | U | `inject_sb.c` |  | xl (XL_SB_DELAY) |  |
 | `sb_reflect` | U | `inject_sb.c` | `CONFIG_SB_REFLECT` |  | Print startup status-bar method diagnostics (default 0) |
