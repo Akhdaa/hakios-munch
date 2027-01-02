@@ -31,6 +31,7 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -311,6 +312,53 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "darwin-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join Darwin asked for: 0 while it runs, then Apple80211's number */
+static int32_t last_posted_rssi;
+static uint64_t last_link_post_sec;
+static bool link_repost_done;
+
+static uint64_t
+uptime_sec(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000000000ull;
+}
+
+static void post(uint32_t code, const void *data, uint32_t length);
+
+static void
+maybe_repost_link_rssi(int32_t rssi)
+{
+	uint64_t now_sec;
+	bool should_post = false;
+	struct apple80211_link_changed link = {
+		.down = 0,
+		.rssi = rssi,
+	};
+
+	if (rssi >= 0) {
+		return;
+	}
+	now_sec = uptime_sec();
+	lck_mtx_lock(&apple80211_lock);
+	if (!link_repost_done && now_sec >= last_link_post_sec + 8) {
+		should_post = true;
+	} else if (last_posted_rssi < 0 &&
+	    (rssi - last_posted_rssi >= 5 || last_posted_rssi - rssi >= 5) &&
+	    now_sec >= last_link_post_sec + 10) {
+		should_post = true;
+	}
+	if (should_post) {
+		last_posted_rssi = rssi;
+		last_link_post_sec = now_sec;
+		link_repost_done = true;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	if (should_post) {
+		post(EVENT_LINK_CHANGED, &link, sizeof(link));
+	}
+}
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -588,21 +636,27 @@ get(struct apple80211req *request)
 		struct {
 			uint32_t version, radios, unit;
 			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
+		} answer = { .version = 1, .radios = 1, .unit = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
 			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
 
 		error = state->phase != DARWIN_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		if (state->phase == DARWIN_STA_JOINED && error == 0) {
+			maybe_repost_link_rssi(state->bss.rssi);
+		}
 		break;
 	}
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != DARWIN_STA_JOINED ? ENXIO : give_network(request, &state->bss);
+		if (state->phase == DARWIN_STA_JOINED && error == 0) {
+			maybe_repost_link_rssi(state->bss.rssi);
+		}
 		break;
 	case 17: {                              /* the noise it is heard against: as RSSI (16), in dBm */
 		int noise = state->noise != 0 ? state->noise : NOISE_FLOOR;
 		struct {
 			uint32_t version, radios, unit;
 			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { noise }, .all = noise, .each_ext = { noise }, .all_ext = noise };
+		} answer = { .version = 1, .radios = 1, .unit = 1, .each = { noise }, .all = noise, .each_ext = { noise }, .all_ext = noise };
 
 		error = state->phase != DARWIN_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -983,6 +1037,17 @@ darwin_apple80211_event(enum darwin_sta_event event, int status)
 		}
 		post(EVENT_SSID_CHANGED, NULL, 0);
 		post(EVENT_BSSID_CHANGED, NULL, 0);
+		lck_mtx_lock(&apple80211_lock);
+		if (status == 1) {
+			last_posted_rssi = link.rssi;
+			last_link_post_sec = uptime_sec();
+			link_repost_done = false;
+		} else {
+			last_posted_rssi = 0;
+			last_link_post_sec = 0;
+			link_repost_done = false;
+		}
+		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
 		if (status == 1) {
 			post_quality();
