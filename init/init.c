@@ -1177,6 +1177,14 @@ mount_var_apfs(void)
 	return 1;
 }
 
+static int
+var_is_flash(void)
+{
+	const char *vf = boot_arg("var_flash");
+
+	return vf != NULL && vf[0] != '\0' && strcmp(vf, "0") != 0;
+}
+
 static void
 mount_writable(void)
 {
@@ -1225,8 +1233,7 @@ mount_writable(void)
 		} else if (count == 6 && (f[0][0] == 'f' || f[0][0] == 'F')) {
 			/* a file of ours to start with: on a persistent data volume (var_apfs= or var_flash=),
 			 * or for an 'F' seed-only entry, keep what iOS has already written across boots */
-			const char *vf = boot_arg("var_flash");
-			int keep_existing = var_is_apfs || f[0][0] == 'F' || (vf != NULL && vf[0] != '\0' && strcmp(vf, "0") != 0);
+			int keep_existing = var_is_apfs || f[0][0] == 'F' || var_is_flash();
 
 			if (keep_existing && stat(f[4], &st) == 0) {
 				files++;
@@ -1447,7 +1454,8 @@ launchservices_for_this_image(void)
 	off_t position = 0;
 	ssize_t n;
 	int fd;
-	const int have_now = first_line(IMAGE_ID, now, sizeof(now));
+	const int have_now = first_line(IMAGE_ID, now, sizeof(now)) ||
+	    first_line("/System/Library/CoreServices/HakiosImageID", now, sizeof(now));
 
 	if (have_now && first_line(IMAGE_ID_KEPT, kept, sizeof(kept)) && strcmp(now, kept) == 0) {
 		printf("  LaunchServices' database kept: made under this system image\n");
@@ -1505,8 +1513,9 @@ restore_var(void)
 	pid_t pid;
 	struct stat st;
 
-	if (var_is_apfs && stat(VAR_APFS_MOVED, &st) == 0) {
-		printf("\n-- the data volume: on the flash (APFS), as the last boot left it --\n");
+	if ((var_is_apfs && stat(VAR_APFS_MOVED, &st) == 0) || var_is_flash()) {
+		printf("\n-- the data volume: on the flash (%s), as the last boot left it --\n",
+		    var_is_apfs ? "APFS" : "var_flash");
 		/*
 		 * ...but for MobileGestalt's cache of its answers, which it makes again when it is missing: the store never
 		 * kept it (var_store.c's SKIP), since here the hardware is what the boot-args say it is -- a boot with cam=5
