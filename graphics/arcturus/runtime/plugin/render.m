@@ -356,7 +356,7 @@
 	if (vertex) {
 		_vsTexDirty = YES;
 	}
-	[(ArcturusTexture *)texture darwinRefreshShadow];
+	if (texture != nil) [(ArcturusTexture *)texture darwinNoteRead];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -1135,12 +1135,20 @@
 {
 	(void)resources; (void)count; (void)after; (void)before;
 }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
-- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
-- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage { (void)resources; (void)count; (void)usage; }
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage
+{
+	if ([resource isKindOfClass:[ArcturusTexture class]]) [(ArcturusTexture *)resource darwinNoteRead];
+	(void)usage;
+}
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { [self useResource:resource usage:usage]; (void)stages; }
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+	for (NSUInteger i = 0; i < count; i++) [self useResource:resources[i] usage:usage];
+}
 - (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
 {
-	(void)resources; (void)count; (void)usage; (void)stages;
+	[self useResources:resources count:count usage:usage];
+	(void)stages;
 }
 - (void)useHeap:(id)heap { (void)heap; }
 - (void)useHeap:(id)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }

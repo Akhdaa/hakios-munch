@@ -10,6 +10,14 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 @implementation ArcturusTexture
 
 - (BOOL)darwinMemoryless { return _memoryless; }
+- (BOOL)darwinMemorylessSampled { return _memorylessSampled || (_parent != nil && [_parent darwinMemorylessSampled]); }
+
+- (void)darwinNoteRead
+{
+	_memorylessSampled = YES;
+	[_parent darwinNoteRead];
+	[self darwinRefreshShadow];
+}
 
 - (void)darwinKeepMemoryAs:(const unsigned *)shape
 {
@@ -315,35 +323,41 @@ HM_REFUSES_OUT_LOUD
 		[_parent darwinRefreshShadow];   /* the rows a view reads are its parent's, copy included */
 		return;
 	}
-	uint32_t seed;
-
-	if (!_shadow || _iosurface == NULL || (seed = IOSurfaceGetSeed(_iosurface)) == _shadowSeed) {
+	if (!_shadow || _iosurface == NULL || IOSurfaceGetSeed(_iosurface) == _shadowSeed) {
 		return;
 	}
-	if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
-		return;
-	}
-	const double began = hm_now();
-	if (_ycbcr != 0) {
-		[self darwinConvertYCbCr];
-	} else {
-		(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
-						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
-		/* a copy something writes keeps what it took, for -darwinWriteBackShadow to tell its own drawing from */
-		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
-			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
+	@synchronized(self) {
+		for (unsigned attempt = 0; attempt < 3; attempt++) {
+			const uint32_t seed = IOSurfaceGetSeed(_iosurface);
 
-			if (_shadowBase == NULL) {
-				_shadowBase = malloc(bytes);
+			if (seed == _shadowSeed || IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+				return;
 			}
-			if (_shadowBase != NULL) {
-				memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
+			const double began = hm_now();
+			if (_ycbcr != 0) {
+				[self darwinConvertYCbCr];
+			} else {
+				(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
+								   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+				if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
+					const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
+
+					if (_shadowBase == NULL) {
+						_shadowBase = malloc(bytes);
+					}
+					if (_shadowBase != NULL) {
+						memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
+					}
+				}
+			}
+			IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
+			_shadowSeed = seed;
+			hm_fps_shadow(YES, hm_now() - began);
+			if (IOSurfaceGetSeed(_iosurface) == seed) {
+				return;
 			}
 		}
 	}
-	IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
-	_shadowSeed = seed;
-	hm_fps_shadow(YES, hm_now() - began);
 }
 
 - (void)darwinSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane

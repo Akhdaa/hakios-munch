@@ -94,6 +94,8 @@ constexpr uint64_t kPieceAlign = 256;
 constexpr uint64_t kPageAlign = 4096;
 }  // namespace
 
+Gpu& CommandBuffer::gpu() const { return queue_.gpu(); }
+
 bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why, bool zero) {
     bytes = (std::max<uint64_t>(bytes, 1) + kPieceAlign - 1) & ~(kPieceAlign - 1);
     const uint64_t align = bytes >= kPageAlign ? kPageAlign : kPieceAlign;

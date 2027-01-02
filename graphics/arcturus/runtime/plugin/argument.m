@@ -229,6 +229,7 @@ HM_REFUSES_OUT_LOUD
 - (void)setTexture:(id)texture atIndex:(NSUInteger)index
 {
 	uint64_t *w = [self darwinSlot:index element:0];
+	if ([texture isKindOfClass:[ArcturusTexture class]]) [(ArcturusTexture *)texture darwinNoteRead];
 	if (w != NULL) *w = texture != nil ? [(id<MTLTexture>)texture gpuResourceID]._impl : 0;
 }
 

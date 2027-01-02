@@ -315,6 +315,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
+	BOOL _memorylessSampled;            /* ...but read after one once: its store is honoured from then on */
 	BOOL _poolable;                     /* ... and made by arcturus_engine_texture_new_levels: its memory goes to hm_memoryless_give */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
 	BOOL _allowGPUOptimizedContents;    /* the descriptor's word; the layout is linear either way */
@@ -361,6 +362,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/arcturus-engine-cache"     /* the same, baked into the image (read-only) */
 - (void)darwinShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)darwinRefreshShadow;
+- (void)darwinNoteRead;           /* work being encoded reads it: its copy as the surface is now, its store kept */
+- (BOOL)darwinMemorylessSampled;
 - (void)darwinSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)darwinStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)darwinMemoryless;         /* asked for with MTLStorageModeMemoryless */
@@ -615,6 +618,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* ArcturusTexture: turned framebuffers drawn here, copied into their surfaces at commit */
+	uint32_t _surfaces[8];
+	unsigned _surfaceCount;
+	BOOL _surfacesUnknown;
 	NSMutableArray *_arenas;                 /* ArcturusBuffer: the arenas its encoders' small bytes are in (hm_arena_*) */
 	NSUInteger _arenaUsed;                   /* ...of the last of them */
 	struct hm_canary *_canary;               /* metal_canary: the draws' buffer bytes, fingerprinted at commit (hm_canary_*) */
@@ -626,6 +632,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)darwinCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
 - (ArcturusBuffer *)darwinArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)darwinTurnAtCommit:(id)texture;
+- (void)darwinDrawsInto:(MTLRenderPassDescriptor *)descriptor;
 - (arcturus_engine_cb *)darwinCommandBuffer;
 - (double)darwinCreatedAt;
 @end
@@ -747,7 +754,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
  * With the device the text is there from the first frames (with the static groups off: -[ArcturusCommandBuffer initWithDarwinQueue:]).
  */
 #define HM_POSTERS      "PosterBoard,AegirPoster,MercuryPosterExtension,CollectionsPoster,EmojiPosterExtension,GradientPosterExtension,PhotosPosterProvider,ClockPosterExtension"
-#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator,cameracaptured,Camera"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator,cameracaptured,Camera,chronod,InputUI,ScreenshotServicesService,assistivetouchd"
 struct hm_memoryless_stat {
 	unsigned made, again;           /* for metal_fps: memoryless textures given new memory, and given kept memory */
 	unsigned kept, freed;           /* ... and of those given up, the memory kept and the memory freed for want of room */

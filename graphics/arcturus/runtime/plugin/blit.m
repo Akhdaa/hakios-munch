@@ -33,6 +33,7 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 		arcturus_engine_cb_refuse(cb, why);
 		return NULL;
 	}
+	[(ArcturusTexture *)object darwinNoteRead];
 	return [(ArcturusTexture *)object darwinTexture];
 }
 

@@ -378,6 +378,9 @@ namespace render {
 
 // IEEE half bits of F, round to nearest even (the packing a Clear of a half format and the probe's expectations use)
 uint32_t halfBitsOf(float f);
+// arcturus_engine_set_fs_waves(N): fragment stages in waves of 64 (THREAD64) on A650:
+// 0 as compiled; 1 fetch stages, 2 non-fetch stages, 3 all; >= 4: stages with numWords <= N (default 256 on A650).
+inline uint32_t narrowWaves = 0;
 
 // What a pass owns in GPU memory (one 16 KiB page on the phone): the tail's timestamp words, a zero border colour
 // entry (the TP's base registers point here, as in compute), a hole, room for step two's per-stage descriptor tables.

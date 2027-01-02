@@ -1404,5 +1404,5 @@ TEST(a_dispatch_empties_the_uche_before_its_first_load) {
     CHECK(without.ok);
     scan(without, &invs, &firstLoad);
     CHECK_EQ(invs.size(), size_t(1));
-    CHECK(firstLoad != size_t(-1) && invs.size() >= 1 && invs[0] > firstLoad);
+    CHECK(firstLoad != size_t(-1) && invs.size() >= 1 && invs[0] < firstLoad);
 }

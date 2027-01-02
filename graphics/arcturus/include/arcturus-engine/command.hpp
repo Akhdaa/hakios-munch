@@ -231,6 +231,9 @@ public:
                       // writes, as before: GmemPlan::dead)
                       kGmemKeepDead = 1u << 31 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
+    // A650 sync_prog: emit WFI before draws whose VS/FS program changed (xiongnemo/hakios-alioth27 8a839c10).
+    void setSyncProg(bool on) { syncProg_ = on; }
+    Gpu& gpu() const;
     void setStaticsExclude(uint32_t blocks) { staticsExclude_ = blocks; }   // (render::kStatics*: the bisect's)
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
@@ -284,6 +287,7 @@ private:
     std::shared_ptr<Buffer> drawStamps_;
     void drawStamp(uint32_t slot);
     bool gmem_ = true;
+    bool syncProg_ = false;
     uint32_t gmemOff_ = 0;
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
@@ -428,6 +432,8 @@ private:
         bool promoted = false;      // GMEM by what its like cost (CommandQueue::likeVerdict), its draws under the bar or not
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t barriers = 0;      // ...those that had the fetch barrier (render.cpp:1709): in tiles a run's first, in sysmem each
+        const void* lastVsProgram = nullptr;
+        const void* lastFsProgram = nullptr;
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
         uint32_t undefined = 0;     // attachments whose memory was undefined as the pass opened (Buffer::discarded): not loaded
         // A pass in tiles: each draw's state in draw-state groups (render.cpp: appendGrouped) rather than inline -- the

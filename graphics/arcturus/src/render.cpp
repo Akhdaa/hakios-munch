@@ -546,7 +546,7 @@ struct ClearWords {
 uint32_t channelsOf(const FormatInfo& f) {
     switch (f.fmt6) {
     case FMT6_8_UNORM: case FMT6_16_FLOAT: case FMT6_32_UINT: case FMT6_32_FLOAT: case FMT6_16_UNORM: case FMT6_16_UINT: case FMT6_16_SINT: return 1;
-    case FMT6_8_8_UNORM: case FMT6_16_16_FLOAT: case FMT6_32_32_FLOAT: return 2;
+    case FMT6_8_8_UNORM: case FMT6_16_16_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_UINT: return 2;
     case FMT6_5_6_5_UNORM: case FMT6_11_11_10_FLOAT: return 3;
     default: return 4;
     }
@@ -584,7 +584,7 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         out->ifmt = R2D_FLOAT32;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = fui(float(colour[i]));
         return true;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT:
+    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_32_UINT:
         out->ifmt = R2D_INT32;
         for (uint32_t i = 0; i < channels; i++) {
             const double c = colour[i];
@@ -1271,6 +1271,9 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         event(stream, PC_CCU_INVALIDATE_COLOR);
         event(stream, PC_CCU_INVALIDATE_DEPTH);
         event(stream, CACHE_INVALIDATE);
+        // (also on a quick start: a surface or texture memory used again is read as it was otherwise; hxnu-metal-engine afba049c)
+        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
+        stream.waitForIdle();
     }
     // 2. RB_CCU_CNTL for sysmem after a WFI ("isn't pipelined", tu_cmd_buffer.cc:373-377; fd6_emit.cc:828 "early a6xx
     // needed this"): 0x10000000 in both witnesses (rbCcuCntlSysmem); bit 2, CONCURRENT_RESOLVE, is what darwin's kernel
@@ -1738,7 +1741,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0) mrts[i].baseGmem = gmem->base[i];
         }
     }
-    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
+    const bool narrowFs = narrowWaves >= 4 ? fs.k.numWords <= narrowWaves
+                                           : (narrowWaves & (fs.fbRead != 0 ? 1u : 2u)) != 0;
+    const a6xx_threadsize fsThreads = (fs.k.doubleThreadsize && !narrowFs) ? THREAD128 : THREAD64;
     const uint32_t* ij = fs.ijRegid;
 
     if (whole) {
@@ -2917,7 +2922,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             static thread_local pm4::Stream tileBody, tileDrawn;
             for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
                 if (!((load >> i) & 1)) continue;
-                if (conditional && !((clear >> i) & 1)) {
+                // The resolve below writes another image even when VSC found no primitives (alioth27 8f058871).
+                if (conditional && !(((clear | resolve) >> i) & 1)) {
                     tileBody.clear();
                     blitInto(tileBody, i, BLIT_EVENT_LOAD);
                     condExec(stream, tileBody);
@@ -3094,7 +3100,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         break;
     case FMT6_16_FLOAT: case FMT6_16_16_FLOAT: case FMT6_16_16_16_16_FLOAT: case FMT6_11_11_10_FLOAT: case FMT6_10_10_10_2_UNORM: ifmt = R2D_FLOAT16; break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: ifmt = R2D_FLOAT32; break;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
+    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_32_UINT: ifmt = R2D_INT32; break;
     default: {
         const uint32_t bpp = df.bytesPerPixel;
         if (scaled || linear || src.samples() != 1 || sf.bytesPerPixel != bpp || df.blockW != 1 || sf.blockW != 1 ||
@@ -3157,6 +3163,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
     waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
     event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, CACHE_INVALIDATE);
     stream.waitForIdle();
     // Already flushed & invalidated CCU above; passTail only needs LRZ/cache tail without a duplicate CCU flush+WFI.
     Options blitEnd = o;
@@ -3195,6 +3202,7 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
     waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
     event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, CACHE_INVALIDATE);
     stream.waitForIdle();
     // Already flushed & invalidated CCU above; passTail only needs LRZ/cache tail without a duplicate CCU flush+WFI.
     Options blitEnd = o;
@@ -3789,15 +3797,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // draw they cannot replay, and the pass goes on in a pass of its own planned anew; its like's next time has a bin
     // for it -- closePass notes it as touched)
     const uint32_t needs = render::gmemNeeds(program, pass);
-    // (a dead attachment's writes are dropped, not missed; a read of one is: GmemPlan::dead)
-    const uint32_t fetched = needs & ~render::drawnAttachments(program, pass);
-    const uint32_t deadNow = joins && open_->gmem ? open_->plan.dead : 0u;
-    const uint32_t wanted = (needs & ~deadNow) | fetched;
-    const bool missed = tileable && joins && open_->gmem && (wanted & open_->plan.unplanned) != 0;
+    // StoreDontCare applies at encoder end; any write to an unplanned colour opens a bin now (alioth27 221b7689).
+    const bool missed = tileable && joins && open_->gmem && (needs & open_->plan.unplanned) != 0;
     if (missed) {
-        open_->missed |= wanted & open_->plan.unplanned;
-        if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
-        gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+        open_->missed |= needs & open_->plan.unplanned;
+        gmemWhy = "a draw into attachments " + std::to_string(needs & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
     }
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
@@ -3807,6 +3811,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->bodies.clear();
         open_->dual = open_->gmem = false;
     }
+    const uint32_t reload = missed ? (open_->written | open_->clears) : 0u;
     if (joins && open_->gmem && (!tileable || missed)) {
         gmemWhy_ = gmemWhy;
         joins = false;
@@ -3929,29 +3934,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // iconservicesagent (a cleared depth, the coverage attachments touched now and then), Settings' icon drawn
         // without its background (28.11; with metal_gmem_off=65536 whole, and with this: whole, CoreAnimation's own
         // passes, which have no depth, still narrowed)
-        if (gmem && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr && !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
+        if (gmem && !missed && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr && !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
             uint32_t likely = queue_.likelyTouched(kind, ordinal), attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 if (t == nullptr) continue;
                 attached |= 1u << i;
-                if ((i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) likely |= 1u << i;
+                if ((i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear ||
+                    (i == 0 ? pass.resolve : pass.more[i - 1].resolve) != nullptr) likely |= 1u << i;
             }
-            // (an attachment past 0 stored by nothing and never read by its like: GmemPlan::dead -- not on a first sight,
-            // everRead ~0u, nor where a store, a resolve or this draw's fetch wants it)
-            uint32_t dead = 0;
-            const uint32_t read = queue_.everRead(kind, ordinal);
-            for (uint32_t i = 1; i < kMaxColorOutputs && !(gmemOff_ & kGmemKeepDead) && read != ~0u; i++) {
-                const ColorAttachment& a = pass.more[i - 1];
-                if (a.texture != nullptr && a.store == StoreAction::kDontCare && a.resolve == nullptr && ((read >> i) & 1) == 0 &&
-                    ((fetched >> i) & 1) == 0) {
-                    dead |= 1u << i;
-                }
-            }
-            likely = (likely | needs) & ~dead;
+            // History only predicts space; a new draw takes precedence (alioth27 221b7689).
+            likely |= needs;
             render::GmemPlan narrow;
             if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, nullptr, likely, (gmemOff_ & kGmemSquareBins) != 0)) {
-                narrow.dead = dead & narrow.unplanned;
+                narrow.dead = narrow.unplanned;
                 plan = narrow;
             }
         }
@@ -4184,6 +4180,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         open_ = takePass();
         open_->pass = pass;
+        if (reload & 1u) open_->pass.load = LoadAction::kLoad;
+        for (uint32_t i = 1; reload && i < kMaxColorOutputs; ++i) {
+            if (reload & (1u << i)) open_->pass.more[i - 1].load = LoadAction::kLoad;
+        }
         open_->options = options;
         open_->table = passTable.gpuAddress();
         // (what was undefined as the pass opened, before its own writes make it defined: a Load of it loads nothing)
@@ -4232,7 +4232,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
         }
-        open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
+        open_->written |= render::drawnAttachments(program, pass);
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
             if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
         }
@@ -4244,6 +4244,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
+    const void* vsProg = program.vs.k.words;
+    const void* fsProg = program.fs.k.words;
+    if (vsProg != open_->lastVsProgram || fsProg != open_->lastFsProgram) {
+        open_->lastVsProgram = vsProg;
+        open_->lastFsProgram = fsProg;
+        if (syncProg_) {
+            into.waitForIdle();
+            if (open_->dual) open_->sysStream.waitForIdle();
+        }
+    }
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;
     const bool timed = listed && !open_->gmem;
@@ -4597,14 +4607,19 @@ void CommandBuffer::closePass(bool flushCache) {
         // the RGBA16Float screen and the path mask attached and draw into the first screen alone, in 56 bins where 14 do)
         // (a multisample attachment with a resolveTexture is resolved whether the draws touched it or not: it has a bin)
         uint32_t resolving = 0;
+        bool resolveWhole = false;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
-            if (t != nullptr && r != nullptr) resolving |= 1u << i;
+            if (t != nullptr && r != nullptr) {
+                resolving |= 1u << i;
+                const LoadAction la = i == 0 ? open_->pass.load : open_->pass.more[i - 1].load;
+                if (la == LoadAction::kClear || (la == LoadAction::kLoad && !(open_->undefined & (1u << i)))) resolveWhole = true;
+            }
         }
         const uint32_t touched = (gmemOff_ & kGmemEveryAttachment) ? ~0u : (open_->written | open_->read | open_->clears | resolving);
         const bool shared = !(gmemOff_ & kGmemNoShare) && render::gmemShare(&plan, touched);
-        if (open_->area[0] <= open_->area[2] && open_->area[1] <= open_->area[3] && !(gmemOff_ & kGmemWholeArea) && open_->clears == 0) {
+        if (open_->area[0] <= open_->area[2] && open_->area[1] <= open_->area[3] && !(gmemOff_ & kGmemWholeArea) && open_->clears == 0 && !resolveWhole) {
             render::gmemTiles(&plan, open_->area);
         } else if (shared) {
             const uint32_t whole[4] = {0, 0, W - 1, H - 1};

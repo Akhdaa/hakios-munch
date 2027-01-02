@@ -75,7 +75,7 @@
 	NSMutableArray *due = [NSMutableArray array];
 
 	[_lock lock];
-	_value = value;
+	if (value > _value) _value = value;
 	for (NSArray *l in [[_listeners copy] autorelease]) {
 		if ([[l objectAtIndex:0] unsignedLongLongValue] <= value) {
 			[due addObject:l];

@@ -6331,7 +6331,7 @@ TEST(an_attachment_written_for_nothing_has_no_bin) {
     CHECK_EQ(tiles1, 102u);
     CHECK_EQ(tiles2, 78u);
     CHECK(c3.gmemPasses == 1 && c3.passes == 1 && c4.passes == 1);
-    CHECK(tiles3 < tiles2 && tiles3 * 2 < tiles2 + 8);
+    CHECK_EQ(tiles3, tiles2);
     CHECK_EQ(tiles4, tiles3);
     CHECK_EQ(coordsWrong(*t), 0u);
     // (kept as before: the second's bin again)

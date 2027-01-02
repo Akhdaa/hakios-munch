@@ -252,7 +252,15 @@ HM_REFUSES_OUT_LOUD
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
-		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
+		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);
+		{
+			char val[16] = "";
+			int sp = ((hm_gpu_chip_id() >> 16) == 0x0605ull) ? 1 : 0;
+			if (hm_boot_arg_value("metal_sync_prog=", val, sizeof(val))) {
+				sp = atoi(val) != 0;
+			}
+			arcturus_engine_cb_set_sync_prog(_cb, sp);
+		}   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
 		 * kept per pass) are off: on the phone's command processor they lose draws that the GPU model draws the same
@@ -379,6 +387,7 @@ HM_REFUSES_OUT_LOUD
 
 - (id)computeCommandEncoder
 {
+	_surfacesUnknown = YES;
 	return [[[ArcturusComputeCommandEncoder alloc] initWithDarwinCommandBuffer:self] autorelease];
 }
 
@@ -397,6 +406,7 @@ HM_REFUSES_OUT_LOUD
 
 - (id)blitCommandEncoder
 {
+	_surfacesUnknown = YES;
 	return [[[ArcturusBlitCommandEncoder alloc] initWithDarwinCommandBuffer:self] autorelease];
 }
 
@@ -409,9 +419,47 @@ HM_REFUSES_OUT_LOUD
 /* A pass that cannot be served ends the command buffer in error and gives NO encoder: a caller then sends its draws
  * to nil, and -commit reports the sentence. (The alternative, an encoder that fails its draws one by one, was measured
  * no clearer in the earlier plug-in, and a nil texture in a drawable was what cost it most -- here the nil is said.) */
+- (void)darwinDrawsInto:(MTLRenderPassDescriptor *)descriptor
+{
+	for (NSUInteger i = 0; i < 8; i++) {
+		MTLRenderPassColorAttachmentDescriptor *c = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+		id ts[2] = { [c texture], [c resolveTexture] };
+
+		for (int k = 0; k < 2; k++) {
+			if (ts[k] == nil || ![ts[k] isKindOfClass:[ArcturusTexture class]]) continue;
+			IOSurfaceRef surf = [(ArcturusTexture *)ts[k] iosurface];
+			if (surf == NULL) continue;
+			const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+			if (sid == 0) continue;
+			BOOL seen = NO;
+			for (unsigned j = 0; j < _surfaceCount; j++) {
+				if (_surfaces[j] == sid) { seen = YES; break; }
+			}
+			if (seen) continue;
+			if (_surfaceCount < 8) {
+				_surfaces[_surfaceCount++] = sid;
+			} else {
+				_surfacesUnknown = YES;
+			}
+		}
+	}
+}
+
+static bool
+hm_ahead_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		char val[16] = "";
+		on = !(hm_boot_arg_value("metal_ahead=", val, sizeof(val)) && atoi(val) == 0);
+	}
+	return on != 0;
+}
+
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
 {
 	struct arcturus_engine_render_pass pass;
+	[self darwinDrawsInto:descriptor];
 	ArcturusTexture *texture = nil;
 	char why[256];
 
@@ -534,6 +582,7 @@ HM_REFUSES_OUT_LOUD
 		[self retain];
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
+		const unsigned promised = hm_ahead_on() && !_surfacesUnknown ? arcturus_engine_cb_work_promised(_cb, _surfaces, _surfaceCount) : 0;
 		[_queue darwinDefer:^{
 			for (NSArray *w in waits) {
 				[[w objectAtIndex:0] darwinWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
@@ -553,6 +602,7 @@ HM_REFUSES_OUT_LOUD
 			}
 			[waits release];
 			arcturus_engine_cb_commit(_cb, hm_completed, self);
+			arcturus_engine_cb_work_given(_cb, _surfaces, promised);
 			dispatch_semaphore_signal(_sent);
 			[self darwinDeliverScheduled];
 			[self release];
@@ -562,7 +612,11 @@ HM_REFUSES_OUT_LOUD
 	{
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
-		arcturus_engine_cb_commit(_cb, hm_completed, self);
+		if (hm_ahead_on() && !_surfacesUnknown && _surfaceCount != 0) {
+			(void)arcturus_engine_cb_commit_ahead(_cb, hm_completed, self, _surfaces, _surfaceCount);
+		} else {
+			arcturus_engine_cb_commit(_cb, hm_completed, self);
+		}
 		if (began != 0.0) hm_fps_commit(hm_now() - began);
 	}
 	if (_canaryCount != 0) {

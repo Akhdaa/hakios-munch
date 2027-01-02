@@ -1161,6 +1161,15 @@ void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
 }
+
+void arcturus_engine_cb_set_sync_prog(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSyncProg(on != 0); });
+    cb->cb->setSyncProg(on != 0);
+}
+
+void arcturus_engine_set_fs_waves(unsigned which) {
+    render::narrowWaves = which;
+}
 void arcturus_engine_cb_set_statics_exclude(arcturus_engine_cb* cb, uint32_t blocks) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, blocks] { cb->cb->setStaticsExclude(blocks); });
     cb->cb->setStaticsExclude(blocks);
@@ -2065,6 +2074,38 @@ void arcturus_engine_cb_commit(arcturus_engine_cb* cb, void (*callback)(arcturus
         cb->cb->addCompletedHandler([cb, callback, context](CommandBuffer&) { callback(cb, context); });
     }
     cb->cb->commit();
+}
+
+int arcturus_engine_cb_commit_ahead(arcturus_engine_cb* cb, void (*callback)(arcturus_engine_cb*, void*), void* context, const uint32_t* surfaces,
+                                    unsigned count) {
+    if (!deferring(cb)) {
+        arcturus_engine_cb_commit(cb, callback, context);
+        return 1;
+    }
+    Gpu* gpu = &cb->cb->gpu();
+    std::vector<uint32_t> promised;
+    while (promised.size() < count && gpu->promise(surfaces[promised.size()])) promised.push_back(surfaces[promised.size()]);
+    const bool all = count != 0 && promised.size() == count;
+    if (!all) {
+        for (const uint32_t s : promised) gpu->promiseKept(s);
+        arcturus_engine_cb_commit(cb, callback, context);
+        return 0;
+    }
+    cb->deferrer->post(cb->pending, [cb, callback, context, gpu, promised] {
+        arcturus_engine_cb_commit(cb, callback, context);
+        for (const uint32_t s : promised) gpu->promiseKept(s);
+    });
+    return 1;
+}
+
+unsigned arcturus_engine_cb_work_promised(arcturus_engine_cb* cb, const uint32_t* surfaces, unsigned count) {
+    unsigned n = 0;
+    while (n < count && cb->cb->gpu().promise(surfaces[n])) n++;
+    return n;
+}
+
+void arcturus_engine_cb_work_given(arcturus_engine_cb* cb, const uint32_t* surfaces, unsigned count) {
+    for (unsigned n = 0; n < count; n++) cb->cb->gpu().promiseKept(surfaces[n]);
 }
 
 void arcturus_engine_cb_wait(arcturus_engine_cb* cb) {

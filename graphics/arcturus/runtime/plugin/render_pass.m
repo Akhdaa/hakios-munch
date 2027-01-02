@@ -88,7 +88,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 			/* A memoryless texture is not kept past its pass, whatever the store action says: in GMEM it is not
 			 * stored. CoreAnimation's main pass has two (RGBA16Float and its path mask, R32Float) and stores both,
 			 * 12 bytes a pixel, 18 MB a frame out of the tiles for nothing */
-			if ([(ArcturusTexture *)t darwinMemoryless] && store != 0 && (hm_gmem_off() & 4096) == 0) {   /* (4096: stored) */
+			if ([(ArcturusTexture *)t darwinMemoryless] && ![(ArcturusTexture *)t darwinMemorylessSampled] && store != 0 && (hm_gmem_off() & 4096) == 0) {   /* (4096: stored) */
 				HM_ONCE("a memoryless colour attachment asked to be stored: not stored, as ArcturusEngine keeps nothing of one past its pass\n");
 				store = 0;
 			}
@@ -216,7 +216,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 		pass->depth_load_action = (unsigned)[da loadAction];
 		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
 		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone) */
-		if ([(ArcturusTexture *)depth darwinMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		if ([(ArcturusTexture *)depth darwinMemoryless] && ![(ArcturusTexture *)depth darwinMemorylessSampled] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
 	}
 	if (stencil != nil) {
@@ -347,6 +347,10 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 void
 hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
+	hm_shadow_target([[d depthAttachment] texture], cb);
+	if ([[d stencilAttachment] texture] != [[d depthAttachment] texture]) {
+		hm_shadow_target([[d stencilAttachment] texture], cb);
+	}
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor *c = [[d colorAttachments] objectAtIndexedSubscript:i];
 		MTLStoreAction a = [c storeAction];
@@ -426,7 +430,8 @@ hm_gmem_off(void)
 	if (bits < 0) {
 		char val[128] = "";
 
-		bits = strcmp(getprogname(), "backboardd") == 0 ? (512 | 128) : 512;
+		/* Restore tile framebuffer fetch barrier in backboardd and weighted fetching draws (hxnu 03a57642). */
+		bits = 0;
 		if (hm_boot_arg_value("metal_gmem_off=", val, sizeof(val))) {
 			bits = atoi(val);
 		}

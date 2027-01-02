@@ -606,6 +606,8 @@ unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb *cb);
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
 /* GMEM's refinements turned off (CommandBuffer::setGmemOff's bits: 1 whole area, 2 every attachment, 4 fetch barrier) */
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb *cb, unsigned bits);
+void arcturus_engine_cb_set_sync_prog(arcturus_engine_cb *cb, int on);
+void arcturus_engine_set_fs_waves(unsigned which);
 /* GMEM or sysmem for each of CB's passes by what such passes cost the queue before (CommandBuffer::setGmemTuned) */
 void arcturus_engine_cb_set_gmem_tuned(arcturus_engine_cb *cb, int on);
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */
@@ -675,6 +677,10 @@ void arcturus_engine_cb_set_threadgroup_length_at(arcturus_engine_cb *cb, unsign
 void arcturus_engine_cb_fail(arcturus_engine_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void arcturus_engine_cb_commit(arcturus_engine_cb *cb, void (*callback)(arcturus_engine_cb *cb, void *context), void *context);
+int arcturus_engine_cb_commit_ahead(arcturus_engine_cb *cb, void (*callback)(arcturus_engine_cb *cb, void *context), void *context,
+				    const uint32_t *surfaces, unsigned count);
+unsigned arcturus_engine_cb_work_promised(arcturus_engine_cb *cb, const uint32_t *surfaces, unsigned count);
+void arcturus_engine_cb_work_given(arcturus_engine_cb *cb, const uint32_t *surfaces, unsigned count);
 void arcturus_engine_cb_wait(arcturus_engine_cb *cb);
 /* until the commit has reached the kernel (Metal's waitUntilScheduled): with deferred recording arcturus_engine_cb_commit
  * only posts it to the queue's recording thread, and the GPU has nothing of it when that call returns */

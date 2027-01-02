@@ -72,7 +72,7 @@ hm_owner_app(void)
 	char path[1024];
 	uint32_t size = sizeof(path);
 
-	return _NSGetExecutablePath(path, &size) == 0 && strstr(path, "/containers/Bundle/Application/") != NULL &&
+	return _NSGetExecutablePath(path, &size) == 0 && (strstr(path, "/containers/Bundle/Application/") != NULL || strstr(path, "/Applications/") != NULL) &&
 	       strstr(path, ".appex/") == NULL;
 }
 
