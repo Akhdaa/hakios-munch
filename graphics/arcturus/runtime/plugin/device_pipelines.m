@@ -378,8 +378,14 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	if (![d isRasterizationEnabled]) {
 		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
 	}
-	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified && [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
-		return [NSString stringWithFormat:@"input primitive topology class %lu; triangles (3, or unspecified 0) are what step one draws",
+	switch ([d inputPrimitiveTopology]) {
+	case MTLPrimitiveTopologyClassUnspecified:
+	case MTLPrimitiveTopologyClassPoint:
+	case MTLPrimitiveTopologyClassLine:
+	case MTLPrimitiveTopologyClassTriangle:
+		break;
+	default:
+		return [NSString stringWithFormat:@"unknown input primitive topology class %lu",
 						  (unsigned long)[d inputPrimitiveTopology]];
 	}
 	if ([d maxVertexAmplificationCount] > 1) {

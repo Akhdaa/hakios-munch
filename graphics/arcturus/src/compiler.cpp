@@ -1251,9 +1251,10 @@ StageMemCache& stageMemCache() {
     return *c;
 }
 
-bool statStageFile(const std::string& path, off_t* size, time_t* mtimeSec, long* mtimeNsec) {
+bool statStageFile(const std::string& path, bool trusted, off_t* size, time_t* mtimeSec, long* mtimeNsec) {
     struct stat st;
     if (path.empty() || stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (!trusted && ((st.st_uid != geteuid() && st.st_uid != 0) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) return false;
     *size = st.st_size;
     *mtimeSec = st.st_mtime;
 #if defined(__APPLE__)
@@ -1268,12 +1269,16 @@ std::string stageMemKey(const std::string& dir, const std::string& name) {
     return dir + name;
 }
 
-std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath) {
+std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath, bool trusted) {
     if (fullPath.empty()) return nullptr;
     off_t sz = 0;
     time_t sec = 0;
     long nsec = 0;
-    if (!statStageFile(fullPath, &sz, &sec, &nsec)) return nullptr;
+    if (!statStageFile(fullPath, trusted, &sz, &sec, &nsec)) {
+        std::lock_guard<std::mutex> lk(stageMemCache().mu);
+        stageMemCache().mem.erase(fullPath);
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lk(stageMemCache().mu);
     auto it = stageMemCache().mem.find(fullPath);
     if (it == stageMemCache().mem.end()) return nullptr;
@@ -1284,12 +1289,12 @@ std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath) {
     return nullptr;
 }
 
-void storeStageMem(const std::string& fullPath, const std::shared_ptr<const CompiledStage>& stage) {
+void storeStageMem(const std::string& fullPath, bool trusted, const std::shared_ptr<const CompiledStage>& stage) {
     if (fullPath.empty() || stage == nullptr) return;
     off_t sz = 0;
     time_t sec = 0;
     long nsec = 0;
-    if (!statStageFile(fullPath, &sz, &sec, &nsec)) return;
+    if (!statStageFile(fullPath, trusted, &sz, &sec, &nsec)) return;
     StageMemCache& c = stageMemCache();
     std::lock_guard<std::mutex> lk(c.mu);
     if (c.mem.size() >= 1024 && c.mem.find(fullPath) == c.mem.end()) c.mem.clear();
@@ -1302,12 +1307,12 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
-        if (std::unique_ptr<CompiledStage> s = lookupStageMem(cached)) {
+        if (std::unique_ptr<CompiledStage> s = lookupStageMem(cached, false)) {
             if (hitPath != nullptr) *hitPath = cached;
             return s;
         }
         if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false)) {
-            storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*s)));
+            storeStageMem(cached, false, std::make_shared<const CompiledStage>(*cloneStage(*s)));
             if (hitPath != nullptr) *hitPath = cached;
             return s;
         }
@@ -1320,12 +1325,12 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
             const std::string full = stageMemKey(dir, name);
-            if (std::unique_ptr<CompiledStage> s = lookupStageMem(full)) {
+            if (std::unique_ptr<CompiledStage> s = lookupStageMem(full, true)) {
                 if (hitPath != nullptr) *hitPath = full;
                 return s;
             }
             if (std::unique_ptr<CompiledStage> s = stageCacheLoad(full, true)) {
-                storeStageMem(full, std::make_shared<const CompiledStage>(*cloneStage(*s)));
+                storeStageMem(full, true, std::make_shared<const CompiledStage>(*cloneStage(*s)));
                 if (hitPath != nullptr) *hitPath = full;
                 return s;
             }
@@ -1393,7 +1398,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     }
     if (chosen != nullptr && !cached.empty()) {
         stageCacheSave(cached, *chosen);
-        storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
+        storeStageMem(cached, false, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
     }
     return chosen;
 }

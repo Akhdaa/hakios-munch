@@ -796,15 +796,14 @@ TEST(compiler_matches_the_stage_fixtures) {
         CHECK_EQ(s->stage.k.numUbos, 0u);
         CHECK_EQ(s->stage.k.numTextureSlots, 0u);
     }
-    // the varyings' names: the VS side carries the mangled name the front end recorded, VAR0 first; the FS side is
-    // left empty because air_shader_info only has air.arg_name ("color") for it, which cannot match the VS's string
-    // (src/compiler.cpp says so; air-vs-fs.md's varying-names gap)
-    if (colorVs != nullptr) {
-        CHECK_EQ(colorVs->varyingNames.size(), size_t(1));
-        if (!colorVs->varyingNames.empty()) CHECK(colorVs->varyingNames[0] == "generated(5colorDv4_f)");
+    // the varyings' names: both VS and FS carry the mangled name the front end recorded, VAR0 first,
+    // so linkVaryingNames() can match fragment inputs to vertex outputs by name
+    for (const auto& shader : {colorVs, colorFs}) {
+        if (!shader) continue;
+        CHECK_EQ(shader->varyingNames.size(), size_t(1));
+        if (!shader->varyingNames.empty()) CHECK(shader->varyingNames[0] == "generated(5colorDv4_f)");
     }
     if (flatVs != nullptr) CHECK(flatVs->varyingNames.empty());
-    if (colorFs != nullptr) CHECK(colorFs->varyingNames.empty());
     if (flatFs != nullptr) CHECK(flatFs->varyingNames.empty());
 }
 

@@ -37,7 +37,7 @@ cd "$B"
 # the patches of a build of the compiler; ir3-dump.patch is not one of them (it is the host's fixture writer,
 # applied by tools/kernels.mk to a copy of ir3_cmdline.c)
 PATCHES=(air-frontend.patch air-ir3.patch freedreno-darwin.patch darwin-sdk.patch ir3-round-default.patch
-	ir3-shift-split.patch ir3-ssbo-subdword.patch)
+	ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-ra-self-loop.patch nir-scan-uses.patch)
 STAMP=$(cd "$HERE/mesa" && cat "${PATCHES[@]}" | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.darwin-patches 2>/dev/null)" != "$STAMP" ]; then
 	[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz

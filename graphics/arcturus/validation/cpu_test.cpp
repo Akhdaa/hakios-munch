@@ -841,7 +841,7 @@ TEST(processor_takes_short_ways_to_the_same_bytes) {
                     else b.srcRgb = rng() % 15, b.dstRgb = rng() % 15, b.srcAlpha = rng() % 15, b.dstAlpha = rng() % 15, b.rgbOp = rng() % 5, b.alphaOp = rng() % 5;
                 }
                 if (rng() % 4 == 0) b.writeMask = rng() % 16;
-                if (depth) s.draw.depth = DepthState{rng() % 8, rng() % 2 != 0};
+                if (depth) s.draw.depth = DepthState{static_cast<uint32_t>(rng() % 8), rng() % 2 != 0};
                 s.image = nullptr;
                 // a layer on whole pixels or between them, one colour or four; or a triangle anywhere, its corners near and far
                 const bool layer = rng() % 4 != 0, steady = rng() % 2 != 0 && !picture;

@@ -1851,7 +1851,8 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG,
+   AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1871,6 +1872,9 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.thread_index_in_threadgroup", AIR_SV_THREAD_INDEX_TG },
    { "air.threads_per_grid", AIR_SV_THREADS_PER_GRID },
    { "air.thread_index_in_simdgroup", AIR_SV_SIMD_LANE },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
+   { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
    /* [[thread_execution_width]]: Metal's older name for the same number, the
@@ -1942,6 +1946,23 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREADS_PER_GRID:
       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
+   case AIR_SV_QUAD_LANE:
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+         return NULL;
+      return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   case AIR_SV_QUAD_INDEX: {
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+         return NULL;
+      nir_def *simd = load_sysval(c, AIR_SV_SIMD_INDEX), *width = load_sysval(c, AIR_SV_SIMD_WIDTH);
+      nir_def *lane = load_sysval(c, AIR_SV_SIMD_LANE);
+      return nir_iadd(&c->b, nir_imul(&c->b, simd, nir_ushr_imm(&c->b, width, 2)), nir_ushr_imm(&c->b, lane, 2));
+   }
+   case AIR_SV_QUADS_PER_TG: {
+      nir_def *size = nir_load_workgroup_size(&c->b);
+      nir_def *count = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1)),
+                                nir_channel(&c->b, size, 2));
+      return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, count, 3), 2);
+   }
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
    /* ir3 has this one and computes it rather than reading a register:
@@ -3771,29 +3792,35 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* An output whose type is not a number has no varying here, and until this
-    * was checked it got one anyway: an `air.clip_distance` output arrives as
-    * an ARRAY of float, and air_type_scalar has no answer for an array, so the
-    * varying was declared with whatever air_nir_bit_size made of that. NIR's
-    * own form is an output of several slots, which this frontend does not
-    * build, so it is refused by name instead.
-    *
-    * The length is in the message because it decides how much work closing
-    * this is, and the measured length is not the one the general case
-    * suggests: over all 86 of Resident Evil 4's modules that stop here --
-    * every one a vertex shader -- the member is `[1 x float]`, an array of
-    * exactly ONE, and Metal's own `air.arg_type_name` on the node says
-    * `float`. So there is no module in reach that declares two clip planes,
-    * and the shape that is actually in the way is an array of one, which is a
-    * scalar wearing a bracket. Closing that is two things and not one: this
-    * declaration would take the element type, and emit_return would have to
-    * store elems[0] of a one-element aggregate instead of skipping a field
-    * that is not an AIR_VAL_SSA -- which is what silently drops the plane
-    * today. It is left refused rather than half built, because a clip distance
-    * that is written to nothing is a shader that draws without the clipping it
-    * asked for, and nothing in this tree can check a vertex clip distance
-    * numerically.
-    */
+   /* AIR returns clip distances as a float array, or as a lone float for one plane.
+    * NIR's compact array packs four scalar distances per output slot (xiongnemo/hakios-alioth27 db5a65d). */
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      uint64_t count = 0;
+      if (c->nir->info.stage != MESA_SHADER_VERTEX || c->nir->info.clip_distance_array_size ||
+          (t->kind != AIR_TYPE_FLOAT &&
+           (t->kind != AIR_TYPE_ARRAY || !t->elem || t->elem->kind != AIR_TYPE_FLOAT ||
+            t->count < 1 || t->count > 8)))
+         return air_error(c, "interface: expected one vertex clip distance, a float or an array of 1 to 8");
+      unsigned n = t->kind == AIR_TYPE_FLOAT ? 1 : (unsigned)t->count;
+      if (md_key(node, "air.clip_distance_array_size") >= 0 &&
+          (!md_key_int(node, "air.clip_distance_array_size", &count) || count != n))
+         return air_error(c, "interface: clip distance metadata disagrees with the result array");
+
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
+                                              glsl_array_type(glsl_float_type(), n, 0),
+                                              name ? name : "clip_distance");
+      var->data.location = location;
+      var->data.compact = true;
+      var->data.driver_location = c->nir->num_outputs;
+      c->nir->num_outputs += DIV_ROUND_UP(n, 4);
+      c->nir->info.clip_distance_array_size = n;
+      c->nir->info.outputs_written |= VARYING_BIT_CLIP_DIST0 | (n > 4 ? VARYING_BIT_CLIP_DIST1 : 0);
+      c->outputs[field].location = location;
+      c->outputs[field].var = var;
+      return true;
+   }
+
+   /* Other aggregate outputs still have no varying representation here. */
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -5524,6 +5551,30 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         nir_variable *var = c->outputs[i].var;
+         if (var->data.compact && var->data.location == VARYING_SLOT_CLIP_DIST0) {
+            const struct air_val *arr = v->elems[i];
+            unsigned n = glsl_get_length(var->type);
+            bool lone = n == 1 && arr && arr->kind == AIR_VAL_SSA;
+            bool unset = !arr || arr->kind == AIR_VAL_NONE ||
+                         (!lone && arr->kind == AIR_VAL_SSA && arr->def->parent_instr->type == nir_instr_type_undef);
+            if (!lone && !unset && (arr->kind != AIR_VAL_AGG || arr->num_elems != n))
+               return air_error(c, "interface: missing clip distance array");
+            nir_deref_instr *base = nir_build_deref_var(&c->b, var);
+            for (unsigned j = 0; j < n; j++) {
+               const struct air_val *plane = unset ? NULL : lone ? arr : arr->elems[j];
+               nir_def *d;
+               if (!plane || plane->kind == AIR_VAL_NONE ||
+                   (plane->kind == AIR_VAL_SSA && plane->def->parent_instr->type == nir_instr_type_undef))
+                  d = nir_imm_float(&c->b, 1.0f);
+               else if (plane->kind == AIR_VAL_SSA && plane->def->num_components == 1 && plane->def->bit_size == 32)
+                  d = plane->def;
+               else
+                  return air_error(c, "interface: clip distance %u is not a float", j);
+               nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, base, j), d, 1);
+            }
+            continue;
+         }
          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
           * function of VFX's custom_mesh_vert for a mesh with no positions
           * (has_vertex_position false) -- the 11 696 bytes it hands the driver

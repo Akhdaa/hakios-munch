@@ -83,6 +83,60 @@ hm_print_power(void)
 	hm_print("fps: ... power: battery %d%%, %d mV, %d mA out of it, charger %d, charging %d\n", v[0], v[1], v[2], v[3], v[4]);
 }
 
+static Method
+hm_fp32_query(Class parent, SEL query)
+{
+	Method m = class_getInstanceMethod(parent, query);
+	char type[8] = "";
+
+	if (m == NULL || method_getNumberOfArguments(m) != 2) {
+		return NULL;
+	}
+	method_getReturnType(m, type, sizeof(type));
+	return strcmp(type, @encode(BOOL)) == 0 ? m : NULL;
+}
+
+static bool hm_fp32_pair_ready;
+
+static BOOL
+hm_fp32_pair(id device, SEL query)
+{
+	if (__atomic_load_n(&hm_fp32_pair_ready, __ATOMIC_ACQUIRE)) {
+		return YES;
+	}
+	struct objc_super super_info = { device, class_getSuperclass([ArcturusDevice class]) };
+	return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super_info, query);
+}
+
+static void
+hm_install_fp32_filtering(uint64_t chip, const char *proc)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char val[64] = "";
+
+		if ((chip >> 16) != 0x0605ull) {
+			return;
+		}
+		if (hm_boot_arg_value("metal_fp32_native=", val, sizeof(val)) && strcmp(val, "0") == 0) {
+			return;
+		}
+		Class cls = [ArcturusDevice class], parent = class_getSuperclass(cls);
+		SEL sel = @selector(supports32BitFloatFiltering);
+		SEL fmt = sel_getUid("isFloat32FilteringSupported");
+		Method a = hm_fp32_query(parent, sel), b = hm_fp32_query(parent, fmt);
+		if (a == NULL || b == NULL || class_getInstanceMethod(cls, sel) != a || class_getInstanceMethod(cls, fmt) != b) {
+			hm_print("fp32-native: incompatible capability methods for %s\n", proc ? proc : "?");
+			return;
+		}
+		bool device = class_addMethod(cls, sel, (IMP)hm_fp32_pair, method_getTypeEncoding(a));
+		bool format = device && class_addMethod(cls, fmt, (IMP)hm_fp32_pair, method_getTypeEncoding(b));
+		__atomic_store_n(&hm_fp32_pair_ready, device && format, __ATOMIC_RELEASE);
+		hm_print("fp32-native: %s device=%d format=%d\n", proc ? proc : "?", device, format);
+	});
+}
+
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
  * declares it again for a process that loaded the bundle by hand before asking Metal anything. */
 static void
@@ -216,6 +270,7 @@ HM_REFUSES_OUT_LOUD
 		if (wave != 0) {
 			arcturus_engine_set_fs_waves(wave);
 		}
+		hm_install_fp32_filtering(chip, proc);
 	}
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var.

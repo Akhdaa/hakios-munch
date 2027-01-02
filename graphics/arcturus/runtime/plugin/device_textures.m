@@ -245,7 +245,7 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 
 			if (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) {
 				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
-			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
+			} else if ([descriptor textureType] == MTLTextureTypeCubeArray ||
 				   [descriptor textureType] == MTLTextureType1DArray) {
 				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */
 				usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
