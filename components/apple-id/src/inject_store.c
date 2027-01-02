@@ -6677,10 +6677,72 @@ new_type_with_identifier(id self, SEL cmd, id identifier)
 
 static id (*old_local_itunes_account)(id, SEL);
 
+/*
+ * Break the ams_localiTunesAccount <-> _ams_localiTunesAccountForAccountMediaType:updateStorefront:
+ * recursion on persistent volumes that overflowed appstored thread stacks (printlndarling/hakios-thyme 290af6c6).
+ */
+static __thread int inside_original_local_account;
+
+static id
+local_account_direct(id store)
+{
+	id all, first = NULL;
+	long n;
+
+	if (store == NULL) {
+		return NULL;
+	}
+	all = ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("accounts"));
+	n = all != NULL ? ((long (*)(id, SEL))objc_msgSend)(all, sel_registerName("count")) : -1;
+	for (long i = 0; i < n; i++) {
+		id account = ((id (*)(id, SEL, long))objc_msgSend)(all, sel_registerName("objectAtIndex:"), i);
+		id type = account != NULL ? ((id (*)(id, SEL))objc_msgSend)(account,
+		    sel_registerName("accountType")) : NULL;
+		id ident = type != NULL ? ((id (*)(id, SEL))objc_msgSend)(type, sel_registerName("identifier"))
+		    : NULL;
+
+		if (i == 0) {
+			first = account;
+		}
+		if (ident != NULL && ((BOOL (*)(id, SEL, id))objc_msgSend)(ident,
+		    sel_registerName("isEqual:"), (id)CFSTR("com.apple.account.iTunesStore"))) {
+			return account;
+		}
+	}
+	return n == 1 ? first : NULL;
+}
+
+static id
+original_local_account(id store)
+{
+	id account;
+
+	if (inside_original_local_account) {
+		account = local_account_direct(store);
+		if (account != NULL) {
+			static bool said;
+
+			if (!said) {
+				said = true;
+				say("darwin: store: the original ams_localiTunesAccount came back round; answering "
+				    "from the account list instead\n");
+			}
+		}
+		return account;
+	}
+	inside_original_local_account = 1;
+	account = old_local_itunes_account != NULL ? old_local_itunes_account(store,
+	    sel_registerName("ams_localiTunesAccount"))
+	    : ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("ams_localiTunesAccount"));
+	inside_original_local_account = 0;
+	return account;
+}
+
 static id
 new_local_itunes_account(id self, SEL cmd)
 {
-	id account = old_local_itunes_account != NULL ? old_local_itunes_account(self, cmd) : NULL;
+	(void)cmd;
+	id account = original_local_account(self);
 	const char *fake;
 
 	if (account != NULL) {
@@ -6783,10 +6845,8 @@ put_storefront_on(id store, id account)
 static id
 local_account_of(id store, const char *who)
 {
-	/* the original, not our own answer: this wants the account, whatever the door now hands out */
-	id account = old_local_itunes_account != NULL ? old_local_itunes_account(store,
-	    sel_registerName("ams_localiTunesAccount"))
-	    : ((id (*)(id, SEL))objc_msgSend)(store, sel_registerName("ams_localiTunesAccount"));
+	/* the original, not our own answer: guarded against re-entering our media-type hook on this thread */
+	id account = original_local_account(store);
 	static int told;
 
 	{

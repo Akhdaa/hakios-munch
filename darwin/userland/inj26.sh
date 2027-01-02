@@ -83,6 +83,10 @@ $DYN -dynamiclib -install_name /darwin/lib/libdarwin-tweaks.dylib -framework Cor
 $DYN -dynamiclib -install_name /var/jb/usr/lib/TweakInject/darwin-tweaktest.dylib -lobjc -o "$O/darwin-tweaktest.dylib" "$RN/../components/tweaks/tweak_test.c"
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-console.dylib -o "$O/libdarwin-console.dylib" "$RN/userland/console_log.c"
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-poster.dylib -framework CoreFoundation -lobjc -o "$O/libdarwin-poster.dylib" "$RN/../components/wallpaper/inject_poster.c"
+# launch screen snapshots as JPEG/PNG, not ATX (components/wallpaper/inject_xbsnap.c)
+$DYN -dynamiclib -install_name /darwin/lib/libdarwin-xbsnap.dylib -framework CoreFoundation -lobjc -o "$O/libdarwin-xbsnap.dylib" "$RN/../components/wallpaper/inject_xbsnap.c"
+# Weather icons in Home Screen Customize sheet (components/wallpaper/sb_style_weather_fix.m)
+$DYN -fobjc-arc -dynamiclib -install_name /darwin/lib/libdarwin-sbstyle.dylib -framework Foundation -framework UIKit -framework CoreGraphics -lobjc -o "$O/libdarwin-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
 # (WALLPAPER_PNG=FILE: that picture built into it, shown over the poster: inject_wallpaper.m's own_picture)
 $DYN -dynamiclib -install_name /darwin/lib/libdarwin-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc \
 	${WALLPAPER_PNG:+-Wl,-sectcreate,__DATA,__darwin_wall,"$WALLPAPER_PNG"} -o "$O/libdarwin-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"

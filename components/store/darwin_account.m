@@ -278,9 +278,9 @@ redeem_image(void)
 	UILabel *_title, *_subtitle;
 	UIView *_fields, *_line;
 	UITextField *_email, *_password, *_code;
-	UIButton *_forgot, *_continue;
+	UIButton *_help, *_continue;
 	UIActivityIndicatorView *_spin;
-	BOOL _asksCode, _busy;
+	BOOL _asksCode, _busy, _warned;
 	NSString *_keptEmail, *_keptPassword;
 }
 
@@ -332,9 +332,10 @@ redeem_image(void)
 	_password.secureTextEntry = YES;
 	_password.textContentType = UITextContentTypePassword;
 	_password.returnKeyType = UIReturnKeyGo;
-	_code = [self field:HTEXT(@"6 位验证码", @"Verification Code")];
+	_code = [self field:HTEXT(@"6 位验证码", @"6-Digit Verification Code")];
 	_code.keyboardType = UIKeyboardTypeNumberPad;
 	_code.textContentType = UITextContentTypeOneTimeCode;
+	[_code addTarget:self action:@selector(updateContinue) forControlEvents:UIControlEventEditingChanged];
 	_code.hidden = YES;
 	_line = [[UIView alloc] init];
 	_line.backgroundColor = rgb(0xDCDCE1);
@@ -342,11 +343,10 @@ redeem_image(void)
 		[_fields addSubview:v];
 	}
 
-	_forgot = [UIButton buttonWithType:UIButtonTypeSystem];
-	_forgot.titleLabel.font = [UIFont systemFontOfSize:17];
-	_forgot.tintColor = rgb(0x0088FE);
-	[_forgot setTitle:HTEXT(@"忘记密码？", @"Forgot Password?") forState:UIControlStateNormal];
-	[_forgot addTarget:self action:@selector(forgot) forControlEvents:UIControlEventTouchUpInside];
+	_help = [UIButton buttonWithType:UIButtonTypeSystem];
+	_help.titleLabel.font = [UIFont systemFontOfSize:17];
+	_help.tintColor = rgb(0x0088FE);
+	[_help addTarget:self action:@selector(signInHelp) forControlEvents:UIControlEventTouchUpInside];
 
 	_continue = [UIButton buttonWithType:UIButtonTypeCustom];
 	_continue.backgroundColor = rgb(0x0088FE);
@@ -360,7 +360,7 @@ redeem_image(void)
 	_spin.hidesWhenStopped = YES;
 	[_continue addSubview:_spin];
 
-	for (UIView *v in @[ _back, _ring, _title, _subtitle, _fields, _forgot, _continue ]) {
+	for (UIView *v in @[ _back, _ring, _title, _subtitle, _fields, _help, _continue ]) {
 		[_scroll addSubview:v];
 	}
 	[self showTexts];
@@ -373,12 +373,14 @@ redeem_image(void)
 	ps.lineSpacing = 1.25;
 	_title.text = _asksCode ? HTEXT(@"双重认证", @"Two-Factor Authentication") : HTEXT(@"登录 Apple 账户", @"Sign In to Apple Account");
 	_subtitle.attributedText = [[NSAttributedString alloc] initWithString:_asksCode
-	    ? HTEXT(@"请输入发送到你其他 Apple 设备的验证码。", @"Enter the verification code sent to your other Apple devices.")
+	    ? HTEXT(@"请输入其他 Apple 设备上显示的验证码。此处无法请求短信验证码。", @"Enter the code from another Apple device. This sign-in can’t request a text message.")
 	    : HTEXT(@"下载应用还需要再登录一次。只需登录这一次。", @"Downloads need one more sign-in. You only have to do this once.") attributes:@{ NSParagraphStyleAttributeName: ps }];
 	_email.hidden = _password.hidden = _asksCode;
 	_line.hidden = _asksCode;
 	_code.hidden = !_asksCode;
-	_forgot.hidden = _asksCode;
+	[_help setTitle:_asksCode ? HTEXT(@"没有收到验证码？", @"Didn’t Get a Code?") : HTEXT(@"忘记密码？", @"Forgot Password?")
+	    forState:UIControlStateNormal];
+	[self updateContinue];
 	[self.view setNeedsLayout];
 }
 
@@ -409,9 +411,9 @@ redeem_image(void)
 	_code.frame = CGRectMake(16, 0, w - 32, row);
 	_line.frame = CGRectMake(16, row - 0.25, w - 16, 0.5);
 	CGFloat below = CGRectGetMaxY(_fields.frame) - (334.8 + shift + 2 * row);
-	[_forgot sizeToFit];
-	_forgot.frame = CGRectMake(side, 470 + shift + below - _forgot.bounds.size.height / 2, _forgot.bounds.size.width,
-	    _forgot.bounds.size.height);
+	[_help sizeToFit];
+	_help.frame = CGRectMake(side, 470 + shift + below - _help.bounds.size.height / 2, _help.bounds.size.width,
+	    _help.bounds.size.height);
 	_continue.frame = CGRectMake(side, 504.6 + shift + below, w, 53);
 	_continue.layer.cornerRadius = 26.5;
 	_spin.center = CGPointMake(w - 30, 26.5);
@@ -428,17 +430,35 @@ redeem_image(void)
 {
 	if (_asksCode) {
 		_asksCode = NO;
+		_keptEmail = _keptPassword = nil;
 		_code.text = @"";
 		[self showTexts];
+		[_password becomeFirstResponder];
 		return;
 	}
 	[self.navigationController popViewControllerAnimated:YES];
 }
 
-- (void)forgot
+- (void)signInHelp
 {
-	[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://iforgot.apple.com"] options:@{}
-	    completionHandler:nil];
+	if (!_asksCode) {
+		[UIApplication.sharedApplication openURL:[NSURL URLWithString:@"https://iforgot.apple.com"] options:@{}
+		    completionHandler:nil];
+		return;
+	}
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:_help.currentTitle
+	    message:HTEXT(@"密码错误也可能出现此页面。请先检查密码，多次尝试可能导致账户被锁定。要退出下载账户，请在账户页选择“退出登录并清除数据”。",
+	        @"A wrong password can also bring up this screen. Repeated attempts may lock your account. "
+	         "To sign out of downloads, choose Sign Out and Clear Data on the account page.")
+	    preferredStyle:UIAlertControllerStyleAlert];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"检查密码", @"Check Password") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		[self goBack];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"管理下载账户", @"Manage Download Account") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		[self.navigationController popToRootViewControllerAnimated:YES];
+	}]];
+	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+	[self presentViewController:ac animated:YES completion:nil];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)f
@@ -451,11 +471,34 @@ redeem_image(void)
 	return NO;
 }
 
+/* The number pad also accepts pasted text. Keep leading zeroes. */
+- (NSString *)verificationCode
+{
+	NSString *code = [_code.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+
+	if (code.length != 6) {
+		return nil;
+	}
+	for (NSUInteger i = 0; i < code.length; i++) {
+		unichar c = [code characterAtIndex:i];
+		if (c < '0' || c > '9') {
+			return nil;
+		}
+	}
+	return code;
+}
+
+- (void)updateContinue
+{
+	_continue.enabled = !_busy && (!_asksCode || [self verificationCode] != nil);
+	_continue.alpha = _busy ? 0.75 : (_continue.enabled ? 1 : 0.5);
+}
+
 - (void)setBusy:(BOOL)busy
 {
 	_busy = busy;
-	_continue.enabled = !busy;
-	_continue.alpha = busy ? 0.75 : 1;
+	_help.enabled = _code.enabled = !busy;
+	[self updateContinue];
 	if (busy) {
 		[_spin startAnimating];
 	} else {
@@ -463,11 +506,56 @@ redeem_image(void)
 	}
 }
 
+/*
+ * Apple answers a wrong password as it answers one that needs a code, so repeated wrong tries can lock
+ * the account. Track failed try timestamps for an hour and warn after TRIES_MOST (melvincarroz/ios-hyper 0af024ea).
+ */
+#define TRIES_KEY    @"HakiosSignInTries"
+#define TRIES_MOST   3
+#define TRIES_FOR_S  3600.0
+
+static NSArray<NSNumber *> *
+recent_tries(void)
+{
+	NSMutableArray<NSNumber *> *kept = [NSMutableArray array];
+	double now = NSDate.date.timeIntervalSince1970;
+
+	for (id t in [NSUserDefaults.standardUserDefaults arrayForKey:TRIES_KEY]) {
+		if ([t isKindOfClass:NSNumber.class] && [t doubleValue] <= now && now - [t doubleValue] < TRIES_FOR_S) {
+			[kept addObject:t];
+		}
+	}
+	return kept;
+}
+
+static void
+note_try(BOOL signed_in)
+{
+	NSArray *tries = signed_in ? nil : [recent_tries() arrayByAddingObject:@(NSDate.date.timeIntervalSince1970)];
+
+	[NSUserDefaults.standardUserDefaults setObject:tries forKey:TRIES_KEY];
+}
+
 - (void)go
 {
+	if (!_busy && !_warned && recent_tries().count >= TRIES_MOST + (_asksCode ? 1 : 0)) {
+		UIAlertController *a = [UIAlertController alertControllerWithTitle:HTEXT(@"请稍后再试", @"Better to Wait")
+		    message:HTEXT(@"多次登录均未成功。继续尝试可能会导致 Apple 锁定你的账户。请先在 account.apple.com 确认密码，一小时后再试。",
+		    @"Several sign-ins did not work. More tries can make Apple lock your account. Check your password at account.apple.com first, and try again in an hour.")
+		    preferredStyle:UIAlertControllerStyleAlert];
+
+		[a addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+		[a addAction:[UIAlertAction actionWithTitle:HTEXT(@"仍要继续", @"Try Anyway") style:UIAlertActionStyleDestructive
+		    handler:^(UIAlertAction *x) {
+			self->_warned = YES;
+			[self go];
+		}]];
+		[self presentViewController:a animated:YES completion:nil];
+		return;
+	}
 	NSString *email = _asksCode ? _keptEmail : [_email.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
 	NSString *password = _asksCode ? _keptPassword : _password.text;
-	NSString *code = _asksCode ? [_code.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] : @"";
+	NSString *code = _asksCode ? [self verificationCode] : @"";
 
 	if (_busy) {
 		return;
@@ -480,7 +568,7 @@ redeem_image(void)
 		[_password becomeFirstResponder];
 		return;
 	}
-	if (_asksCode && code.length == 0) {
+	if (code == nil) {
 		[_code becomeFirstResponder];
 		return;
 	}
@@ -504,8 +592,11 @@ redeem_image(void)
 
 - (void)finished:(NSString *)answer email:(NSString *)email password:(NSString *)password
 {
+	_code.text = @"";
 	[self setBusy:NO];
+	_warned = NO;
 	if ([answer hasPrefix:@"done"]) {
+		note_try(YES);
 		hakios_say(@"account: signed in");
 		_keptEmail = _keptPassword = nil;
 		account_refresh();
@@ -518,12 +609,14 @@ redeem_image(void)
 		}
 		hakios_alert(HTEXT(@"已登录", @"Signed In"), HTEXT(@"现在可以下载应用了。", @"You can download apps now."));
 	} else if ([answer hasPrefix:@"need2fa"]) {
+		note_try(NO);
 		_keptEmail = email;
 		_keptPassword = password;
 		_asksCode = YES;
 		[self showTexts];
 		[_code becomeFirstResponder];
 	} else {
+		note_try(NO);
 		NSString *why = answer.length > 6 ? [answer substringFromIndex:6] : HTEXT(@"安装服务未响应，请稍后重试。", @"The installer gave no answer. Try again later.");
 
 		hakios_say(@"account: sign-in failed");
@@ -1166,24 +1259,26 @@ list_rows(void)
 
 	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
 	[ac addAction:[UIAlertAction actionWithTitle:HTEXT(@"退出并清除", @"Sign Out and Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-		__block NSString *err = nil;
-		__weak HKProfileController *me = self;
+		__block NSString *err = HTEXT(@"安装服务未确认退出登录。", @"The installer didn’t confirm sign-out.");
 		hakios_installer_talk(@"LOGOUT", ^(NSString *line) {
-			if ([line hasPrefix:@"error "]) {
+			if ([line isEqualToString:@"done logged_out"]) {
+				err = nil;
+			} else if ([line hasPrefix:@"error "]) {
 				err = [line substringFromIndex:6];
 			}
 		}, ^(NSString *unreachable) {
+			if (unreachable != nil || err != nil) {
+				hakios_alert(HTEXT(@"清理提示", @"Couldn’t Clear Everything"), unreachable ?: err);
+				return;
+			}
 			acct_name = nil;
 			acct_email = nil;
 			acct_known = YES;
 			[NSUserDefaults.standardUserDefaults removeObjectForKey:@"HakiosAccountEmail"];
 			[NSUserDefaults.standardUserDefaults removeObjectForKey:@"HakiosAccountName"];
 			[NSNotificationCenter.defaultCenter postNotificationName:AccountChanged object:nil];
-			if (unreachable != nil || err != nil) {
-				hakios_alert(HTEXT(@"清理提示", @"Couldn’t Clear Everything"), unreachable ?: err);
-			} else {
-				[me openSignIn];
-			}
+			hakios_alert(HTEXT(@"已退出下载账户", @"Signed Out of Downloads"),
+			    HTEXT(@"需要下载应用时可重新登录。", @"You can sign in again the next time you download an app."));
 		});
 	}]];
 	[self presentViewController:ac animated:YES completion:nil];

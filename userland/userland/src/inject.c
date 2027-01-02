@@ -1310,6 +1310,46 @@ send_wake(int notification)
 static dispatch_source_t motion_timer;
 static bool motion_fast;
 
+/*
+ * Respect Settings > Accessibility > Touch > Tap to Wake (SBSupportTapToWake) and
+ * Settings > Display & Brightness > Raise to Wake (SBSupportLiftToWake); on unless switched off
+ * (melvincarroz/ios-hyper c7bb158b, f2f6a447).
+ */
+static bool
+wake_switch(CFStringRef key, const char *what, int *last)
+{
+	CFTypeRef v;
+	int on;
+
+	CFPreferencesSynchronize(CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	v = CFPreferencesCopyValue(key, CFSTR("com.apple.springboard"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	on = v == NULL || CFGetTypeID(v) != CFBooleanGetTypeID() || CFBooleanGetValue((CFBooleanRef)v);
+	if (on != *last) {
+		say("darwin: input: %s is %s (%s)\n", what, on ? "on" : "off", v != NULL ? "Settings" : "never set");
+		*last = on;
+	}
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	return on;
+}
+
+static bool
+tap_to_wake(void)
+{
+	static int last = -1;
+
+	return wake_switch(CFSTR("SBSupportTapToWake"), "tap to wake", &last);
+}
+
+static bool
+raise_to_wake(void)
+{
+	static int last = -1;
+
+	return wake_switch(CFSTR("SBSupportLiftToWake"), "raise to wake", &last);
+}
+
 static void
 motion_wake(const struct darwin_motion_ring *r)
 {
@@ -1319,7 +1359,7 @@ motion_wake(const struct darwin_motion_ring *r)
 		bool first = motion.pickup_seen == 0 && motion.ticks < 5;
 
 		motion.pickup_seen = count;
-		if (!first && motion.current != 6) {
+		if (!first && motion.current != 6 && raise_to_wake()) {
 			/* (not face down: a lift, not the phone turned over on the table) */
 			motion.woke = 1;
 			motion.flat_ticks = 0;
@@ -2119,11 +2159,13 @@ input_thread(__unused void *arg)
 				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
 				 * press it for the finger, and keep the rest of this touch to ourselves.
 				 */
-				struct darwin_touch press = { .time = t.time, .type = DARWIN_BUTTON_DOWN, .finger = DARWIN_BUTTON_LOCK };
+				if (tap_to_wake()) {
+					struct darwin_touch press = { .time = t.time, .type = DARWIN_BUTTON_DOWN, .finger = DARWIN_BUTTON_LOCK };
 
-				send_button(buttons, &press);
-				press.type = DARWIN_BUTTON_UP;
-				send_button(buttons, &press);
+					send_button(buttons, &press);
+					press.type = DARWIN_BUTTON_UP;
+					send_button(buttons, &press);
+				}
 				waking |= 1u << (t.finger & 31);
 			} else if (waking & (1u << (t.finger & 31))) {
 				if (t.type == DARWIN_TOUCH_UP) {

@@ -520,6 +520,9 @@ done
 echo "/darwin/lib/libdarwin-poster.dylib PosterBoard MercuryPosterExtension AegirPoster CollectionsPoster EmojiPosterExtension GradientPosterExtension ClockPosterExtension PhotosPosterProvider" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/darwin/lib/libdarwin-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
+# Launch screen snapshots as JPEG/PNG in splashboardd, and Weather icons in Home Screen Customize sheet (melvincarroz/ios-hyper b4ec3d11)
+echo "/darwin/lib/libdarwin-sbstyle.dylib SpringBoard" >> $T/etc/inject.conf
+echo "/darwin/lib/libdarwin-xbsnap.dylib splashboardd" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.darwin.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/darwin/lib/libdarwin-bluetool.dylib BlueTool" >> $T/etc/inject.conf

@@ -1037,7 +1037,7 @@ scenario_fault_is_final(void)
 		device_relinquish_streams(device_made, both, NULL);
 	}
 	CFRelease(both);
-	CHECK(stream_start(stream_back) != 0, "a start after the fault fails");
+	CHECK(stream_start(stream_back) == 0, "a graph start after the fault stays idle");
 	usleep(20000);
 	CHECK(kernel.tries == 1 && kernel.reads == reads, "no worker made again after the fault: the camera opened %u times, "
 	    "read %u times more", kernel.tries, kernel.reads - reads);

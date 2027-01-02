@@ -1457,7 +1457,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < 15) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -1473,7 +1473,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		if (af->steady < 4 && !af->now) {
 			return;
 		}
 		af->now = false;
@@ -1500,7 +1500,7 @@ af_frame(int device, struct af *af, const struct darwin_camera_frame *f, const u
 		int next = (int)af->at + af->way * AF_STEP;
 		bool end = next < AF_NEAR || next > AF_FAR;
 
-		if (sharpness > af->best_sharpness * 1.02f) {
+		if (sharpness > af->best_sharpness * 1.015f) {
 			af->best = af->at;
 			af->best_sharpness = sharpness;
 			af->worse = 0;
