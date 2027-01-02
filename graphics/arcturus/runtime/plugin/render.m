@@ -876,6 +876,14 @@
 		arcturus_engine_cb_refuse(cb, "an indexed draw from a buffer that is not this device's");
 		return;
 	}
+	/* Validate before a deferred recorder can consume the load action. A rejected first draw still
+	 * owes the clear at -endEncoding, and a later valid draw can spend it as usual. */
+	if (arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0 ||
+	    arcturus_engine_program_check_offsets(program, 1, _fsBufPtr, _fsOffsets, _fsHighest) != 0) {
+		hm_print("refused: a draw of %s: %s\n", arcturus_engine_program_name(program), arcturus_engine_error());
+		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
+		return;
+	}
 	/* a word this encoder has not counted into yet starts from zero: Metal's result is the pass's count */
 	if (_pass.visibility_mode != 0) {
 		if (_visibilityCounted == nil) _visibilityCounted = [[NSMutableIndexSet alloc] init];

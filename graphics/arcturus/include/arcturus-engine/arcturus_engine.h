@@ -412,6 +412,10 @@ const char *arcturus_engine_program_name(arcturus_engine_program *program);   /*
 unsigned arcturus_engine_program_resource_count(arcturus_engine_program *program, unsigned stage);
 int arcturus_engine_program_resource(arcturus_engine_program *program, unsigned stage, unsigned i,
     unsigned *kind, unsigned *index, unsigned *size_bytes);
+/* Validate device-buffer vector offset alignment for STAGE (0 = vertex, 1 = fragment) before deferred submission
+ * consumes Clear load actions. Returns 0 if valid, -1 with arcturus_engine_error() if misaligned. */
+int arcturus_engine_program_check_offsets(arcturus_engine_program *program, unsigned stage,
+    arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count);
 
 /* the program's vertex descriptor (MTLRenderPipelineDescriptor.vertexDescriptor), Metal's numbers: [[attribute(INDEX)]]
  * is FORMAT (MTLVertexFormat; Float..Float4, Half2, Half4, UChar4Normalized served) at OFFSET bytes into each vertex of

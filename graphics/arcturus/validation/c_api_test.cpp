@@ -1109,3 +1109,42 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
     CHECK_EQ(arcturus_engine_device_allocated_bytes(d), before);
     arcturus_engine_close(d);
 }
+
+// Deferred recording spends Clear load actions on the caller thread before the worker thread sees a refused draw.
+// With skip_refused active, a refused first draw (missing required texture) must still execute its pass Clear
+// before subsequent Load draws run (metal.refused.skip).
+TEST(c_api_deferred_refused_first_draw_preserves_clear) {
+    if (!arcturus_engine_has_compiler()) return;
+    std::vector<uint8_t> vsBc = readFile("out/host/kernels/tri_color_vs.bc");
+    std::vector<uint8_t> fsBc = readFile("out/host/kernels/tri_ctex_fs.bc");
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_program* p = arcturus_engine_program_new_bitcode(vsBc.data(), vsBc.size(), fsBc.data(), fsBc.size(), 70);
+    CHECK(d && p);
+    if (!d || !p) return;
+    arcturus_engine_texture* rt = arcturus_engine_texture_new(d, 2, 70, 32, 32, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    arcturus_engine_texture* tex = arcturus_engine_texture_new(d, 2, 70, 4, 4, 1);
+    arcturus_engine_queue* q = arcturus_engine_queue_new(d);
+    arcturus_engine_queue_set_deferred(q, 1);
+    arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
+    arcturus_engine_cb_skip_refused(cb, 1);
+    struct arcturus_engine_render_pass pass = {rt, 2, 1, {0.25, 0.5, 0.75, 1.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
+    // First draw: unsupported primitive (refused on deferred thread), carries MTLLoadActionClear.
+    CHECK_EQ(arcturus_engine_cb_draw2(cb, p, &pass, nullptr, nullptr, 99, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0, &tex, 1, nullptr, 0), 0);
+    // Caller spent Clear; second draw uses MTLLoadActionLoad with a valid triangle primitive.
+    pass.load_action = 1;
+    CHECK_EQ(arcturus_engine_cb_draw2(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0, &tex, 1, nullptr, 0), 0);
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+    CHECK(arcturus_engine_cb_skipped(cb, nullptr) >= 1u);
+    unsigned passes = 0, draws = 0, clears = 0;
+    arcturus_engine_cb_counts(cb, &passes, &draws, nullptr, nullptr, &clears);
+    CHECK_EQ(clears, 1u);
+    CHECK_EQ(draws, 1u);
+    arcturus_engine_cb_free(cb);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_texture_free(tex);
+    arcturus_engine_texture_free(rt);
+    arcturus_engine_program_free(p);
+    arcturus_engine_close(d);
+}

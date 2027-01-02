@@ -1707,6 +1707,32 @@ unsigned arcturus_engine_program_resource_count(arcturus_engine_program* p, unsi
     return s != nullptr ? unsigned(s->resources.size()) : 0;
 }
 
+static unsigned deviceVectorAlignment(const std::string& type) {
+    if (type == "float4" || type == "float3" || type == "uint4" || type == "uint3" || type == "int4" || type == "int3") return 16;
+    if (type == "float2" || type == "uint2" || type == "int2" || type == "half4" || type == "half3" ||
+        type == "ushort4" || type == "ushort3" || type == "short4" || type == "short3") return 8;
+    return 1;
+}
+
+int arcturus_engine_program_check_offsets(arcturus_engine_program* p, unsigned stage, arcturus_engine_buffer* const* buffers,
+                                          const uint64_t* offsets, unsigned count) {
+    if (!offsets || !buffers) return 0;
+    const CompiledStage* s = stageOf(p, stage);
+    if (!s || !s->stage.k.numSsbos) return 0;
+    for (const auto& r : s->resources) {
+        if (r.kind != Resource::kDeviceBuffer || r.argbufSet != ~0u || r.index >= count || !buffers[r.index]) continue;
+        const uint64_t offset = offsets[r.index];
+        if ((offset & 15) == 0) continue;
+        const unsigned alignment = deviceVectorAlignment(r.typeName);
+        if (offset % alignment != 0) {
+            failed(s->name + ": device " + r.typeName + " buffer " + std::to_string(r.index) + " offset " +
+                   std::to_string(offset) + " requires " + std::to_string(alignment) + "-byte alignment");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int arcturus_engine_program_resource(arcturus_engine_program* p, unsigned stage, unsigned i, unsigned* kind, unsigned* index, unsigned* sizeBytes) {
     const CompiledStage* s = stageOf(p, stage);
     if (s == nullptr || i >= s->resources.size()) return -1;
@@ -2049,6 +2075,32 @@ struct DrawCopy {
     const uint64_t* vso() const { return ptrOf(vsOffsets, vsOffsetsGiven); }
     const uint64_t* fso() const { return ptrOf(fsOffsets, fsOffsetsGiven); }
 };
+
+bool passHasClear(const struct arcturus_engine_render_pass* pass) {
+    if (pass == nullptr) return false;
+    if ((pass->color0 != nullptr && pass->load_action == 2) ||
+        (pass->depth != nullptr && pass->depth_load_action == 2) ||
+        (pass->stencil != nullptr && pass->stencil_load_action == 2)) {
+        return true;
+    }
+    for (int i = 0; i < 7; i++) {
+        if (pass->more[i].texture != nullptr && pass->more[i].load_action == 2) return true;
+    }
+    return false;
+}
+
+// Deferred recording has already spent the caller's Clear load actions. When a deferred draw is refused
+// and skipRefused keeps the command buffer alive (error() remains empty), still emit the pass's pending
+// Clear so skipped first draws never leave attachments uninitialized (metal.refused.skip).
+void refusedDrawThere(arcturus_engine_cb* cb, const struct arcturus_engine_render_pass* pass, int r) {
+    if (r == 0) return;
+    refusedThere(cb, r);
+    if (cb->cb->error().empty() && passHasClear(pass)) {
+        if (cb->cb->clear(passOf(pass))) {
+            keepPassAlive(cb, pass);
+        }
+    }
+}
 }  // namespace
 
 int arcturus_engine_cb_draw2(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct arcturus_engine_render_pass* pass,
@@ -2061,7 +2113,7 @@ int arcturus_engine_cb_draw2(arcturus_engine_cb* cb, arcturus_engine_program* p,
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, arcturus_engine_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
+            refusedDrawThere(cb, c->pass.get(), arcturus_engine_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount,
                                                    c->fsSamplers.get(), fsSamplerCount));
         });
@@ -2081,7 +2133,7 @@ int arcturus_engine_cb_draw3(arcturus_engine_cb* cb, arcturus_engine_program* p,
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, arcturus_engine_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
+            refusedDrawThere(cb, c->pass.get(), arcturus_engine_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    baseInstance, c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(),
                                                    fsTextureCount, c->fsSamplers.get(), fsSamplerCount));
         });
@@ -2109,7 +2161,7 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         c->index = *indexBuffer;
         cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, arcturus_engine_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
+            refusedDrawThere(cb, c->pass.get(), arcturus_engine_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
                                                           indexOffset, instanceCount, baseVertex, baseInstance, c->vs.get(), c->vso(), vsCount,
                                                           c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount, c->fsSamplers.get(),
                                                           fsSamplerCount));
