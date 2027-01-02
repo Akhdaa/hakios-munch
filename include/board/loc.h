@@ -131,6 +131,7 @@ struct darwin_loc_client {
 	uint32_t answers;          /* LOC frames received */
 	bool connected;            /* the modem's LOC server is there */
 	bool running;              /* a session was started and not stopped */
+	bool unlock;               /* SDX55: send LOC_INFORM_REVISION + unlock engine before starting */
 };
 
 int darwin_loc_client_open(struct darwin_loc_client *client, const struct darwin_qrtr_ops *transport,
@@ -140,6 +141,8 @@ int darwin_loc_client_open(struct darwin_loc_client *client, const struct darwin
  * assistance server here); a periodic session (1 s, high accuracy).
  */
 int darwin_loc_client_start(struct darwin_loc_client *client);
+/* Start the periodic fix session again after a session timeout without re-registering events. */
+int darwin_loc_client_again(struct darwin_loc_client *client);
 /* Give the receiver a rough position or the time (struct darwin_gnss_hint). */
 int darwin_loc_client_hint(struct darwin_loc_client *client, const struct darwin_gnss_hint *hint);
 int darwin_loc_client_stop(struct darwin_loc_client *client);

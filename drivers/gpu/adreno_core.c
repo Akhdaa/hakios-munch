@@ -143,6 +143,7 @@ adreno_step_core_space(void)
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
+	adreno_core_table_setup();
 	microcode = adreno_image_file(adreno_profile ? adreno_profile->firmware_directory : "fw", adreno_fw_sqe(), &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !adreno_block_new(&adreno_core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||

@@ -12,4 +12,13 @@ config MODEM_SM7325
 	  registration, the IPA's data path behind en1, the GNSS receiver through QMI LOC (drivers/modem/mpss.c, drivers/modem/ipa.c,
 	  drivers/modem/nas.c, drivers/modem/cell.c, drivers/modem/loc.c, the board's "modem-sm7325", modem=1).
 
+config MODEM_SDX55
+	bool "External SDX55 modem on PCIe (MHI/Sahara/TFTP/QRTR/GNSS)"
+	default y
+	select QCOM_QRTR
+	help
+	  External Qualcomm SDX55 modem behind PCIe port 2, driven over MHI with Sahara firmware loading, TFTP file
+	  serving, QRTR IPC routing, DMS low-power mode, and QMI LOC GNSS (drivers/modem/sdx55.c, board feature
+	  "modem-sdx55", mdm=1..7).
+
 endmenu

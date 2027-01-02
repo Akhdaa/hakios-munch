@@ -1194,7 +1194,8 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	}
 	if (b == NULL || (b->address = darwin_gpu_address(size)) == 0) {
 		if (gpuRefusalSaid()) {
-			IOLog("DarwinGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+			blameSay("DarwinGPU: no %s left for a buffer of %llu bytes (%u buffers, %llu MB with this client)\n",
+			    b ? "addresses" : "handles", size, fBufferCount, fBufferBytes >> 20);
 		}
 		return NULL;
 	}
@@ -1224,6 +1225,10 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	}
 	darwin_gpu_mapped();
 	if (!mapped) {
+		int map_kr = 0;
+		uint32_t tables_used = 0, tables_limit = 0;
+		const char *why = darwin_gpu_map_failure(&map_kr, &tables_used, &tables_limit);
+
 		if (darwin_gpu_unmap(b->address, size) || !darwin_gpu_llc_quarantined()) {
 			darwin_gpu_address_free(b->address, size);
 		} else {
@@ -1232,7 +1237,10 @@ DarwinGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 				*pinned = true;
 			}
 		}
-		IOLog("DarwinGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
+		if (gpuRefusalSaid()) {
+			blameSay("DarwinGPU: a buffer of %llu bytes cannot be entered into the GPU's address space (%s kr=%d tables=%u/%u)\n",
+			    size, why, map_kr, tables_used, tables_limit);
+		}
 		return NULL;
 	}
 	b->size = size;

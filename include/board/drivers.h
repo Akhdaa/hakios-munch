@@ -52,6 +52,7 @@ void darwin_wifi_init(void);           /* wifi=1: the phone's Wi-Fi; wifi_step=N
 void darwin_adsp_init(void);
 void darwin_slpi_init(void);           /* adsp=1: the audio DSP started and linked; adsp_step=N: the first N steps */
 void darwin_mpss_init(void);           /* modem=1: the modem started and linked; modem_step=N: the first N steps */
+void darwin_sdx55_init(void);          /* mdm=1..7: external SDX55 modem on PCIe (GNSS receiver at mdm=7) */
 void darwin_audio_init(void);          /* /dev/darwin-audio */
 void darwin_virtio_sound_init(void);   /* virtio_sound=1: QEMU's virtio sound device */
 void darwin_speaker_init(void);        /* speaker_probe=N: a look at the speaker amplifiers */
@@ -76,6 +77,7 @@ void darwin_wifi_stop(void);           /* the Wi-Fi DSP shut down, if it was sta
 void darwin_adsp_stop(void);
 void darwin_slpi_stop(void);           /* ... and the audio DSP */
 void darwin_mpss_stop(void);           /* ... and the modem */
+void darwin_sdx55_stop(void);          /* ... and the external SDX55 modem */
 
 /* ---- put away, in this order ---- */
 
@@ -88,6 +90,7 @@ void darwin_bt_wcn6750_quiesce(void);
 void darwin_adsp_quiesce(void);
 void darwin_slpi_quiesce(void);
 void darwin_mpss_quiesce(void);
+void darwin_sdx55_quiesce(void);
 void darwin_ddr_quiesce(void);
 void darwin_haptic_quiesce(void);
 void darwin_imu_quiesce(void);

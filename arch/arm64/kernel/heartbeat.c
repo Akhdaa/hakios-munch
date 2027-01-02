@@ -95,8 +95,11 @@ memory_report(void)
 		extern void darwin_kmem_use(uint32_t *private_mb, uint32_t *shared_mb, uint32_t *of_mb);
 		uint32_t own = 0, shared = 0, of = 0;
 
+		extern void ramfs_slabs_minute(void);
+
 		darwin_kmem_use(&own, &shared, &of);
 		darwin_tl("memory: addresses for buffers: %u and %u of %u MB each\n", own, shared, of);
+		ramfs_slabs_minute();
 	}
 }
 

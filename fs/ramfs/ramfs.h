@@ -185,6 +185,8 @@ uint64_t ramfs_flash_pagein_batched(struct ramfs_node *node, uint64_t cur_off, u
 extern _Atomic uint64_t ramfs_pages_in_use;     /* file pages on all the mounts together */
 
 struct ramfs_node *ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap);
+void ramfs_map_make(void);
+void ramfs_slabs_minute(void);
 void *ramfs_page_alloc(bool wait);
 void ramfs_page_free(void *page);
 void ramfs_node_free(struct ramfs_node *node);

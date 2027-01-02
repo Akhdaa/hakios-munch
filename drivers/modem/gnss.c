@@ -16,11 +16,14 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <sys/board/gnss.h>
 #include <sys/board/loc.h>
 #include <sys/board/qrtr.h>
 #include "kernel.h"
 #include "mpss.h"
 #include "time.h"
+
+#define LOC_SESSION_TIMEOUT     3               /* a report's session status: the session is over, without a fix */
 
 /*
  * The receiver goes on for a while after gpsd's session ends. locationd tries GNSS in short sessions -- three seconds, again a few
@@ -39,10 +42,28 @@ static LCK_MTX_DECLARE(gnss_lock, &gnss_lock_group);    /* over what the program
 
 static struct darwin_loc_client loc;
 static bool loc_opened;
+static void (*gnss_line)(const char *line);             /* optional log sink (sdx55.c); NULL -> darwin_mpss_say() */
 static struct darwin_loc_state gnss_seen;               /* the last that the receiver said; under the lock */
 static volatile bool gnss_wanted;                       /* gpsd has a session */
 static volatile uint64_t gnss_linger_until;             /* now_us(): the receiver is kept on until then */
 static volatile bool gnss_poke;                         /* darwin_gnss_advance() is wanted now */
+static bool gnss_ended;                                 /* session ended with timeout (SDX55 unlock mode) */
+
+static void __printflike(1, 2)
+gnss_say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	if (gnss_line != NULL) {
+		gnss_line(line);
+	} else {
+		darwin_mpss_say("%s", line);
+	}
+}
 
 /* help for the receiver: the latest of each kind, until it is sent; under the lock */
 static struct gnss_help {
@@ -104,19 +125,19 @@ gnss_tell_state(const struct darwin_loc_state *state)
 	static int32_t engine = -1, error, mode = -1, position = -1, time = -1;
 
 	if (GNSS_NEWS(engine, state->engine)) {
-		darwin_mpss_say("loc: the GNSS engine is %s\n", engine == 1 ? "ON" : engine == 2 ? "off" : "?");
+		gnss_say("loc: the GNSS engine is %s\n", engine == 1 ? "ON" : engine == 2 ? "off" : "?");
 	}
 	if (GNSS_NEWS(error, state->last_error)) {
-		darwin_mpss_say("loc: a request was refused: QMI error %d\n", error);
+		gnss_say("loc: a request was refused: QMI error %d\n", error);
 	}
 	if (GNSS_NEWS(mode, state->mode_status)) {
-		darwin_mpss_say("loc: standalone operation: %s (status %d)\n", mode == 0 ? "set" : "REFUSED", mode);
+		gnss_say("loc: standalone operation: %s (status %d)\n", mode == 0 ? "set" : "REFUSED", mode);
 	}
 	if (GNSS_NEWS(position, state->position_status)) {
-		darwin_mpss_say("loc: the rough position: %s (status %d)\n", position == 0 ? "taken" : "REFUSED", position);
+		gnss_say("loc: the rough position: %s (status %d)\n", position == 0 ? "taken" : "REFUSED", position);
 	}
 	if (GNSS_NEWS(time, state->time_status)) {
-		darwin_mpss_say("loc: the time: %s (status %d)\n", time == 0 ? "taken" : "REFUSED", time);
+		gnss_say("loc: the time: %s (status %d)\n", time == 0 ? "taken" : "REFUSED", time);
 	}
 }
 
@@ -133,7 +154,7 @@ gnss_tell_sky(const struct darwin_loc_state *state)
 	}
 	reports = state->sky_reports;
 	tracking = k->tracked != 0;
-	darwin_mpss_say("loc: satellites %u: %u listed, %u heard, %u tracked, the strongest %u dB-Hz; heard by system: GPS %u, Galileo %u, "
+	gnss_say("loc: satellites %u: %u listed, %u heard, %u tracked, the strongest %u dB-Hz; heard by system: GPS %u, Galileo %u, "
 	    "GLONASS %u, BeiDou %u, QZSS %u, SBAS %u (list of %u bytes)\n", reports, k->listed, k->heard, k->tracked, gnss_whole(k->best_snr),
 	    k->by_system[1], k->by_system[2], k->by_system[5], k->by_system[6] + k->by_system[4], k->by_system[7], k->by_system[3],
 	    state->sky_tlv_size);
@@ -154,12 +175,12 @@ gnss_tell_xtra(const struct darwin_loc_xtra *x)
 		validity = x->validity_status;
 		from = x->valid_from;
 		hours = x->valid_hours;
-		darwin_mpss_say("loc: XTRA the receiver has: from %llu (s since 1970) for %u hours (status %d)\n", from, hours, validity);
+		gnss_say("loc: XTRA the receiver has: from %llu (s since 1970) for %u hours (status %d)\n", from, hours, validity);
 	}
 	if (x->servers != servers || x->requests != requests) {
 		servers = x->servers;
 		requests = x->requests;
-		darwin_mpss_say("loc: XTRA: %u server%s named, the first %s; files of %u bytes at most, parts of %u; asked for %u time%s\n",
+		gnss_say("loc: XTRA: %u server%s named, the first %s; files of %u bytes at most, parts of %u; asked for %u time%s\n",
 		    servers, servers == 1 ? "" : "s", servers != 0 ? x->server[0] : "-", x->max_file, x->max_part, requests,
 		    requests == 1 ? "" : "s");
 	}
@@ -176,9 +197,12 @@ gnss_tell_report(const struct darwin_loc_state *state)
 		return;
 	}
 	reports = state->reports;
-	darwin_mpss_say("loc: position report %u: session status %u, %s, %u satellites, technology %#x (%u with a position)\n", reports,
+	gnss_say("loc: position report %u: session status %u, %s, %u satellites, technology %#x (%u with a position)\n", reports,
 	    state->fix.session_status, state->fix.valid ? "A POSITION" : "no position", state->fix.satellites, state->technology,
 	    state->fixes);
+	if (state->fix.valid) {
+		gnss_say("loc: that position is good to %u m (the position itself is not said)\n", gnss_whole(state->fix.hacc));
+	}
 }
 
 /* From the link's thread, when what the receiver says has changed. */
@@ -186,6 +210,7 @@ static void
 gnss_changed(__unused void *context, const struct darwin_loc_state *state)
 {
 	lck_mtx_lock(&gnss_lock);
+	gnss_ended |= loc.unlock && state->reports != gnss_seen.reports && state->fix.session_status == LOC_SESSION_TIMEOUT;
 	gnss_seen = *state;
 	lck_mtx_unlock(&gnss_lock);
 	gnss_tell_state(state);
@@ -281,7 +306,7 @@ gnss_xtra_advance(void)
 		end = gnss_xtra_send(&s);
 	}
 	if (end != NULL) {
-		darwin_mpss_say("loc: XTRA of %u bytes in %u parts of %u: %s (part %u, status %d; QMI error %d)\n", xtra.size, xtra.parts,
+		gnss_say("loc: XTRA of %u bytes in %u parts of %u: %s (part %u, status %d; QMI error %d)\n", xtra.size, xtra.parts,
 		    xtra.part_size, end, x->part_number, x->part_status, x->refused_error);
 		gnss_xtra_forget();
 		(void)darwin_loc_client_xtra_query(&loc);       /* what the receiver has now */
@@ -318,47 +343,69 @@ darwin_gnss_advance(void)
 	gnss_xtra_advance();
 	if (gnss_help_take(&gnss_time, &hint)) {
 		error = darwin_loc_client_hint(&loc, &hint);
-		darwin_mpss_say("loc: the time is given to the receiver (to %u ms): %s\n", hint.unc_ms, error == 0 ? "sent" : "NOT SENT");
+		gnss_say("loc: the time is given to the receiver (to %u ms): %s\n", hint.unc_ms, error == 0 ? "sent" : "NOT SENT");
 	}
 	if (gnss_help_take(&gnss_position, &hint)) {
 		/* (no coordinates in the log) */
 		error = darwin_loc_client_hint(&loc, &hint);
-		darwin_mpss_say("loc: a rough position is given to the receiver (from %s, to %u m): %s\n",
+		gnss_say("loc: a rough position is given to the receiver (from %s, to %u m): %s\n",
 		    hint.source == DARWIN_GNSS_HINT_FROM_WIFI ? "Wi-Fi" : "elsewhere", gnss_whole(hint.hacc), error == 0 ? "sent" : "NOT SENT");
 	}
 	wanted = gnss_wanted || now_us() < gnss_linger_until;
 	if (wanted && !loc.running) {
 		error = darwin_loc_client_start(&loc);
-		darwin_mpss_say("loc: a session is asked for: %s\n", error == 0 ? "started" : "the request could not be sent");
+		gnss_say("loc: a session is asked for: %s\n", error == 0 ? "started" : "the request could not be sent");
 	} else if (!wanted && loc.running) {
 		(void)darwin_loc_client_stop(&loc);
-		darwin_mpss_say("loc: the session is stopped\n");
+		gnss_say("loc: the session is stopped\n");
+	} else if (loc.running && gnss_ended) {
+		gnss_say("loc: the session ended in a timeout: started again (%s)\n", darwin_loc_client_again(&loc) == 0 ? "sent" : "NOT SENT");
 	}
+	gnss_ended = false;
 }
 
 bool
-darwin_gnss_hurry(void)
+darwin_gnss_poked(void)
 {
 	return gnss_poke && __atomic_exchange_n(&gnss_poke, false, __ATOMIC_SEQ_CST);
 }
 
 bool
-darwin_gnss_start(struct darwin_qrtr_router *router)
+darwin_gnss_hurry(void)
 {
-	if (!loc_opened) {
-		if (darwin_loc_client_open(&loc, &router->ops, gnss_changed, NULL) != 0) {
-			return false;
-		}
-		lck_mtx_lock(&gnss_lock);
-		gnss_seen = loc.state;          /* (nothing said yet, which is not the same as all zeroes: a status of 0 is a success) */
-		lck_mtx_unlock(&gnss_lock);
-		loc_opened = true;
-	}
-	return loc_opened;
+	return darwin_gnss_poked();
 }
 
 void
-darwin_gnss_stop(void)
+darwin_gnss_keep_on(uint32_t seconds)
+{
+	gnss_linger_until = now_us() + (uint64_t)seconds * 1000 * 1000;
+	gnss_poke = true;
+}
+
+int
+darwin_gnss_open(const struct darwin_qrtr_ops *transport, void (*line)(const char *line), bool unlock)
+{
+	int error;
+
+	if (loc_opened) {
+		return EBUSY;
+	}
+	gnss_line = line;
+	error = darwin_loc_client_open(&loc, transport, gnss_changed, NULL);
+	if (error == 0) {
+		loc.unlock = unlock;
+		lck_mtx_lock(&gnss_lock);
+		gnss_seen = loc.state;          /* (nothing said yet, which is not the same as all zeroes: a status of 0 is a success) */
+		gnss_ended = false;
+		lck_mtx_unlock(&gnss_lock);
+		loc_opened = true;
+	}
+	return error;
+}
+
+void
+darwin_gnss_close(void)
 {
 	if (!loc_opened) {
 		return;
@@ -370,6 +417,19 @@ darwin_gnss_stop(void)
 	darwin_loc_client_close(&loc);
 	gnss_xtra_forget();
 	xtra_asked = false;
+	gnss_ended = false;
+}
+
+bool
+darwin_gnss_start(struct darwin_qrtr_router *router)
+{
+	return loc_opened || darwin_gnss_open(&router->ops, NULL, false) == 0;
+}
+
+void
+darwin_gnss_stop(void)
+{
+	darwin_gnss_close();
 }
 
 /* ---- the programs -------------------------------------------------------------------------------------------------------------- */
@@ -401,7 +461,7 @@ sysctl_gnss_run SYSCTL_HANDLER_ARGS
 		return error;
 	}
 	if (gnss_wanted && value == 0) {
-		gnss_linger_until = now_us() + GNSS_LINGER_US;
+		gnss_linger_until = MAX(gnss_linger_until, now_us() + GNSS_LINGER_US);
 	}
 	gnss_wanted = value != 0;
 	gnss_poke = true;

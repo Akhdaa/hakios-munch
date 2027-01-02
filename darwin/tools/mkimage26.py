@@ -707,9 +707,15 @@ def modem_firmware():
     src = os.environ.get('MODEM_FW')
     if not src:
         return
+    if os.path.isfile(os.path.join(src, 'sdx55m', 'sahara.txt')):
+        names = [name for name in ('sdx55m', 'mdm') if os.path.isdir(os.path.join(src, name))]
+        for name in names:
+            shutil.copytree(os.path.join(src, name), os.path.join(WORK, 'fw', name), dirs_exist_ok=True)
+        print(f'mkimage26: the SDX55\'s files as /fw/{{{",".join(names)}}}')
+        return
     image = os.path.join(src, 'image')
     if not os.path.isfile(os.path.join(image, 'modem.mdt')):
-        raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image)')
+        raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image) and no sdx55m/sahara.txt')
     dst = os.path.join(WORK, 'fw')
     shutil.copytree(image, os.path.join(dst, 'image'))
     for name in sorted(os.listdir(image)):

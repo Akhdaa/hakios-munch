@@ -21,15 +21,15 @@ STARTS(darwin_input_init) STARTS(darwin_cpufreq_init) STARTS(darwin_virtio_input
 STARTS(darwin_ft5x06_init) STARTS(darwin_touch_spi_init)
 STARTS(darwin_goodix_init) STARTS(darwin_prof_start) STARTS(darwin_buttons_init) STARTS(darwin_rtc_init) STARTS(darwin_battery_init)
 STARTS(darwin_ufs_init) STARTS(darwin_net_init) STARTS(darwin_display_scan_init) STARTS(darwin_adreno_init) STARTS(darwin_backlight_init)
-STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_mpss_init) STARTS(darwin_audio_init)
-STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init)
+STARTS(darwin_thermal_init) STARTS(darwin_wifi_init) STARTS(darwin_adsp_init) STARTS(darwin_slpi_init) STARTS(darwin_mpss_init) STARTS(darwin_sdx55_init) STARTS(darwin_audio_init)
+STARTS(darwin_virtio_sound_init) STARTS(darwin_speaker_init) STARTS(darwin_haptic_init) STARTS(darwin_imu_init) STARTS(darwin_torch_init) STARTS(darwin_nfc_init) STARTS(darwin_ir_init) STARTS(darwin_fp_init)
 STARTS(darwin_camera_init) STARTS(darwin_virtio_blk_init) STARTS(darwin_sparse_init) STARTS(darwin_apfs_check_init)
-STARTS(darwin_adreno_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_mpss_stop)
+STARTS(darwin_adreno_stop) STARTS(darwin_wifi_stop) STARTS(darwin_adsp_stop) STARTS(darwin_slpi_stop) STARTS(darwin_mpss_stop) STARTS(darwin_sdx55_stop)
 /* (how a run ends is workbench/drivers_list_test.c's) */
 STARTS(darwin_bt_uart_quiesce) STARTS(darwin_ufs_quiesce) STARTS(darwin_adreno_quiesce) STARTS(darwin_wifi_quiesce)
-STARTS(darwin_bt_wcn6750_quiesce) STARTS(darwin_adsp_quiesce) STARTS(darwin_mpss_quiesce) STARTS(darwin_ddr_quiesce)
+STARTS(darwin_bt_wcn6750_quiesce) STARTS(darwin_adsp_quiesce) STARTS(darwin_slpi_quiesce) STARTS(darwin_mpss_quiesce) STARTS(darwin_sdx55_quiesce) STARTS(darwin_ddr_quiesce)
 STARTS(darwin_haptic_quiesce) STARTS(darwin_imu_quiesce) STARTS(darwin_goodix_quiesce) STARTS(darwin_fts_quiesce)
-STARTS(darwin_synaptics_quiesce) STARTS(darwin_ft5x06_quiesce) STARTS(darwin_touch_spi_quiesce) STARTS(darwin_torch_quiesce)
+STARTS(darwin_synaptics_quiesce) STARTS(darwin_ft5x06_quiesce) STARTS(darwin_touch_spi_quiesce) STARTS(darwin_torch_quiesce) STARTS(darwin_nfc_quiesce) STARTS(darwin_ir_quiesce) STARTS(darwin_fp_quiesce)
 STARTS(darwin_backlight_quiesce) STARTS(darwin_display_quiesce) STARTS(darwin_thermal_quiesce) STARTS(darwin_scmi_perf_quiesce)
 STARTS(darwin_camera_quiesce) STARTS(darwin_mic_quiesce) STARTS(darwin_virtio_net_quiesce) STARTS(darwin_virtio_input_quiesce)
 STARTS(darwin_virtio_sound_quiesce) STARTS(darwin_virtio_blk_quiesce)
@@ -40,6 +40,7 @@ STARTS(darwin_virtio_sound_quiesce) STARTS(darwin_virtio_blk_quiesce)
 #define CONFIG_TOUCH_FT5X06     0
 #define CONFIG_TOUCH_SPI        0
 #define CONFIG_MODEM_SM7325     0
+#define CONFIG_MODEM_SDX55      0
 #define CONFIG_VIRTIO_BLK       0
 #define CONFIG_APFS_CHECK       0
 #define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"

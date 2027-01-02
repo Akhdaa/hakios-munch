@@ -8,7 +8,7 @@
 	soc = "sm8250";
 
 	// Empty for safe first boot (phone_first); features are enabled one by one afterwards.
-	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660", "haptic-aw86927", "torch-pm8150l", "wifi-wcn6750", "battery-bq27z561", "adsp", "speaker-tfa9874", "mic-wcd938x", "bluetooth-wcn-uart", "camera-sm8250", "slpi", "extras-sm8250";
+	features = "cpufreq-epss", "ddr-rpmh", "buttons-pmic", "display-scan", "touch-ft3658u", "gpu-a660", "haptic-aw86927", "torch-pm8150l", "wifi-wcn6750", "battery-bq27z561", "adsp", "speaker-tfa9874", "mic-wcd938x", "bluetooth-wcn-uart", "camera-sm8250", "slpi", "extras-sm8250", "modem-sdx55";
 
 	// Stage 1 bring-up uses software dimming; POCO F4 uses the L11R 38_08_0a command-mode AMOLED panel
 	// (MIPI DCS 0x51, 2 bytes msb-first, 1..2047) to be enabled after the first boot.
@@ -67,8 +67,8 @@
 		chip-id = <0x06050002>;
 		firmware = "fw";
 		gmem-kb = <1152>;
-		primitive-fifo = <0x00300000>;
-		hang-cycles = <0xcfffff>;
+		primitive-fifo = <0x00300200>;
+		hang-cycles = <0x1fffff>;
 		speed-fuse = <0x19b>;
 		gaming-fuse = <0x19b>;
 		highest-bank-bit = <16>;
@@ -109,6 +109,7 @@
 	boot {
 		fastboot-product = "munch";
 		cpus = <7>;
+		ramfs-map;
 		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "gpu_dcvs=1", "gpu_fair_ms=8", "bootcpu=7", "launchd_unsecure_cache=1", "cpufreq=1", "cpufreq_max_mhz=2800", "buttons=1", "touchscreen=1", "fts_spi_hz=6000000", "thermal=2", "th_trip=900", "th_clear=840", "th_critical=1050", "th_battery=43", "backlight=2", "fb_hz=120", "fbwidth=720", "fbheight=1600", "fbscale=3", "statusbar_native=1", "scroll_fixed=1", "app_120=1", "exec_deny=PerfPowerServices,spotlightknowledged.updater,hybridsearchd,knowledgeconstructiond", "haptic=5", "torch=3", "wifi=1", "battery=1", "battery_stop=15", "adsp=1", "sound=4", "mic=4", "bt=2", "cam=5", "sensors=1", "nfc=2", "ir=2", "metal_procs=SystemCheck";
 	};
 
@@ -164,5 +165,24 @@
 		firmware = "fw";
 		rampatch = "htbtfw20.tlv";
 		nvm = "htnv20.bin";
+	};
+
+	// External Qualcomm SDX55 modem behind PCIe port 2 (soc.dtsi, pcie-modem { }), for GNSS (QMI LOC).
+	// Stays off unless boot-arg mdm=N asks (mdm=7 enables GNSS). Firmware is private per-phone in /fw/sdx55m & /fw/mdm.
+	modem {
+		pon = <0x808>;                  // PMX55 power-on block (SPMI slave 8, regs 0x800)
+		status-out = <56>;              // ap2mdm-status-gpio (SM8250 south tile)
+		error-out = <57>;               // ap2mdm-errfatal-gpio
+		status-in = <3>;                // mdm2ap-status-gpio
+		error-in = <1>;                 // mdm2ap-errfatal-gpio
+		perst = <85>;                   // PCIe port 2 PERST#, CLKREQ#, WAKE#
+		clkreq = <86>;
+		wake = <87>;
+		rails = "smpa4", "smpa6", "smpa5", "smpc8", "ldoa9", "ldoa5";
+		rails-mv = <1800 950 1900 1350 1200 880>;
+		bus = "SN12";                   // qns_pcie_modem_mem_noc
+		window = <0x20000000 0x04000000>;
+		firmware = "fw/sdx55m";
+		files = "fw/mdm";
 	};
 };

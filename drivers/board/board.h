@@ -77,6 +77,7 @@ enum {
 	DARWIN_HAS_CAMERA_SM8250    = 1u << 28, /* SM8250 Titan 480 cameras (PM8008 on I2C + OV64B40/IMX582/IMX596, drivers/media/camera_munch.inc) */
 	DARWIN_HAS_SLPI             = 1u << 29, /* dedicated sensor DSP (SLPI, PAS 12, drivers/sensors/slpi.inc) */
 	DARWIN_HAS_EXTRAS_SM8250    = 1u << 30, /* SM8250 extras: NFC QUP0 SE1, IR QUP0 SE2, Goodix FP GPIO 23/24 */
+	DARWIN_HAS_MODEM_SDX55      = 1u << 31, /* external SDX55 modem on PCIe (drivers/modem/sdx55.c, mdm=N) */
 };
 
 /* how the panel's light is set (drivers/video/backlight.c) */
@@ -180,8 +181,21 @@ struct darwin_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], sensors_stream[2], ipa_stream[2], ipa_uc_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], sensors_stream[2], ipa_stream[2], ipa_uc_stream[2], modem_stream[2];
 	} smmu;
+
+	/* the external modem's PCIe port (soc: pcie-modem { }; inline struct for tools/boarddata.py) */
+	struct {
+		uint32_t parf, phy, dbi, atu;           /* Qualcomm's part of the port, its PHY, its own registers, its address translation */
+		uint32_t config, bar;                   /* where the device's configuration space and its registers are to be seen */
+		uint32_t gdscr, reset, phy_reset;       /* its power domain, and the resets of the port and of its PHY */
+		uint32_t aux_rcg, refgen_rcg;           /* the sources of its auxiliary clock and of its PHY's reference */
+		uint32_t refclk_branch, refgen_branch, tbu_branch[2];   /* the device's reference clock, the PHY's, the SMMU's two for it */
+		uint32_t branch[6];                     /* clocks switched by votes: slave Q2A, slave AXI, master AXI, configuration AHB, auxiliary, PIPE */
+		uint32_t vote_register;
+		uint8_t vote[6];                        /* ... and each one's bit there, in the same order */
+		uint32_t msi_register, msi_spi;         /* what a device writes to to raise an interrupt, and the first of the 32 SPIs it can raise */
+	} pcie_modem;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
 	struct {
@@ -232,12 +246,22 @@ struct darwin_board {
 		uint32_t imem;                  /* the SoC's internal memory, some of which it uses */
 	} ipa;
 
-	/* the modem (board: modem { }): the memory the boot chain's tree keeps for it and for what goes with it */
+	/* the modem (board: modem { }): either integrated SM7325 (memory/ipa_*) or external SDX55 (pon/pins/rails/window) */
 	struct {
-		uint32_t memory, memory_size;   /* the modem's image */
+		uint32_t memory, memory_size;   /* the modem's image (modem-sm7325) */
 		uint32_t buffer;                /* below 4 GB, for its file systems' sectors (drivers/modem/mpss.c, rmtfs) */
 		uint32_t ipa_memory, ipa_memory_size;   /* the IPA's image */
 		const char *ipa_firmware;       /* that image's file, without .mdt */
+		uint16_t pon;                   /* external SDX55 PMIC PON block: SPMI slave << 8 | high byte of regs */
+		uint8_t status_out, error_out;  /* ap2mdm-status / ap2mdm-errfatal GPIOs */
+		uint8_t status_in, error_in;    /* mdm2ap-status / mdm2ap-errfatal GPIOs */
+		uint8_t perst, clkreq, wake;    /* PCIe link PERST#, CLKREQ#, WAKE# GPIOs */
+		uint8_t rail_count;             /* RPMh rails enabled before bringing up the link */
+		const char *rail[8];
+		uint16_t rail_mv[8];
+		const char *bus;                /* RPMh BCM on the PCIe port's memory path (e.g. "SN12") */
+		uint32_t window, window_size;   /* 32-bit IOVA window shown to the modem */
+		const char *firmware, *files;   /* directories for Sahara programs and TFTP files ("fw/sdx55m", "fw/mdm") */
 	} modem;
 
 	/* RPMh (soc: rpmh { }): the command database the firmware left, and this system's sequencer */
@@ -471,6 +495,8 @@ struct darwin_board {
 		uint32_t tsens[DARWIN_TSENS_MAX];       /* the TSENS controllers' readings, 0: none */
 		uint32_t floor_mhz[DARWIN_CPU_GROUPS];  /* the slowest each group of cores is held back to */
 	} thermal;
+
+	bool ramfs_map;                         /* boot { } ramfs-map: allocate ramfs slabs from IOKit's pageable map first */
 };
 
 /* The board this kernel runs on; NULL when the loader named none, or one the table has not got. */

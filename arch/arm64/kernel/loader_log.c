@@ -131,7 +131,7 @@ static bool
 loader_keep_wanted(const char *line)
 {
 	static const char *const beginnings[] = { "dtouch: ", "dgpu: ", "darwin26: ", "exec: ", "darwin: crash ", "darwin:   x0 ",
-		"darwin:   frame " };
+		"darwin:   frame ", "ramfs: slabs ", "ramfs: ramfs_map=1 ", "ramfs: no new slab ", "ramfs: IOKit's " };
 	/* what the window server or the home screen says when it gives up: an assertion, an exception, an abort, a watchdog, its end */
 	static const char *const ends[] = { "ssert", "xception", "erminat", "atal", "bort", "atchdog", "8badf00d", "BUG IN", "rash",
 		"exit reason", "exited " };

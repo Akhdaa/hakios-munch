@@ -77,6 +77,26 @@
 		camera-stream = <0x800 0x400>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
+		modem-stream = <0x1d01 0x0>;    // for "modem-sdx55": PCIe port 2 (iommu-map <0x100 .. 0x1d01 1>)
+	};
+
+	// PCIe port 2 (pcie@1c10000) for the external SDX55 modem ("modem-sdx55").
+	// Verified against munch device FDT (kona-pcie.dtsi) and gcc-sm8250.c.
+	pcie-modem {
+		parf = <0x01c10000>;
+		phy = <0x01c16000>;
+		dbi = <0x64000000>;
+		atu = <0x64001000>;
+		config = <0x64100000>;
+		bar = <0x64300000>;
+		gdsc = <0x6004>;
+		resets = <0x6000 0x1f01c>;
+		clock-sources = <0x6038 0x6f014>;
+		clocks = <0x8c00c 0x6f02c 0x9000c 0x8d058>;
+		voted-clocks = <0x6010 0x6014 0x601c 0x6024 0x6028 0x602c>;
+		vote-register = <0x52010>;
+		votes = <10 11 12 13 14 15>;
+		msi = <0x17a10040 832>;
 	};
 
 	// The IP accelerator, through which the modem's packets reach memory, for the feature "modem-sm7325": qcom,ipa, by its

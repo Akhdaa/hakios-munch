@@ -229,6 +229,21 @@ darwin_gpu_map_owned(uint64_t address, uint64_t phys, bool read_only)
 	return gpu_map_page(address, phys, read_only, true);
 }
 
+const char *
+darwin_gpu_map_failure(int *kr_out, uint32_t *tables_used, uint32_t *tables_limit)
+{
+	if (kr_out != NULL) {
+		*kr_out = adreno_core_space.table_kr;
+	}
+	if (tables_used != NULL) {
+		*tables_used = adreno_core_space.table_count;
+	}
+	if (tables_limit != NULL) {
+		*tables_limit = adreno_core_space.table_limit ? adreno_core_space.table_limit : SPACE_TABLES;
+	}
+	return adreno_core_space.map_failure ? adreno_core_space.map_failure : "unknown";
+}
+
 void
 darwin_gpu_mapped(void)
 {

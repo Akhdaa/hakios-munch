@@ -20,6 +20,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, __unused vfs_c
 	if (vfs_isupdate(mp)) {
 		return 0;
 	}
+	ramfs_map_make();
 	rm = kalloc_type(struct ramfs_mount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;

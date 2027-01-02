@@ -69,7 +69,7 @@ class U64(int):
 
 
 # The streams of the SoC's SMMU that parts' DMA comes in on, each [stream ID, mask] (smmu { } of the SoC file)
-SMMU_STREAMS = ('audio_stream', 'wifi_stream', 'camera_stream', 'sensors_stream', 'ipa_stream', 'ipa_uc_stream')
+SMMU_STREAMS = ('audio_stream', 'wifi_stream', 'camera_stream', 'sensors_stream', 'ipa_stream', 'ipa_uc_stream', 'modem_stream')
 # key: (type, required). Types: str, int (32-bit), U64, bool, [int] and so on; a tuple of strings is a choice.
 TSENS_MAX = 8   # DARWIN_TSENS_MAX (drivers/board/board.h)
 CAMERA_CLOCKS = 8       # DARWIN_CAMERA_CLOCKS (the same)
@@ -87,6 +87,12 @@ CAMCC_SOURCES = ('pll0_even_source', 'pll0_odd_source', 'pll2_source')
 # and how far into a group's block each reaches (its last register, the row wanted, and 4)
 CPUFREQ_BLOCKS = ('epss', 'osm')
 CPUFREQ_EXTENT = {'epss': 0x324, 'osm': 0x924}
+
+# a PCIe port with one device on it (external modem's pcie_modem)
+PCIE_PORT = {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'atu': (int, True), 'config': (int, True), 'bar': (int, True),
+             'gdsc': (int, True), 'resets': ([int], True), 'clock_sources': ([int], True), 'clocks': ([int], True),
+             'voted_clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True), 'msi': ([int], True)}
+PCIE_LISTS = {'resets': 2, 'clock_sources': 2, 'clocks': 4, 'voted_clocks': 6, 'votes': 6, 'msi': 2}
 
 SOC_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True)},
@@ -107,6 +113,7 @@ SOC_SCHEMA = {
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True)},
     'smmu': {'apps': (int, True), **{key: ([int], False) for key in SMMU_STREAMS}},
+    'pcie_modem': PCIE_PORT,
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -170,8 +177,11 @@ BOARD_SCHEMA = {
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
     'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
-    'modem': {'memory': (int, True), 'memory_size': (int, True), 'buffer': (int, True), 'ipa_firmware': (str, True),
-              'ipa_memory': (int, True), 'ipa_memory_size': (int, True)},
+    'modem': {'memory': (int, False), 'memory_size': (int, False), 'buffer': (int, False), 'ipa_firmware': (str, False),
+              'ipa_memory': (int, False), 'ipa_memory_size': (int, False),
+              'pon': (int, False), 'status_out': (int, False), 'error_out': (int, False), 'status_in': (int, False), 'error_in': (int, False),
+              'perst': (int, False), 'clkreq': (int, False), 'wake': (int, False), 'rails': ([str], False), 'rails_mv': ([int], False),
+              'bus': (str, False), 'window': ([int], False), 'firmware': (str, False), 'files': (str, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
@@ -190,7 +200,7 @@ BOARD_SCHEMA = {
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False), 'dsu_darwin': (U64, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
-    'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
+    'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True), 'ramfs_map': (bool, False)},
 }
 # every key and section name with an underscore, as a word: what as_written() writes with dashes
 KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
@@ -213,11 +223,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'extras-sm8250': ('pins', 'clocks', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'modem-sm7325': ('ipc', 'rpmh', 'smmu', 'ipa'),
+                 'modem-sdx55': ('pcie_modem', 'clocks', 'rpmh', 'pins', 'spmi', 'smmu'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the streams of the SMMU that a part's DMA comes in on: each [stream ID, mask], from the device tree's iommus
 STREAMS_OF = {'speaker-aw88261': ('audio_stream',), 'speaker-tfa9874': ('audio_stream',), 'wifi-wcn6750': ('wifi_stream',), 'camera-sm7325': ('camera_stream',), 'camera-sm8250': ('camera_stream',), 'slpi': ('sensors_stream',),
-              'modem-sm7325': ('ipa_stream', 'ipa_uc_stream')}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325')    # ... these through the arbiter's channels as well
+              'modem-sm7325': ('ipa_stream', 'ipa_uc_stream'), 'modem-sdx55': ('modem_stream',)}
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325', 'modem-sdx55')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -251,6 +262,7 @@ FEATURE_BOOTARGS = {
     'wifi-wcn6750': 'wifi=1',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'modem-sdx55': 'mdm=1 looks; mdm=2 to 6 goes on by steps, to the modem\'s services; mdm=7 is its GNSS receiver for Darwin',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
@@ -261,7 +273,7 @@ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-spi': 'touch', 'touch-synaptics': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750',
-                          'modem-sm7325': 'modem'}
+                          'modem-sm7325': 'modem', 'modem-sdx55': 'modem'}
 # the feature to begin with, by the maker the phone's tree names
 TOUCH_FEATURE_OF = {'goodix': '"touch-goodix"', 'focaltech': '"touch-ft3658u"', 'novatek': '"touch-spi"', 'synaptics': '"touch-spi"'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
@@ -413,7 +425,12 @@ def feature_requirements(feature):
     if section:
         of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + list(TOUCH_NEEDS.get(feature, ()))
     if feature == 'wifi-wcn6750':
-        of_board['wifi'] = ['radio_model', 'early_pool_mb'] if (isinstance(radio, dict) and radio.get('radio_model') == 1) else ['radio_model', 'dsp_memory', 'dsp_memory_size']
+        of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
+    if feature == 'modem-sm7325':
+        of_board['modem'] = ['memory', 'memory_size', 'buffer', 'ipa_firmware', 'ipa_memory', 'ipa_memory_size']
+    if feature == 'modem-sdx55':
+        of_board['modem'] = ['pon', 'status_out', 'error_out', 'status_in', 'error_in', 'perst', 'clkreq', 'wake',
+                             'rails', 'rails_mv', 'bus', 'window', 'firmware', 'files']
     return of_soc, of_board
 
 
@@ -670,6 +687,17 @@ def load_soc(path, problems):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
+    port = data.get('pcie_modem')
+    if isinstance(port, dict) and all(isinstance(port.get(key), kind) for key, kind in
+                                      [(key, list) for key in PCIE_LISTS] + [('bar', int), ('config', int), ('vote_register', int)]):
+        for key, count in PCIE_LISTS.items():
+            if len(port[key]) != count:
+                problems.add(f'{shown(path)} [pcie_modem]', f'{key} is {count} numbers')
+        offsets = [port['gdsc'], port['vote_register']] + port['resets'] + port['clock_sources'] + port['clocks'] + port['voted_clocks']
+        if any(not 0 < v < 0xa0000 or v & 3 for v in offsets) or any(not 0 <= bit <= 31 for bit in port['votes']):
+            problems.add(f'{shown(path)} [pcie_modem]', 'gdsc, resets, clocks and votes are the global clock controller\'s: offsets below 0xa0000, and bits')
+        if any(port[key] & 0xfff for key in ('parf', 'phy', 'dbi', 'atu', 'config')) or port['bar'] & 0xfffff or port['msi'][0:1] == [0]:
+            problems.add(f'{shown(path)} [pcie_modem]', 'the port\'s blocks begin on pages, bar (the device\'s registers) on a megabyte, and msi has an address')
     return data
 
 
@@ -872,17 +900,48 @@ def load(problems=None):
                 problems.add(f'{rel} [adsp]', 'firmware: the name of a directory of the root, without slashes')
         modem = data.get('modem')
         if modem is not None:
-            for key in ('memory', 'memory_size', 'buffer', 'ipa_memory', 'ipa_memory_size'):
-                if modem[key] == 0 or modem[key] & 0xfff:
-                    problems.add(f'{rel} [modem]', f'{key}: whole pages of reserved memory, and not 0')
-            pieces = sorted((modem[key], modem[key] + size) for key, size in (
-                ('memory', modem['memory_size']), ('ipa_memory', modem['ipa_memory_size']), ('buffer', MODEM_BUFFER_SIZE)))
-            if any(end > start for (_, end), (start, _) in zip(pieces, pieces[1:])):
-                problems.add(f'{rel} [modem]', 'the modem\'s memory, its buffer and the IPA\'s are three places apart')
-            if pieces[-1][1] > 1 << 32:
-                problems.add(f'{rel} [modem]', 'the modem\'s memory is below 4 GB: its addresses have 32 bits')
-            if not re.fullmatch(r'[A-Za-z0-9._-]+', modem['ipa_firmware']):
-                problems.add(f'{rel} [modem]', 'ipa_firmware: the name of a file of the modem\'s firmware, without its .mdt and slashes')
+            sdx55_keys = ('pon', 'status_out', 'error_out', 'status_in', 'error_in', 'perst', 'clkreq', 'wake',
+                          'rails', 'rails_mv', 'bus', 'window', 'firmware', 'files')
+            sm7325_keys = ('memory', 'memory_size', 'buffer', 'ipa_firmware', 'ipa_memory', 'ipa_memory_size')
+            is_sdx55 = 'modem-sdx55' in data.get('features', []) or ('pon' in modem and 'memory' not in modem)
+            if is_sdx55:
+                missing_k = [k for k in sdx55_keys if k not in modem]
+                if missing_k:
+                    problems.add(f'{rel} [modem]', f'modem-sdx55 needs {", ".join(missing_k)}')
+                else:
+                    wires = [modem[key] for key in ('status_out', 'error_out', 'status_in', 'error_in', 'perst', 'clkreq', 'wake')]
+                    if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+                        problems.add(f'{rel} [modem]', 'status_out, error_out, status_in, error_in, perst, clkreq and wake are seven different pins of the SoC, 0 to 255')
+                    if not 0 < modem['pon'] <= 0xfff or modem['pon'] & 0xff == 0:
+                        problems.add(f'{rel} [modem]', f'pon = {modem["pon"]:#x}: SPMI slave << 8 | the high byte of the power-on block\'s registers (0x808: slave 8, registers 0x800)')
+                    rails = modem['rails']
+                    if not 1 <= len(rails) <= 8 or len(set(rails)) != len(rails) or len(rails) != len(modem['rails_mv']) or \
+                            any(not re.fullmatch(r'[a-z0-9.]{1,7}', name) for name in rails) or any(not 300 <= mv <= 4000 for mv in modem['rails_mv']):
+                        problems.add(f'{rel} [modem]', 'rails are one to eight different names of RPMh\'s regulators ("ldoa9"), rails_mv the millivolts of each, in the same order')
+                    if not re.fullmatch(r'[A-Z0-9]{2,8}', modem['bus']):
+                        problems.add(f'{rel} [modem]', 'bus is the bus clock manager on the port\'s way to the memory, by RPMh\'s name ("SN12")')
+                    window = modem['window']
+                    if len(window) != 2 or window[0] & 0x1fffff or window[1] & 0x1fffff or not 0x1000000 <= window[1] <= 0x40000000 or \
+                            window[0] >> 30 != (window[0] + window[1] - 1) >> 30:
+                        problems.add(f'{rel} [modem]', 'window is where in its addresses the modem is shown memory, and how much: multiples of 2 MB, 16 MB to 1 GB, inside one gigabyte')
+                    if any(not re.fullmatch(r'[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)?', modem[key]) for key in ('firmware', 'files')):
+                        problems.add(f'{rel} [modem]', 'firmware and files are directories of the image ("fw/sdx55m")')
+            else:
+                missing_k = [k for k in sm7325_keys if k not in modem]
+                if missing_k:
+                    problems.add(f'{rel} [modem]', f'modem-sm7325 needs {", ".join(missing_k)}')
+                else:
+                    for key in ('memory', 'memory_size', 'buffer', 'ipa_memory', 'ipa_memory_size'):
+                        if modem[key] == 0 or modem[key] & 0xfff:
+                            problems.add(f'{rel} [modem]', f'{key}: whole pages of reserved memory, and not 0')
+                    pieces = sorted((modem[key], modem[key] + size) for key, size in (
+                        ('memory', modem['memory_size']), ('ipa_memory', modem['ipa_memory_size']), ('buffer', MODEM_BUFFER_SIZE)))
+                    if any(end > start for (_, end), (start, _) in zip(pieces, pieces[1:])):
+                        problems.add(f'{rel} [modem]', 'the modem\'s memory, its buffer and the IPA\'s are three places apart')
+                    if pieces[-1][1] > 1 << 32:
+                        problems.add(f'{rel} [modem]', 'the modem\'s memory is below 4 GB: its addresses have 32 bits')
+                    if not re.fullmatch(r'[A-Za-z0-9._-]+', modem['ipa_firmware']):
+                        problems.add(f'{rel} [modem]', 'ipa_firmware: the name of a file of the modem\'s firmware, without its .mdt and slashes')
         gpu = data.get('gpu')
         if gpu is not None:
             speeds, levels = gpu['speeds_khz'], gpu['speed_levels']
@@ -1142,6 +1201,19 @@ def table_text(socs, boards):
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
                               for key in SMMU_STREAMS if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
+        port = soc.get('pcie_modem')
+        if port:
+            one, two = '{:#x}'.format, lambda values: ', '.join(f'{v:#x}' for v in values)
+            out += ['\t\t.pcie_modem = {',
+                    '\t\t\t' + ', '.join(f'.{key} = {port[key]:#010x}' for key in ('parf', 'phy', 'dbi', 'atu', 'config', 'bar')) + ',',
+                    f'\t\t\t.gdscr = {one(port["gdsc"])}, .reset = {one(port["resets"][0])}, .phy_reset = {one(port["resets"][1])}, '
+                    f'.aux_rcg = {one(port["clock_sources"][0])}, .refgen_rcg = {one(port["clock_sources"][1])},',
+                    f'\t\t\t.refclk_branch = {one(port["clocks"][0])}, .refgen_branch = {one(port["clocks"][1])}, '
+                    f'.tbu_branch = {{ {two(port["clocks"][2:])} }},',
+                    f'\t\t\t.branch = {{ {two(port["voted_clocks"])} }}, .vote_register = {one(port["vote_register"])}, '
+                    f'.vote = {{ {", ".join(str(bit) for bit in port["votes"])} }},',
+                    f'\t\t\t.msi_register = {port["msi"][0]:#010x}, .msi_spi = {port["msi"][1]},',
+                    '\t\t},']
         ipc = soc.get('ipc')
         if ipc:
             out.append(f'\t\t.ipc = {{ .aoss = {ipc["aoss"]:#010x}, .ipcc = {ipc["ipcc"]:#010x}, .smem = {ipc["smem"]:#010x}, '
@@ -1196,7 +1268,7 @@ def table_text(socs, boards):
                 if key in bt:
                     out.append(f'\t\t\t.{key} = {bt[key]:#x},')
             if bt.get('shared_supplies'):
-                out.append('\t\t\t.shared_supplies = true,')
+                out.append('\t\t\t.shared_supplies = 1,')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
@@ -1257,10 +1329,21 @@ def table_text(socs, boards):
         if slpi:
             out.append(f'\t\t.slpi = {{ .firmware = {c_string(slpi["firmware"])}, .memory = {slpi["memory"]:#010x}, '
                        f'.memory_size = {slpi["memory_size"]:#010x} }},')
+        boot = board.get('boot') or {}
+        if boot.get('ramfs_map'):
+            out.append('		.ramfs_map = 1,')
         modem = board.get('modem')
         if modem:
-            out.append('\t\t.modem = { ' + ', '.join(f'.{key} = {modem[key]:#010x}' for key in (
-                'memory', 'memory_size', 'buffer', 'ipa_memory', 'ipa_memory_size')) + f',\n\t\t\t.ipa_firmware = {c_string(modem["ipa_firmware"])} }},')
+            if 'pon' in modem:
+                out += [f'\t\t.modem = {{ .pon = {modem["pon"]:#05x}, '
+                        + ', '.join(f'.{key} = {modem[key]}' for key in ('status_out', 'error_out', 'status_in', 'error_in', 'perst', 'clkreq', 'wake')) + ',',
+                        f'\t\t\t.rail_count = {len(modem["rails"])}, .rail = {{ {", ".join(c_string(name) for name in modem["rails"])} }}, '
+                        f'.rail_mv = {{ {", ".join(str(mv) for mv in modem["rails_mv"])} }},',
+                        f'\t\t\t.bus = {c_string(modem["bus"])}, .window = {modem["window"][0]:#010x}, .window_size = {modem["window"][1]:#010x}, '
+                        f'.firmware = {c_string(modem["firmware"])}, .files = {c_string(modem["files"])} }},']
+            else:
+                out.append('\t\t.modem = { ' + ', '.join(f'.{key} = {modem[key]:#010x}' for key in (
+                    'memory', 'memory_size', 'buffer', 'ipa_memory', 'ipa_memory_size')) + f',\n\t\t\t.ipa_firmware = {c_string(modem["ipa_firmware"])} }},')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))
@@ -1745,7 +1828,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
     if modem:
         section(('The modem, for the feature "modem-sm7325", all of it from the tree: the memory kept for its image, for the',
                  "IPA's and (the compute DSP's, which is not started here) for its file systems."), 'modem',
-                [(key, modem[key]) for key in BOARD_SCHEMA['modem']], commented=True)
+                [(key, modem[key]) for key in BOARD_SCHEMA['modem'] if key in modem], commented=True)
     amplifiers = board.get('speaker', {})
     if 'sound_pins' in amplifiers:
         section(('The speaker\'s amplifiers, for the feature "speaker-aw88261": the sound\'s four pins are from the tree',

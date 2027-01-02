@@ -164,22 +164,28 @@ bool adreno_step_clocks(void);
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define PTE_GMU                 (PTE_SHARED | PTE_ACCESSED | PTE_NOT_GLOBAL)
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_TABLES            1024            /* the original upper bound for each SMMU context */
+#define CORE_FULL_TABLES        1804u           /* the shared 3D context only, see adreno_core_table_setup() */
+
+struct gpu_table {
+	uint64_t phys;
+	uint64_t *table;
+	bool changed;                   /* since it was last written out of this processor's cache (space_commit()) */
+};
 
 /* Addresses of the GPU block's own, behind one context of the SMMU: page tables of ours. */
 struct gpu_space {
 	const char *name;
 	uint32_t context;               /* which of the SMMU's */
 	uint32_t control;               /* bits of its control register besides the usual */
-	uint32_t table_count;
+	uint32_t table_count, table_limit;
 	uint64_t *root;
-	struct {
-		uint64_t phys;
-		uint64_t *table;
-		bool changed;           /* since it was last written out of this processor's cache (space_commit()) */
-	} tables[SPACE_TABLES];
+	struct gpu_table *tables;
+	struct gpu_table original[SPACE_TABLES];
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
+	const char *map_failure;                /* valid only immediately after a failed map, under the GPU lock */
+	int table_kr;
 };
 
 /* Memory of ours that the GPU block sees at an address of its own. */
@@ -198,6 +204,7 @@ uint32_t adreno_smmu_context(const struct gpu_space *space);    /* where that co
 void adreno_to_memory(vm_offset_t start, vm_size_t size);
 
 /* A space's pages (with neither PHYS nor ATTRIBUTES the page is taken away), and its tables out to memory after a change of them. */
+void adreno_core_table_setup(void);
 uint64_t *adreno_space_new_table(struct gpu_space *space);
 void adreno_space_commit(struct gpu_space *space);
 bool adreno_space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes);

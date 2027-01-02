@@ -211,6 +211,38 @@ adreno_to_memory(vm_offset_t start, vm_size_t size)
 	darwin_barrier();
 }
 
+/*
+ * Boot-arg gpu_full_tables=1 lets the shared 3D context grow to 1804 SMMU tables on demand
+ * (the A650 default, ~48 KiB for the index plus up to 3120 KiB for extra leaf tables), covering
+ * the entire 3.5 GiB client VA range (1792 leaves + root/L2/ring/scratch) where 1024 tables ran
+ * out on heavy compositing and MetalCheck workloads. Override with gpu_full_tables=0.
+ */
+void
+adreno_core_table_setup(void)
+{
+	uint32_t full = 0;
+	vm_offset_t mem = 0;
+
+	if (adreno_core_space.tables != NULL) {
+		return;
+	}
+	if (!PE_parse_boot_argn("gpu_full_tables", &full, sizeof(full))) {
+		full = adreno_is_a650() ? 1 : 0;
+	}
+	if (full != 1) {
+		return;
+	}
+	if (kmem_alloc(kernel_map, &mem, round_page(CORE_FULL_TABLES * sizeof(struct gpu_table)),
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || mem == 0) {
+		printf("adreno: gpu_full_tables=1: no memory for the index, keeping %u tables\n", SPACE_TABLES);
+		return;
+	}
+	adreno_core_space.tables = (struct gpu_table *)mem;
+	adreno_core_space.table_limit = CORE_FULL_TABLES;
+	printf("adreno: gpu_full_tables=1: 3D table limit %u, index %u bytes\n",
+	    adreno_core_space.table_limit, (unsigned)(CORE_FULL_TABLES * sizeof(struct gpu_table)));
+}
+
 uint64_t *
 adreno_space_new_table(struct gpu_space *space)
 {
@@ -218,12 +250,21 @@ adreno_space_new_table(struct gpu_space *space)
 	static unsigned spare_left;
 	uint64_t *table;
 
-	if (space->table_count == SPACE_TABLES) {
+	if (space->tables == NULL) {
+		space->tables = space->original;
+		space->table_limit = SPACE_TABLES;
+	}
+	if (space->table_count >= space->table_limit) {
+		space->map_failure = "table-limit";
+		space->table_kr = 0;
 		return NULL;
 	}
 	if (spare_left == 0) {
-		if (kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-		    KERN_SUCCESS) {
+		int kr = kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+
+		if (kr != KERN_SUCCESS) {
+			space->map_failure = "table-alloc";
+			space->table_kr = kr;
 			return NULL;
 		}
 		spare_left = PAGE_SIZE / 4096;
@@ -237,6 +278,9 @@ adreno_space_new_table(struct gpu_space *space)
 	 */
 	space->tables[space->table_count].changed = true;
 	space->tables[space->table_count++].table = table;
+	if (space->table_count == SPACE_TABLES + 1) {
+		printf("adreno: gpu_full_tables=1: first table beyond the old limit (%u/%u)\n", space->table_count, space->table_limit);
+	}
 	return table;
 }
 
@@ -281,6 +325,10 @@ space_next(struct gpu_space *space, uint64_t *entry, bool make)
 				return space->tables[i].table;
 			}
 		}
+		if (make) {
+			space->map_failure = "table-lookup";
+			space->table_kr = 0;
+		}
 		return NULL;
 	}
 	if (!make) {
@@ -301,7 +349,14 @@ adreno_space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint6
 	bool unmap = phys == 0 && attributes == 0;
 	uint64_t *level2, *level3;
 
+	if (!unmap) {
+		space->map_failure = NULL;
+		space->table_kr = 0;
+	}
 	if (address >> 39) {
+		if (!unmap) {
+			space->map_failure = "address-range";
+		}
 		return false;
 	}
 	if (space->root == NULL && (unmap || (space->root = adreno_space_new_table(space)) == NULL)) {
@@ -329,6 +384,7 @@ adreno_space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint6
 			(void)kll_ref(old_entry & PTE_ADDRESS, (old_entry & KLL_INDEX) != 0, false);
 		}
 		if (!unmap && !kll_ref(phys, (attributes & KLL_INDEX) != 0, true)) {
+			space->map_failure = "llc-ref";
 			return false;
 		}
 		if (!unmap && (attributes & KLL_INDEX) != 0) {

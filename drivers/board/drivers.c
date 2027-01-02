@@ -173,6 +173,9 @@ darwin_drivers_init(void)
 	if (CONFIG_MODEM_SM7325) {
 		darwin_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
 	}
+	if (CONFIG_MODEM_SDX55) {
+		darwin_sdx55_init(); /* boot-arg mdm=1..7: external SDX55 modem on PCIe (board feature "modem-sdx55") */
+	}
 
 	/* sound, and the parts that are looked at or switched by hand */
 	darwin_audio_init();           /* /dev/darwin-audio: what Darwin plays, to a sink */
@@ -226,6 +229,7 @@ darwin_drivers_stop(void)
 	darwin_adsp_stop();
 	darwin_slpi_stop();
 	darwin_mpss_stop();
+	darwin_sdx55_stop();
 }
 
 #define PUT_AWAY(driver)        { #driver, darwin_##driver##_quiesce }
@@ -241,6 +245,7 @@ static const struct {
 	PUT_AWAY(adsp),                /* nor the audio DSP */
 	PUT_AWAY(slpi),                /* nor the sensor DSP */
 	PUT_AWAY(mpss),                /* nor the modem */
+	PUT_AWAY(sdx55),               /* nor the external SDX55 modem */
 	PUT_AWAY(ddr),                 /* the vote for the memory's bandwidth taken away */
 	PUT_AWAY(haptic),              /* the vibration motor's chip back into reset, if it was let out */
 	PUT_AWAY(imu),                 /* the motion sensor's chip powered down, if it was switched on */

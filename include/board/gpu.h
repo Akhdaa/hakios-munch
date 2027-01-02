@@ -27,6 +27,7 @@ extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 descr
 /* A page put at an address, and after the last of a buffer's the tables made seen. */
 bool darwin_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 bool darwin_gpu_map_owned(uint64_t address, uint64_t phys, bool read_only);
+const char *darwin_gpu_map_failure(int *kr_out, uint32_t *tables_used, uint32_t *tables_limit);
 bool darwin_gpu_llc_quarantined(void);
 void darwin_gpu_mapped(void);
 /* false: the SMMU's TLB did not say it had forgotten them -- the pages are to stay the GPU's, not go back */

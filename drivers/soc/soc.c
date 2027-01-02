@@ -47,6 +47,9 @@ static LCK_MTX_DECLARE(darwin_aop_mailbox_lock, &darwin_soc_lock_group);
 static LCK_MTX_DECLARE(darwin_smem_alloc_lock, &darwin_soc_lock_group);
 static LCK_MTX_DECLARE(darwin_rsc_lock, &darwin_soc_lock_group);
 LCK_MTX_DECLARE(darwin_smmu_lock, &darwin_soc_lock_group);
+LCK_SPIN_DECLARE(darwin_gcc_vote_lock, &darwin_soc_lock_group);
+uint32_t darwin_gcc_vote_ours;
+uint8_t darwin_gcc_vote_users[32];
 
 void darwin_rpmh_lock(void) { lck_mtx_lock(&darwin_rsc_lock); }
 void darwin_rpmh_unlock(void) { lck_mtx_unlock(&darwin_rsc_lock); }
