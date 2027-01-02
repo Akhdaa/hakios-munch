@@ -256,9 +256,16 @@ isp_ae(struct isp *isp, const struct darwin_camera_frame *f, const struct isp_st
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {
-		return false;
+		/* Shortest-frame AE recovery at settled exposure (ported from xiongnemo/hakios-alioth27 ec5e115):
+		 * if frame_lines was previously lengthened for low light but the same exposure now fits within
+		 * the shortest frame at analog gain <= 16x, drop back to frame_lines_min to restore full FPS. */
+		if (f->frame_lines <= f->frame_lines_min || now > (double)fast * 16) {
+			return false;
+		}
+		want = now;
+	} else {
+		want = now * pow(ratio, 0.7);
 	}
-	want = now * pow(ratio, 0.7);
 	if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
@@ -599,6 +606,64 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0_
 	memcpy(uv_out, luv, (width + 1) & ~1u);
 }
 
+/* Four-pixel-at-a-time SIMD viewfinder path (ported from xiongnemo/hakios-alioth27 96bced6 and generalized
+ * to all 4 Bayer orders and both full/video YCbCr ranges for munch OV64B40 + IMX596). Keeps exact Q12 LSC
+ * and Q8 CCM rounding matching the scalar path. */
+typedef int32_t isp_quad __attribute__((vector_size(16)));
+
+static inline isp_quad
+preview_gain(const int32_t *u, const int32_t *v, unsigned a, unsigned b, isp_quad fx)
+{
+	isp_quad left = { u[a], u[b], v[a], v[b] };
+	isp_quad right = { u[a + 1], u[b + 1], v[a + 1], v[b + 1] };
+
+	return left + (((right - left) * fx) >> 12);
+}
+
+static void
+preview_pairs(const struct isp *isp, const uint8_t *top[2], size_t stride, int32_t rg[2][3][LSC_W],
+    const uint32_t *col_byte, const uint8_t *col_o, const uint8_t *seg, const uint16_t *weight,
+    const int32_t m[3][3], const int32_t k[9], int32_t oy, int r_idx, int g1, int g2, int b_idx,
+    uint8_t *yo[2], uint8_t *uv, uint32_t width)
+{
+	for (uint32_t x = 0; x < width; x += 2) {
+		int v[4][4];
+		for (int i = 0; i < 4; ++i) {
+			unsigned j = x + (i & 1);
+			cell(top[i >> 1] + col_byte[j], stride, col_o[j] >> 1, v[i]);
+		}
+		isp_quad fx = { weight[x], weight[x + 1], weight[x], weight[x + 1] };
+		unsigned a = seg[x], b = seg[x + 1];
+		isp_quad r = { v[0][r_idx], v[1][r_idx], v[2][r_idx], v[3][r_idx] };
+		isp_quad g = { v[0][g1] + v[0][g2], v[1][g1] + v[1][g2], v[2][g1] + v[2][g2], v[3][g1] + v[3][g2] };
+		isp_quad blue = { v[0][b_idx], v[1][b_idx], v[2][b_idx], v[3][b_idx] };
+		r = (r * preview_gain(rg[0][0], rg[1][0], a, b, fx)) >> 12;
+		g = (g * preview_gain(rg[0][1], rg[1][1], a, b, fx)) >> 13;
+		blue = (blue * preview_gain(rg[0][2], rg[1][2], a, b, fx)) >> 12;
+		isp_quad y = { oy, oy, oy, oy };
+		int32_t sum[3];
+		for (int c = 0; c < 3; ++c) {
+			isp_quad ix = (r * m[c][0] + g * m[c][1] + blue * m[c][2] + 128) >> 8;
+			ix &= ~(ix < 0);
+			ix |= ix > 4095;
+			ix &= 4095;
+			isp_quad p = { isp->gamma[ix[0]], isp->gamma[ix[1]], isp->gamma[ix[2]], isp->gamma[ix[3]] };
+			y += p * k[c];
+			sum[c] = p[0] + p[1] + p[2] + p[3];
+		}
+		y >>= 16;
+		yo[0][x] = (uint8_t)y[0];
+		yo[0][x + 1] = (uint8_t)y[1];
+		yo[1][x] = (uint8_t)y[2];
+		yo[1][x + 1] = (uint8_t)y[3];
+		for (int c = 0; c < 2; ++c) {
+			const int32_t *w = k + 3 + 3 * c;
+			int32_t z = (w[0] * sum[0] + w[1] * sum[1] + w[2] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+			uv[x + c] = (uint8_t)(z < 0 ? 0 : z > 255 ? 255 : z);
+		}
+	}
+}
+
 /*
  * The moving picture the quick way: the same picture as render_line() and nv12_pair() make of the
  * nearest cell for each pixel (the picture no larger than the crop's cells), in whole numbers and in
@@ -701,55 +766,59 @@ render_nv12_nearest(const struct isp *isp, const struct darwin_camera_frame *f, 
 				}
 			}
 		}
-		int32_t sum[3] = { 0, 0, 0 };
-		for (uint32_t x = 0; x < width; x++) {
-			const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
+		if (second && (width & 1u) == 0) {
+			preview_pairs(isp, top, f->stride, rg, col_byte, col_o, col_seg, col_fx, m, k, oy, r, g1, g2, b, yo, uvo, width);
+		} else {
+			int32_t sum[3] = { 0, 0, 0 };
+			for (uint32_t x = 0; x < width; x++) {
+				const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
 
-			for (int l = 0; l < 2; l++) {
-				const uint8_t *g0 = top[l] + cb, *gl = g0 + f->stride;
-				int v[4];
+				for (int l = 0; l < 2; l++) {
+					const uint8_t *g0 = top[l] + cb, *gl = g0 + f->stride;
+					int v[4];
 
-				v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
-				v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
-				v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
-				v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
-				for (int i = 0; i < 4; i++) {
-					v[i] = v[i] < 0 ? 0 : v[i];
+					v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
+					v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
+					v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
+					v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
+					for (int i = 0; i < 4; i++) {
+						v[i] = v[i] < 0 ? 0 : v[i];
+					}
+					const int32_t (*q)[LSC_W] = rg[l];
+					int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * (int32_t)fx) >> 12);
+					int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * (int32_t)fx) >> 12);
+					int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * (int32_t)fx) >> 12);
+					int32_t R = (v[r] * gr) >> 12, G = ((v[g1] + v[g2]) * gg) >> 13, B = (v[b] * gb) >> 12;
+					uint8_t px[3];
+
+					for (int c = 0; c < 3; c++) {
+						int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
+
+						px[c] = isp->gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+					}
+					if (yo[l] != NULL) {
+						yo[l][x] = (uint8_t)((k[0] * px[0] + k[1] * px[1] + k[2] * px[2] + oy) >> 16);
+					}
+					/* (a picture of an odd height: its last line counted twice for the chroma, as nv12_pair() has it) */
+					sum[0] += px[0];
+					sum[1] += px[1];
+					sum[2] += px[2];
 				}
-				const int32_t (*q)[LSC_W] = rg[l];
-				int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * (int32_t)fx) >> 12);
-				int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * (int32_t)fx) >> 12);
-				int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * (int32_t)fx) >> 12);
-				int32_t R = (v[r] * gr) >> 12, G = ((v[g1] + v[g2]) * gg) >> 13, B = (v[b] * gb) >> 12;
-				uint8_t px[3];
+				if ((x & 1) == 1 || x + 1 == width) {
+					if ((x & 1) == 0) {
+						/* (an odd width: the last column counted twice) */
+						sum[0] *= 2;
+						sum[1] *= 2;
+						sum[2] *= 2;
+					}
+					int32_t cbv = (k[3] * sum[0] + k[4] * sum[1] + k[5] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+					int32_t crv = (k[6] * sum[0] + k[7] * sum[1] + k[8] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+					uint32_t ux = x & ~1u;
 
-				for (int c = 0; c < 3; c++) {
-					int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
-
-					px[c] = isp->gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+					uvo[ux] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
+					uvo[ux + 1] = (uint8_t)(crv < 0 ? 0 : crv > 255 ? 255 : crv);
+					sum[0] = sum[1] = sum[2] = 0;
 				}
-				if (yo[l] != NULL) {
-					yo[l][x] = (uint8_t)((k[0] * px[0] + k[1] * px[1] + k[2] * px[2] + oy) >> 16);
-				}
-				/* (a picture of an odd height: its last line counted twice for the chroma, as nv12_pair() has it) */
-				sum[0] += px[0];
-				sum[1] += px[1];
-				sum[2] += px[2];
-			}
-			if ((x & 1) == 1 || x + 1 == width) {
-				if ((x & 1) == 0) {
-					/* (an odd width: the last column counted twice) */
-					sum[0] *= 2;
-					sum[1] *= 2;
-					sum[2] *= 2;
-				}
-				int32_t cbv = (k[3] * sum[0] + k[4] * sum[1] + k[5] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
-				int32_t crv = (k[6] * sum[0] + k[7] * sum[1] + k[8] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
-				uint32_t ux = x & ~1u;
-
-				uvo[ux] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
-				uvo[ux + 1] = (uint8_t)(crv < 0 ? 0 : crv > 255 ? 255 : crv);
-				sum[0] = sum[1] = sum[2] = 0;
 			}
 		}
 		memcpy(y + (size_t)row * y_stride, yline[0], width);

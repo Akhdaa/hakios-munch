@@ -316,6 +316,9 @@ flashlight_init(void)
 
 static bool camera;                     /* /dev/darwin-camera is there */
 extern OSStatus darwin_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
+#ifdef DARWIN_IOS27
+#include "camera_iris.h"
+#endif
 
 typedef id (*factory_fn)(Class, SEL, void *);
 static factory_fn original_factory;
@@ -551,6 +554,9 @@ camera_init(void)
 	replace("FigCaptureSourceVideoFormat", "usesPacked10BitFirmwareStillImageOutputPixelFormat", "B@:",
 	    (IMP)no_packed_stills, NULL);
 	replace("FigCaptureSourceVideoFormat", "isHDRSupported", "B@:", (IMP)no_hdr, NULL);
+#ifdef DARWIN_IOS27
+	camera_iris_install(false);
+#endif
 	replace("BWGNRNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)gnr_render, NULL);
 	/*
 	 * The preview stitcher joins the wide camera's preview with the ultra wide's (the frame's outside); there is
