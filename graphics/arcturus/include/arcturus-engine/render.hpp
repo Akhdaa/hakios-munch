@@ -319,6 +319,7 @@ struct RenderPass {
     // the stencil attachment (MTLRenderPassStencilAttachmentDescriptor): the depth texture itself when it is a
     // Depth32Float_Stencil8 one (its S8 plane), or none; Metal's defaults DontCare / DontCare / 0
     const Texture* stencil = nullptr;
+    bool standaloneStencil = false;
     LoadAction stencilLoad = LoadAction::kDontCare;
     StoreAction stencilStore = StoreAction::kDontCare;
     uint32_t clearStencil = 0;
@@ -349,6 +350,7 @@ struct StencilState {
 struct Draw {
     Primitive primitive = Primitive::kTriangle;  // step one: kTriangle and kTriangleStrip (DI_PT_TRILIST / DI_PT_TRISTRIP)
     uint32_t cullMode = 0;                       // MTLCullMode: None 0, Front 1, Back 2
+    uint32_t depthClipMode = 0;                  // MTLDepthClipMode: Clip 0, Clamp 1
     uint32_t winding = 0;                        // MTLWinding, the front face's: Clockwise 0, CounterClockwise 1 (in Metal's y-up NDC)
     uint32_t vertexStart = 0;                    // VFD_INDEX_OFFSET: added to vertex_id by VFD_ADD_OFFSET.VERTEX (the static table)
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused

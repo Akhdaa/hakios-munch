@@ -42,18 +42,19 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	const double now = needTime ? hm_now() : 0.0;
 
 	if (hm_timeline_on()) {
-		hm_timeline([self darwinCreatedAt], [self GPUStartTime], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
+		hm_timeline([self darwinCreatedAt], [self darwinCommittedAt], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
 	}
 	if (hm_touch_lat_on()) {
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self darwinCreatedAt] * 1e6,
-			[self GPUStartTime] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
+			[self darwinCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
 	if (hm_fps_on()) {
-		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
+		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self darwinCommittedAt], cb);
 	}
 	/* arcturus-engine's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	@autoreleasepool {
+		[self darwinPublishInline];
 		[self darwinCompletedNow];
 	}
 	[self release];
@@ -248,6 +249,7 @@ HM_REFUSES_OUT_LOUD
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
+		arcturus_engine_cb_set_gpu_timing(_cb, 1);
 		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
@@ -314,6 +316,8 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
+	if (_enqueued && !_committed) [_queue darwinWithdraw:&_ticket];
+	if (_scheduledGroup != NULL) dispatch_release(_scheduledGroup);
 	[self darwinPaySlot];
 	if (_cb != NULL) {
 		arcturus_engine_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
@@ -374,14 +378,23 @@ HM_REFUSES_OUT_LOUD
 	return nil;
 }
 
-/* The times Metal reports: the start is when the work was committed (host clock), the end that plus what the GPU
- * says it took (arcturus_engine_cb_gpu_nanoseconds: commit to fence). The kernel's times are the same two numbers --
- * there is no separate kernel scheduler clock to read on this port. */
-- (CFTimeInterval)GPUStartTime    { return _committedAt; }
+/* Real host uptime and 19.2 MHz CP counter GPU bounds (QueueClock::observe). */
 - (double)darwinCreatedAt         { return _createdAt; }
-- (CFTimeInterval)GPUEndTime      { return _committedAt + (double)arcturus_engine_cb_gpu_nanoseconds(_cb) / 1e9; }
-- (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
-- (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
+- (double)darwinCommittedAt       { return _committedAt; }
+- (CFTimeInterval)kernelStartTime { return (double)arcturus_engine_cb_host_times(_cb).submit / 1e9; }
+- (CFTimeInterval)kernelEndTime   { return (double)arcturus_engine_cb_host_times(_cb).accepted / 1e9; }
+- (CFTimeInterval)GPUStartTime
+{
+	struct arcturus_engine_device_times t = arcturus_engine_cb_device_times(_cb);
+	if (t.sampled && hm_fps_on()) {
+		HM_ONCE("GPU time: command processor counter, 19.2 MHz\n");
+	}
+	return (double)t.start / 1e9;
+}
+- (CFTimeInterval)GPUEndTime
+{
+	return (double)arcturus_engine_cb_device_times(_cb).end / 1e9;
+}
 
 /* --- the encoders --- */
 
@@ -510,13 +523,19 @@ hm_ahead_on(void)
 
 /* --- ordering --- */
 
-/* Metal's -enqueue reserves this buffer's place in the queue's order before it is committed. arcturus-engine runs
- * command buffers in COMMIT order, so a buffer enqueued first and committed second runs second: said once, because
- * that is the one case where the order an application asked for is not the order it gets. */
 - (void)enqueue
 {
-	HM_ONCE("a command buffer was enqueued; this plug-in runs command buffers in the order they are COMMITTED, so a "
-		"place reserved by enqueue is not kept\n");
+	@synchronized (self) {
+		if (!_committed && !_enqueued) _enqueued = [_queue darwinReserve:&_ticket required:YES];
+	}
+}
+
+- (void)darwinPublishInline
+{
+	if (!arc_claim_submission(&_inlinePending)) return;
+	dispatch_semaphore_signal(_sent);
+	[self darwinDeliverScheduled];
+	[_queue darwinWithdraw:&_ticket];
 }
 
 - (void)darwinTurnAtCommit:(id)texture
@@ -530,11 +549,21 @@ hm_ahead_on(void)
 	HM_MAIN_TIMED("commit");
 	BOOL met = YES;
 
-	if (_committed) {
-		HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
-		return;
-	}
 	@synchronized (self) {
+		if (_committed) {
+			HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
+			return;
+		}
+		for (NSArray *w in _waits) {
+			met = met && [[w objectAtIndex:0] darwinReached:[[w objectAtIndex:1] unsignedLongLongValue]];
+		}
+		if (_enqueued || [_queue darwinReserve:&_ticket required:!met]) {
+			_sent = dispatch_semaphore_create(0);
+			if ([_scheduled count]) {
+				_scheduledGroup = dispatch_group_create();
+				dispatch_group_enter(_scheduledGroup);
+			}
+		}
 		_committed = YES;
 	}
 	const BOOL trackCommitTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on() || hm_canary_on();
@@ -567,29 +596,38 @@ hm_ahead_on(void)
 		[t darwinTurnInto:_cb];
 	}
 	[self retain];
-	for (NSArray *w in _waits) {
-		met = met && [[w objectAtIndex:0] darwinReached:[[w objectAtIndex:1] unsignedLongLongValue]];
-	}
+	const BOOL here = _enqueued && _sent != NULL && [_queue darwinCanSubmitHere:&_ticket waits:[_waits count] != 0];
 	if (hm_fps_on()) {
-		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue darwinDeferring]);
+		hm_fps_encoded(_committedAt - _createdAt, _sent != NULL && !here);
 	}
-	if (!met || [_queue darwinDeferring]) {
-		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
+	if (here) {
+		[self retain];
+		__atomic_store_n(&_inlinePending, 1u, __ATOMIC_RELEASE);
+		const double began = hm_fps_on() ? hm_now() : 0.0;
+		if (hm_ahead_on() && !_surfacesUnknown && _surfaceCount != 0) {
+			(void)arcturus_engine_cb_commit_ahead(_cb, hm_completed, self, _surfaces, _surfaceCount);
+		} else {
+			arcturus_engine_cb_commit(_cb, hm_completed, self);
+		}
+		if (began != 0.0) hm_fps_commit(hm_now() - began);
+		[self darwinPublishInline];
+		[self release];
+		return;
+	}
+	if (_sent != NULL) {
+		/* Submit in reservation order once every event this buffer waits for has arrived. */
 		NSArray *waits = [_waits copy];
 
-		_sent = dispatch_semaphore_create(0);
 		_wasHeld = YES;
 		[self retain];
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
 		const unsigned promised = hm_ahead_on() && !_surfacesUnknown ? arcturus_engine_cb_work_promised(_cb, _surfaces, _surfaceCount) : 0;
-		[_queue darwinDefer:^{
+		[_queue darwinReady:&_ticket commit:^{
 			for (NSArray *w in waits) {
 				[[w objectAtIndex:0] darwinWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
 			{
-				/* (how often and how long the GPU gets a command buffer later than its commit: whatever was shown meanwhile
-				 * did not have it -- metal_canary says each one) */
 				static unsigned held;
 				const unsigned n = __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED);
 				if (hm_canary_on() && (n <= 60 || (n & (n - 1)) == 0)) {
@@ -693,23 +731,27 @@ hm_ahead_on(void)
 	[self commit];
 }
 
+- (BOOL)darwinCommitStarted
+{
+	@synchronized (self) { return _committed; }
+}
+
+- (void)darwinWaitScheduledHandlers
+{
+	if (_scheduledGroup && dispatch_get_specific(&hm_delivery_key) != _queue) {
+		dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+	}
+}
+
 - (void)waitUntilScheduled
 {
 	HM_MAIN_TIMED("waitUntilScheduled");
-	if (!_committed) {
+	if (![self darwinCommitStarted]) {
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; ArcturusEngine returns "
 			"immediately\n");
 		return;
 	}
-	/*
-	 * Not "committed, so scheduled": a commit held for an event goes to the GPU from the queue's serial queue later
-	 * (_sent), and with deferred recording even an immediate one is only posted to the queue's recording thread. A
-	 * caller that hands the drawing on after this -- CoreAnimation does with an app's snapshot -- had another queue's
-	 * frame reach the kernel first and show the picture half drawn: the first frames of an app's close, the card's
-	 * lower part missing below a straight line (30.11, filmed; the switcher's snapshot without its title, 29.11, the
-	 * same race seen from the processor's side). So: until the commit has run and reached the kernel.
-	 */
-	if (hm_sched_old()) {
+	if (hm_sched_old() && _sent == NULL) {
 		return;
 	}
 	if (_sent != NULL) {
@@ -717,12 +759,13 @@ hm_ahead_on(void)
 		dispatch_semaphore_signal(_sent);
 	}
 	arcturus_engine_cb_wait_scheduled(_cb);
+	[self darwinWaitScheduledHandlers];
 }
 
 - (void)waitUntilCompleted
 {
 	HM_MAIN_TIMED("waitUntilCompleted");
-	if (!_committed) {
+	if (![self darwinCommitStarted]) {
 		HM_ONCE("a command buffer was waited on before it was committed; ArcturusEngine returns immediately\n");
 		return;
 	}
@@ -735,6 +778,7 @@ hm_ahead_on(void)
 		const double began = hm_now();
 
 		arcturus_engine_cb_wait(_cb);   /* returns after the completion callback has run: the handlers are delivered by then */
+		[self darwinWaitScheduledHandlers];
 		hm_fps_waited(hm_now() - began);
 	}
 }
@@ -765,7 +809,7 @@ hm_ahead_on(void)
 		[scheduled release];
 		return;
 	}
-	if (hm_sched_old()) {
+	if (hm_sched_old() && !_scheduledGroup) {
 		for (id handler in scheduled) {
 			[self darwinDeliver:(MTLCommandBufferHandler)handler];
 		}
@@ -775,12 +819,14 @@ hm_ahead_on(void)
 	/* (once the commit has reached the kernel, as -waitUntilScheduled waits for: off this thread, which a deferred
 	 * recording leaves free to go on, and in order with whatever the handlers tell) */
 	[self retain];
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+	dispatch_queue_t delivery = _scheduledGroup ? [_queue darwinScheduleDelivery] : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+	dispatch_async(delivery, ^{
 		arcturus_engine_cb_wait_scheduled(_cb);
 		for (id handler in scheduled) {
 			[self darwinDeliver:(MTLCommandBufferHandler)handler];
 		}
 		[scheduled release];
+		if (_scheduledGroup) dispatch_group_leave(_scheduledGroup);
 		[self release];
 	});
 }

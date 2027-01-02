@@ -56,7 +56,7 @@
 		[_textures[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_samplers[i] release];
+		hm_slot_reset(&_samplers[i]);
 	}
 	[_scratch release];
 	[super dealloc];
@@ -212,7 +212,7 @@
 	}
 }
 
-- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+- (void)darwinSetSampler:(id)sampler atIndex:(NSUInteger)index lod:(const float *)lod
 {
 	if (index >= HM_MAX_SAMPLERS) {
 		hm_print("refused: sampler index %lu is past ArcturusEngine's table of %d\n", (unsigned long)index, HM_MAX_SAMPLERS);
@@ -225,12 +225,18 @@
 		snprintf(_refused, sizeof(_refused), "the sampler at index %lu is not this device's", (unsigned long)index);
 		return;
 	}
-	[sampler retain];
-	[_samplers[index] release];
-	_samplers[index] = sampler;
+	if (!hm_slot_bind(&_samplers[index], sampler, lod)) {
+		snprintf(_refused, sizeof(_refused), "compute sampler %lu: %s", (unsigned long)index, arcturus_engine_error());
+		return;
+	}
 	if (sampler != nil && index + 1 > _highestSampler) {
 		_highestSampler = (unsigned)index + 1;
 	}
+}
+
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+{
+	[self darwinSetSampler:sampler atIndex:index lod:NULL];
 }
 
 - (void)setSamplerStates:(const id *)samplers withRange:(NSRange)range
@@ -240,19 +246,10 @@
 	}
 }
 
-/* The LOD clamps narrow a sampler's range per binding; on this GPU they are TEX_SAMP_1's MIN_LOD/MAX_LOD (Mesa
- * fd6_texture.cc:285-286), which arcturus-engine computes once per sampler state and the C interface takes no per-binding
- * variant of yet. So the sampler is bound as made, and the clamps are applied only when they ask for nothing the default
- * does not already give: a minimum of 0 and a maximum at or beyond 1000 (Metal's FLT_MAX default, far past any level a
- * one-level texture has). Anything narrower is said once, not silently dropped. */
 - (void)setSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	if (!(lodMinClamp == 0.0f && lodMaxClamp >= 1000.0f)) {
-		HM_ONCE("a sampler was bound with LOD clamps %g..%g at index %lu; this plug-in binds the sampler as it was made and "
-			"does NOT apply per-binding clamps yet (the textures here have one level, which the clamps could only hide)\n",
-			(double)lodMinClamp, (double)lodMaxClamp, (unsigned long)index);
-	}
-	[self setSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self darwinSetSampler:sampler atIndex:index lod:lod];
 }
 
 - (void)setSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
@@ -328,7 +325,7 @@
 		textures[i] = _textures[i] != nil ? [_textures[i] darwinTexture] : NULL;
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
-		samplers[i] = _samplers[i] != nil ? [_samplers[i] darwinSampler] : NULL;
+		samplers[i] = hm_slot_sampler(&_samplers[i]);
 	}
 	/* arcturus-engine judges the bindings against the kernel's own declaration (a missing buffer, texture or sampler, an
 	 * offset that is not a multiple of 4, a size the metadata contradicts, a texture whose format is not the kernel's

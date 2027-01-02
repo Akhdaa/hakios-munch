@@ -237,8 +237,9 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 		HM_ONCE("a texture was asked for with usage Unknown (0); it is given shader read, shader write and render target, the "
 			"three uses one has here\n");
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
-			usage = MTLTextureUsageRenderTarget;   /* a depth texture is tiled and is an attachment alone (arcturus-engine's texture.hpp) */
+		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+		    [descriptor pixelFormat] == MTLPixelFormatStencil8) {
+			usage = MTLTextureUsageRenderTarget;   /* a depth/stencil texture is tiled and is an attachment alone */
 		}
 		{
 			unsigned bw = 1, bh = 1, bytes = 0;
@@ -251,6 +252,9 @@ hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 				usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 			}
 		}
+	}
+	if ([descriptor pixelFormat] == MTLPixelFormatStencil8 && (usage & MTLTextureUsageShaderWrite)) {
+		return hm_refuse_texture(@"Stencil8 cannot be a shader write target");
 	}
 	/* Memoryless is a render target an Apple GPU keeps in tile memory alone, its contents undefined past the pass. This GPU
 	 * draws into memory (sysmem), so the texture is given memory like any other: what Metal leaves undefined is kept, which

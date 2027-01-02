@@ -5,6 +5,7 @@
 #include "arcturus-engine/texture.hpp"
 
 #include <algorithm>
+#include <time.h>
 #include <atomic>
 #include <cerrno>
 #include <map>
@@ -374,15 +375,27 @@ bool CommandBuffer::fail(const std::string& why) {
     return false;
 }
 
+void CommandBuffer::setProfile(bool on) {
+    profile_ = on;
+    if (on) setGpuTiming(true);
+}
+
+void CommandBuffer::setGpuTiming(bool on) {
+    if (on && !counterPair_ && recorder_ == nullptr && stream_.words().empty()) {
+        stamp(2 * kMaxProfiled);
+        counterPair_ = profileStamps_ != nullptr;
+    }
+}
+
 void CommandBuffer::stamp(uint32_t slot) {
     if (profileStamps_ == nullptr) {
         std::string why;
-        profileStamps_ = queue_.takeBuffer(16 * kMaxProfiled, &why);
+        profileStamps_ = queue_.takeBuffer(16 * (kMaxProfiled + 1), &why);
         if (profileStamps_ == nullptr) {
             profile_ = tuning_ = false;
             return;
         }
-        memset(profileStamps_->contents(), 0, 16 * kMaxProfiled);
+        memset(profileStamps_->contents(), 0, 16 * (kMaxProfiled + 1));
         keep(profileStamps_);
     }
     const uint64_t at = profileStamps_->gpuAddress() + 8ull * slot;
@@ -868,6 +881,38 @@ std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
     return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined, error);
 }
 
+static uint64_t hostUptimeNs(Gpu& gpu) {
+#if defined(__APPLE__)
+    (void)gpu;
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return uint64_t(gpu.transport().nowNs());
+#endif
+}
+
+CommandBuffer::DeviceTimes QueueClock::observe(CommandBuffer::HostTimes host, uint64_t start, uint64_t end) {
+    const uint64_t floor = std::max(previous_, host.accepted);
+    CommandBuffer::DeviceTimes t{floor, host.fence, false};
+    if (start && end > start && end - start <= UINT64_MAX / 625) {
+        const uint64_t duration = (end - start) * 625 / 12;
+        if (duration <= host.fence - host.submit) {
+            uint64_t projected = host.fence;
+            if (tick_ && start >= tick_ && end - tick_ <= UINT64_MAX / 625) {
+                const uint64_t delta = (end - tick_) * 625 / 12;
+                if (delta <= host.fence - uptime_ && uptime_ + delta >= host.submit)
+                    projected = uptime_ + delta;
+            }
+            tick_ = end;
+            uptime_ = projected;
+            t.end = std::max(floor, projected);
+            t.start = std::max(floor, t.end - std::min(t.end, duration));
+            t.sampled = true;
+        }
+    }
+    previous_ = t.end;
+    return t;
+}
+
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->committedAt_ = gpu_.transport().nowNs();
     if (!cb->error_.empty()) {
@@ -877,7 +922,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     if (cb->recorder_ != nullptr) {
         std::unique_lock<std::mutex> g(lock_);
         cb->status_ = CommandBuffer::kCommitted;
+        cb->hostTimes_.submit = hostUptimeNs(gpu_);
         const int e = gpu_.run([work = cb->recorder_] { work->run(); }, cb->uses_, &cb->fence_);
+        cb->hostTimes_.accepted = hostUptimeNs(gpu_);
         if (e != 0) {
             cb->error_ = std::string("the processor's queue refused the work: ") + strerror(e);
             g.unlock();
@@ -893,6 +940,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
+    if (cb->counterPair_) {
+        cb->stamp(2 * CommandBuffer::kMaxProfiled + 1);
+        cb->stream_.waitMemWrites();
+    }
     const std::vector<uint32_t>& w = cb->stream_.words();
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
@@ -919,7 +970,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
     cb->faultsAtCommit_ = gpu_.faults();
+    cb->hostTimes_.submit = hostUptimeNs(gpu_);
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
+    cb->hostTimes_.accepted = hostUptimeNs(gpu_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
@@ -952,6 +1005,7 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
         // (the processor does not hang, it is slow: its work is waited for however long it takes)
         while (e == ETIMEDOUT && gpu_.isProcessor()) e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        cb->hostTimes_.fence = hostUptimeNs(gpu_);
         cb->completedAt_ = gpu_.transport().nowNs();
         // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
@@ -980,6 +1034,14 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             g.lock();
             quarantined_.push_back(cb);
             g.unlock();
+        }
+        if (e == 0) {
+            const uint64_t* pair = cb->counterPair_ && cb->profileStamps_ != nullptr
+                ? static_cast<const uint64_t*>(cb->profileStamps_->contents()) + 2 * CommandBuffer::kMaxProfiled
+                : nullptr;
+            cb->deviceTimes_ = clock_.observe(cb->hostTimes_, pair ? pair[0] : 0, pair ? pair[1] : 0);
+        } else {
+            clock_ = QueueClock{};
         }
         cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
         g.lock();

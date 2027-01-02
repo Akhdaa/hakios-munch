@@ -16,7 +16,7 @@
 
 /* Where a pointer points. AIR's address spaces say which kind of memory;
  * which buffer, and the byte offset into it, the translator tracks itself
- * (graphics/arcturus/docs/air.md section 3): no pointer in the corpus is ever stored to
+ * (components/metal/docs/air.md section 3): no pointer in the corpus is ever stored to
  * memory or cast to an integer, so a pointer never has to become a number.
  */
 enum air_ptr_class {
@@ -26,7 +26,7 @@ enum air_ptr_class {
    AIR_PTR_SHARED,        /* threadgroup memory */
    AIR_PTR_SCRATCH,       /* an alloca, or a program-scope variable */
    AIR_PTR_CONSTANT_DATA, /* a constant global: nir->constant_data */
-   AIR_PTR_FUNCTION_CONSTANT, /* a function constant: .binding is its index */
+   AIR_PTR_FUNCTION_CONSTANT, /* .binding indexes air_ctx.constant_bindings */
    AIR_PTR_TEXTURE,       /* a texture handle; offset unused */
    AIR_PTR_SAMPLER,       /* a sampler handle */
 
@@ -55,15 +55,24 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* Direct array<T,N> arguments. Each eight-byte handle in the wrapper
+    * array names one slot, starting at .binding. */
+   AIR_PTR_TEXTURE_ARRAY,
+   AIR_PTR_SAMPLER_ARRAY,
+
+   /* Only the ICB intrinsics may write through this descriptor. */
+   AIR_PTR_COMMAND_BUFFER,
 };
 
 struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
+   uint8_t array_length;             /* direct texture or sampler arrays only */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
-   nir_variable *local;              /* non-escaping numeric alloca, offset relative to this array */
+   nir_variable *local;             /* non-escaping numeric alloca, offset relative to this array */
    nir_def *is_null;                 /* a carried phi one of whose operands is `null`: true when
                                       * that one was taken (resolve_pointer_phi); NULL: never null */
 };
@@ -80,7 +89,7 @@ enum air_val_kind {
     * CHOSEN at run time has no such resolution, so the choice itself is kept
     * and made where the pointer is used. A pointer STORED to memory is the
     * other half of the same problem and has no form here at all -- see
-    * graphics/arcturus/docs/air.md section 3 for what that costs.
+    * components/metal/docs/air.md section 3 for what that costs.
     */
 
    /* `select i1 %c, ptr %a, ptr %b`: .def is the condition and .elems[0..1]
@@ -88,11 +97,21 @@ enum air_val_kind {
     * values, which is the only form NIR has; that is why it leaves a note.
     */
    AIR_VAL_PTR_SELECT,
+
+   /* A NUMBER in a local that also holds a pointer (AIR_PTR_SLOT): .var, a
+    * variable of the shader's, so that a store in a branch, in a loop, or in a
+    * function the local's address was handed to is seen by whoever loads it
+    * after. .def is what the store in .block gave it, for a load in that same
+    * block. Only inside a slot: a load of it is an AIR_VAL_SSA (slot_read).
+    */
+   AIR_VAL_VAR,
 };
 
 struct air_val {
    enum air_val_kind kind;
    nir_def *def;
+   nir_variable *var;
+   const void *block;
    struct air_ptr ptr;
    unsigned num_elems;
    struct air_val **elems;
@@ -106,11 +125,12 @@ struct air_val {
  * itself, while a texture or sampler member is a one-field
  * `metal::texture2d` / `metal::sampler` wrapper whose field sits at byte 0 of
  * it -- so the extra `getelementptr` into the wrapper adds nothing to the
- * offset and resolves by the same lookup (graphics/arcturus/docs/air.md section 8.2).
+ * offset and resolves by the same lookup (components/metal/docs/air.md section 8.2).
  */
 struct air_argbuf_member {
    uint64_t offset;        /* bytes from the start of the set: the KEY */
    enum air_resource_kind kind;
+   unsigned array_count;    /* first member of an expanded descriptor array only */
    unsigned metal_id;      /* the member's own air.location_index: Metal's [[id(n)]] */
    unsigned index;         /* the flat per-kind index this frontend allocated */
 
@@ -122,6 +142,7 @@ struct air_argbuf_member {
     */
    unsigned addrspace;
    bool read, write;
+   bool command_buffer;
    const char *name, *type_name;
    const struct air_md *node;   /* the member's own air.indirect_argument descriptor */
 
@@ -253,6 +274,16 @@ struct air_ctx {
       unsigned bit_size;
    } *global_plan;
 
+   /* A Metal index belongs to its module. Give each declaration its own
+    * binding so a pointer passed to a callee keeps its original meaning.
+    */
+   struct air_constant_binding {
+      const struct air_module *module;
+      unsigned index;
+      const struct air_constant_value *value;
+   } *constant_bindings;
+   unsigned num_constant_bindings;
+
    /* The translation-time slots: locals and read-only globals that hold a
     * POINTER. Grown as allocas are met; the read-only globals reserve theirs
     * in plan_globals, before any body is translated, and materialise_globals
@@ -261,6 +292,7 @@ struct air_ctx {
     */
    struct air_slot {
       struct air_val *val;
+      struct air_targets *targets;       /* complete, immutable local dispatch table */
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
    } *slots;
@@ -272,6 +304,16 @@ struct air_ctx {
     * (fixed_frag_lph_cph) wants one zero texture and not fifteen.
     */
    int null_texture_index;
+   bool made_slot_vars;          /* a slot has numbers in it: AIR_VAL_VAR */
+
+   /* The program-scope resources of the entry point's module, `constant
+    * texture2d<half> lut [[texture(9)]];` outside any function (named by
+    * !air.global_bindings): what each such global stands for. */
+   struct air_bound_global {
+      const struct air_global *global;
+      struct air_val *val;
+   } *bound_globals;
+   unsigned num_bound_globals;
 
    /* what the entry point's parameters are */
    unsigned num_params;
@@ -288,9 +330,30 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool gated;             /* not in this specialisation (note_gated): what is returned here goes nowhere */
+      int target_plus1;       /* a colour target whose number is computed: c->m->globals[target_plus1 - 1] */
+      int predicate;          /* that one's air.function_constant global, or -1 */
    } *outputs;
 
-   struct set *local_arrays;         /* entry allocas whose full set of uses is word-addressable */
+   /* framebuffer fetches of a target whose number is computed, made once it is known (resolve_late_targets) */
+   struct air_late_target {
+      unsigned param;         /* c->params[param], a zero until then */
+      const struct air_md *node;
+      const struct air_type *type;
+      int global;             /* the number: c->m->globals[global] */
+      int predicate;          /* the argument's air.function_constant global, or -1 */
+   } late_targets[8];
+   unsigned num_late_targets;
+
+   /* What the interface declares of a kind not served here, but behind a function
+    * constant (note_gated): absent, once the constant is known to be false. */
+   struct air_gated {
+      int predicate;          /* c->m->globals[predicate] */
+      const char *key;        /* what it would be: "air.imageblock_data" */
+   } gated[64];
+   unsigned num_gated;
+
+   struct set *local_arrays;        /* entry allocas whose full set of uses is word-addressable */
    bool made_local_arrays;
    unsigned scratch_size;
    unsigned shared_size;
@@ -332,6 +395,9 @@ struct air_ctx {
    struct hash_table *globals;
 
    char error[256];
+
+   unsigned target_arms;   /* limit expansion before inlining */
+   bool in_target;          /* no nesting or recursion through a table */
 };
 
 bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
@@ -379,6 +445,11 @@ int air_null_texture_slot(struct air_ctx *c);
  * shader's, and nothing a sample may name */
 #define AIR_READ_SAMPLER_BINDING 0xfffffffeu
 
+/* A local that holds a pointer (AIR_PTR_SLOT): is this one, and a memcpy with
+ * one at either end, member by member (src NULL: cleared). */
+bool air_is_slot(const struct air_val *v);
+bool air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes, const void *block);
+
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
@@ -386,6 +457,7 @@ bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *
 struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
 
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */
+bool air_grid_query(struct air_ctx *c, const struct air_inst *in, const char *name, bool *handled);
 bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
 /* a call of a function defined in this module, folded in by nir_inline_functions */
 bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);

@@ -90,6 +90,9 @@ HM_REFUSES_OUT_LOUD
 	if (_deferred != NULL) {
 		dispatch_release(_deferred);   /* every block on it holds a command buffer, which holds this queue: none is left */
 	}
+	if (_scheduleDelivery != NULL) {
+		dispatch_release(_scheduleDelivery);
+	}
 	[super dealloc];
 }
 
@@ -187,26 +190,68 @@ HM_REFUSES_OUT_LOUD
 	return ivar != NULL ? (dispatch_queue_t)object_getIvar(self, ivar) : _completionQueue;
 }
 
-/* A command buffer that waits for an event is committed to the GPU on _deferred once the value has come; every buffer
- * committed after it, while one is held, goes the same way, so that the queue's order is the order they reach the GPU
- * in (Metal's: a queue's buffers run in commit order). */
-- (BOOL)darwinDeferring
+/* An explicit enqueue reserves its place immediately. Later commits join the same order, including
+ * those held for an event. A queue with no outstanding reservations or events keeps the synchronous path. */
+- (BOOL)darwinReserve:(struct arc_ticket *)ticket required:(BOOL)required
 {
-	return __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) != 0;
+	if (!required && __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) == 0) return NO;
+	@synchronized (self) {
+		__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
+		arc_reserve(&_order, ticket);
+	}
+	return YES;
 }
 
-- (void)darwinDefer:(dispatch_block_t)commit
+- (BOOL)darwinCanSubmitHere:(struct arc_ticket *)ticket waits:(BOOL)waits
 {
 	@synchronized (self) {
+		return arc_can_submit_here(&_order, ticket, __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE), waits);
+	}
+}
+
+- (void)darwinDrain
+{
+	dispatch_block_t commit;
+
+	while ((commit = (dispatch_block_t)arc_next_ready(&_order)) != NULL) {
 		if (_deferred == NULL) {
 			_deferred = dispatch_queue_create("org.arcturus.engine.deferred-commits", DISPATCH_QUEUE_SERIAL);
 		}
+		dispatch_async(_deferred, ^{
+			commit();
+			__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
+		});
+		[commit release];
 	}
-	__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
-	dispatch_async(_deferred, ^{
-		commit();
+}
+
+- (void)darwinWithdraw:(struct arc_ticket *)ticket
+{
+	@synchronized (self) {
+		arc_withdraw(&_order, ticket);
 		__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
-	});
+		[self darwinDrain];
+	}
+}
+
+- (void)darwinReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit
+{
+	@synchronized (self) {
+		ticket->job = (void *)[commit copy];
+		[self darwinDrain];
+	}
+}
+
+char hm_delivery_key;
+- (dispatch_queue_t)darwinScheduleDelivery
+{
+	@synchronized (self) {
+		if (_scheduleDelivery == NULL) {
+			_scheduleDelivery = dispatch_queue_create("org.arcturus.engine.scheduled", DISPATCH_QUEUE_SERIAL);
+			dispatch_queue_set_specific(_scheduleDelivery, &hm_delivery_key, self, NULL);
+		}
+		return _scheduleDelivery;
+	}
 }
 
 @end

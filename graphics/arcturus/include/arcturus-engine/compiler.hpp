@@ -86,6 +86,7 @@ struct CompiledKernel {
     // the dispatch fills (Bindings::threadgroupBases): nir_air.h, threadgroup_bases_ubo
     uint32_t numThreadgroupArgs = 0;
     uint32_t threadgroupBasesUbo = 0;
+    bool matrix32 = false;   // a matrix kernel maps each 32 lanes of the wave to one logical group
     // the buffers whose bound addresses the kernel compares (two [[buffer]] arguments asked whether they are one): words
     // 8 + 2k, 9 + 2k of the same constant buffer, the address plus offset bound at runtimeAddressBindings[k]
     std::vector<uint32_t> runtimeAddressBindings;

@@ -1183,7 +1183,15 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         }
     }
     if (pass.stencil != nullptr) {
-        if (pass.stencil != pass.depth || !pass.stencil->info().stencil) {
+        if (pass.standaloneStencil) {
+            const Texture& s = *pass.stencil;
+            if (s.format() != PixelFormat::kDepth32FloatStencil8 || s.levels() != 1 || pass.depth == nullptr ||
+                (pass.depth != pass.stencil && (pass.depth->format() != PixelFormat::kDepth32Float || pass.depth->type() != s.type())) ||
+                s.samples() != pass.depth->samples() || s.width() != pass.depth->width() || s.height() != pass.depth->height() ||
+                pass.depthLevel != 0 || pass.depthSlice != 0) {
+                return refuse(why, "Stencil8 requires its own plane or a separate matching 2D Depth32Float at level and slice zero");
+            }
+        } else if (pass.stencil != pass.depth || !pass.stencil->info().stencil) {
             return refuse(why, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
         }
         if (pass.stencilLoad != LoadAction::kLoad && pass.stencilLoad != LoadAction::kDontCare && pass.stencilLoad != LoadAction::kClear) {
@@ -1665,6 +1673,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         if (maxIndices > 0xffffffffull) maxIndices = 0xffffffffull;
     }
+    if (draw.depthClipMode > 1) {
+        return refuse(why, "depth clip mode " + n(draw.depthClipMode) + ": MTLDepthClipMode is Clip 0 or Clamp 1");
+    }
     if (draw.cullMode > 2 || draw.winding > 1) {
         return refuse(why, "cull mode " + n(draw.cullMode) + ", winding " + n(draw.winding) + ": MTLCullMode is 0 to 2, MTLWinding 0 or 1");
     }
@@ -1825,8 +1836,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (pass.stencil != nullptr) {
             // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
             // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
-            const uint64_t sb = d.gpuAddress() + d.stencilOffset();
-            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
+            const Texture& stencil = *pass.stencil;
+            const uint64_t sb = stencil.gpuAddress() + stencil.stencilOffset();
+            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(stencil.stencilPitch() >> 6), uint32_t(stencil.stencilPlaneBytes() >> 6),
                                                     uint32_t(sb), uint32_t(sb >> 32), gmem != nullptr ? gmem->stencilBase : 0u});
         } else {
             reg(sZs, REG_A6XX_RB_STENCIL_INFO, 0);
@@ -2166,7 +2178,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // registers 0 (has_legacy_pipeline_shading_rate); GRAS_SC_CNTL for sysmem (:3351-3380); PC_PRIMITIVE_CNTL_0 0 (the
     // first vertex provokes, no restart)
     if (o.rast) {
-        reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl());
+        const bool clamp = draw.depthClipMode == 1;
+        reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl(true, true, clamp, clamp, clamp));
         reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
         reg(stream, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
@@ -2236,6 +2249,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const uint32_t depthCntl = pass.depth == nullptr ? 0u
                                    : (depthTest ? A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE : 0u) |
                                          (depthTest && draw.depth.write ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u) |
+                                         (draw.depthClipMode == 1 ? A6XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE : 0u) |
                                          A6XX_RB_DEPTH_CNTL_ZFUNC(adreno_compare_func(draw.depth.compare));
         regs(stream, REG_A6XX_RB_DEPTH_PLANE_CNTL, {A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(zmode), depthCntl});   // ..., RB_DEPTH_CNTL
         regs(stream, REG_A6XX_GRAS_SU_DEPTH_CNTL, {depthTest && pass.depth != nullptr ? A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE : 0u,
@@ -2251,7 +2265,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                     A6XX_RB_STENCIL_CONTROL_ZPASS(adreno_stencil_op(f.pass)) | A6XX_RB_STENCIL_CONTROL_ZFAIL(adreno_stencil_op(f.depthFail)) |
                     A6XX_RB_STENCIL_CONTROL_FUNC_BF(adreno_compare_func(bk.compare)) | A6XX_RB_STENCIL_CONTROL_FAIL_BF(adreno_stencil_op(bk.stencilFail)) |
                     A6XX_RB_STENCIL_CONTROL_ZPASS_BF(adreno_stencil_op(bk.pass)) | A6XX_RB_STENCIL_CONTROL_ZFAIL_BF(adreno_stencil_op(bk.depthFail)));
-            regs(stream, REG_A6XX_RB_STENCILREF, {(st.frontReference & 0xffu) | (st.backReference & 0xffu) << 8, (f.readMask & 0xffu) | (bk.readMask & 0xffu) << 8,
+            regs(stream, REG_A6XX_RB_STENCILREF, {std::min(st.frontReference, 255u) | std::min(st.backReference, 255u) << 8, (f.readMask & 0xffu) | (bk.readMask & 0xffu) << 8,
                                                   (f.writeMask & 0xffu) | (bk.writeMask & 0xffu) << 8});
         } else {
             reg(stream, REG_A6XX_RB_STENCIL_CONTROL, 0);
@@ -3045,7 +3059,14 @@ uint32_t halfBitsOf(float f) { return halfOf(f); }
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
     const FormatInfo &sf = src.info(), &df = dst.info();
-    if (sf.depth || df.depth) {
+    // The S8 plane of a D32S8 allocation, tiled like stencilClearStream's destination.
+    // Read it only into linear R8Uint buffer rows. No conversion, filtering or resolve.
+    const bool stencilRows = src.format() == PixelFormat::kX32Stencil8 && dst.format() == PixelFormat::kR8Uint &&
+                             src.type() == TextureType::k2D && dst.type() == TextureType::k2D && dst.overBufferRows() &&
+                             src.samples() == 1 && dst.samples() == 1 && srcLevel == 0 && dstLevel == 0 &&
+                             !linear && !o.rotate2d && s.w == d.w && s.h == d.h && src.buffer() != dst.buffer() &&
+                             src.gpuAddress() != src.buffer()->gpuAddress() && src.gpuAddress() % 4096 == 0 && src.bytesPerRow() % 128 == 0;
+    if ((sf.depth || df.depth) && !stencilRows) {
         return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
     }
     // A compressed texture on either side (UBWC, read and written by the 2D engine through its flag buffer as turnip's
@@ -3104,7 +3125,9 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     a3xx_color_swap srcSwap = sf.swap, dstSwap = df.swap;
     bool dstInt = df.element == kElemInt, dstUint = df.element == kElemUint;
     uint32_t ifmt;
-    switch (df.fmt6) {
+    if (stencilRows) {
+        ifmt = R2D_INT8;
+    } else switch (df.fmt6) {
     case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
         ifmt = R2D_UNORM8;
         break;
@@ -3142,8 +3165,12 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
                                             regXY(d.x + d.w - 1, d.y + d.h - 1)});
     const uint64_t from = src.levelAddress(srcLevel), to = dst.levelAddress(dstLevel);
     const a3xx_msaa_samples srcSamples = src.samples() == 4 ? MSAA_FOUR : src.samples() == 2 ? MSAA_TWO : MSAA_ONE;
-    const uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
-                             (srcSamples != MSAA_ONE && sf.element == kElemFloat ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u);
+    uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
+                       (srcSamples != MSAA_ONE && sf.element == kElemFloat ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u);
+    if (stencilRows) {
+        srcInfo = (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
+                  field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK);
+    }
     if (src.compressed()) {
         // out of a UBWC layout (r2d_src over a UBWC view, tu_clear_blit.cc:268-301; fdl6_view_init's SP_PS_2D_SRC_INFO,
         // fd6_view.c:320-332): TILE6_3, WZYX (the layout's order; the destination's swap puts a BGRA texture's back),
@@ -4479,7 +4506,7 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
 
 // every attachment of a pass, used for writing and kept until completion
 void CommandBuffer::useAttachments(const RenderPass& pass) {
-    for (const Texture* t : {pass.color0, pass.depth}) {
+    for (const Texture* t : {pass.color0, pass.depth, pass.stencil != pass.depth ? pass.stencil : nullptr}) {
         if (t == nullptr) continue;
         use(*t->buffer(), true);
         keep(t->buffer());

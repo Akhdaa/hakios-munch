@@ -838,6 +838,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
     out->numThreadgroupArgs = t.info.num_threadgroup_args;
     out->threadgroupBasesUbo = t.info.threadgroup_bases_ubo;
     out->runtimeAddressBindings.assign(t.info.runtime_address_bindings, t.info.runtime_address_bindings + t.info.num_runtime_addresses);
+    out->matrix32 = t.info.matrix32;
     return out;
 }
 
@@ -1499,6 +1500,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool spli
     if (splitGrid) w.u32(kSplitGridTag);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     if (!k.runtimeAddressBindings.empty()) w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
+    w.u32(k.matrix32 ? 32u : 0u);
     w.str(k.name);
     w.str(k.listing);
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
@@ -1556,6 +1558,9 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     if (splitGrid && r.u32() != kSplitGridTag) return nullptr;
     k->runtimeAddressBindings.resize(r.count(4));
     if (!k->runtimeAddressBindings.empty()) r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
+    const uint32_t width = r.u32();
+    if (width != 0 && width != 32) return nullptr;
+    k->matrix32 = width == 32;
     k->name = r.str();
     k->listing = r.str();
     if (!r.ok || r.p != r.end) return nullptr;

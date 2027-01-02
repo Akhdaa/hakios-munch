@@ -116,8 +116,8 @@
 		[_vsTextures[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_fsSamplers[i] release];
-		[_vsSamplers[i] release];
+		hm_slot_reset(&_fsSamplers[i]);
+		hm_slot_reset(&_vsSamplers[i]);
 	}
 	[_scratch release];
 	[_visibilityCounted release];
@@ -361,7 +361,7 @@
 		*highest = (unsigned)index + 1;
 	}
 }
-- (void)darwinSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex
+- (void)darwinSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex lod:(const float *)lod
 {
 	const char *stage = vertex ? "vertex" : "fragment";
 	if (index >= HM_MAX_SAMPLERS) {
@@ -375,15 +375,14 @@
 		snprintf(_refused, sizeof(_refused), "the %s sampler at index %lu is not this device's", stage, (unsigned long)index);
 		return;
 	}
-	ArcturusSamplerState **table = vertex ? _vsSamplers : _fsSamplers;
+	struct hm_sampler_slot *table = vertex ? _vsSamplers : _fsSamplers;
 	arcturus_engine_sampler **ptrs = vertex ? _vsSampPtr : _fsSampPtr;
 	unsigned *highest = vertex ? &_vsHighestSampler : &_fsHighestSampler;
-	if (table[index] != sampler) {
-		[sampler retain];
-		[table[index] release];
-		table[index] = sampler;
-		ptrs[index] = sampler != nil ? [(ArcturusSamplerState *)sampler darwinSampler] : NULL;
+	if (!hm_slot_bind(&table[index], sampler, lod)) {
+		snprintf(_refused, sizeof(_refused), "%s sampler %lu: %s", stage, (unsigned long)index, arcturus_engine_error());
+		return;
 	}
+	ptrs[index] = hm_slot_sampler(&table[index]);
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -393,19 +392,19 @@
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index           { [self darwinSetTexture:texture atIndex:index vertex:YES]; }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index         { [self darwinSetTexture:texture atIndex:index vertex:NO]; }
-- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self darwinSetSampler:sampler atIndex:index vertex:YES]; }
-- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self darwinSetSampler:sampler atIndex:index vertex:NO]; }
+- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self darwinSetSampler:sampler atIndex:index vertex:YES lod:NULL]; }
+- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self darwinSetSampler:sampler atIndex:index vertex:NO lod:NULL]; }
 
 - (void)setVertexSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setVertexSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self darwinSetSampler:sampler atIndex:index vertex:YES lod:lod];
 }
 
 - (void)setFragmentSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setFragmentSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self darwinSetSampler:sampler atIndex:index vertex:NO lod:lod];
 }
 
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
@@ -438,14 +437,16 @@
 
 - (void)setVertexSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setVertexSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 - (void)setFragmentSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setFragmentSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setFragmentSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 /* The SPI that binds a texture and its sampler in one message (QuartzCore's image passes send it): the two public
@@ -486,13 +487,9 @@
 	}
 }
 
-/* Clip is Metal's default and what GRAS_CL_CNTL has (near and far clip enabled); clamping is a bit nothing sets yet */
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
-	if (mode != MTLDepthClipModeClip) {
-		HM_ONCE("depth clip mode %lu (clamp) was set; step one clips, and without a depth attachment the difference is not visible\n",
-			(unsigned long)mode);
-	}
+	_pass.depth_clip_mode = (unsigned)mode;
 }
 
 /* The depth test each later draw runs (nil: Metal's default, no test). A foreign object fails the next draw by name;
@@ -910,7 +907,9 @@
 	arcturus_engine_buffer *const *vsArg = _vsBufPtr, *const *fsArg = _fsBufPtr;
 	const uint64_t *vsOffArg = _vsOffsets, *fsOffArg = _fsOffsets;
 	unsigned vsCount = _vsHighest, fsCount = _fsHighest;
-	arcturus_engine_buffer *zeroBuf = [(ArcturusDevice *)[self device] darwinZeroBuffer];
+	/* Only fill unbound constant buffers for SceneKit commonprofile shaders so genuine missing bindings (metal.refused.skip) are still refused. */
+	const char *progName = arcturus_engine_program_name(program);
+	arcturus_engine_buffer *zeroBuf = (progName != NULL && strstr(progName, "commonprofile") != NULL) ? [(ArcturusDevice *)[self device] darwinZeroBuffer] : NULL;
 	if (zeroBuf != NULL) {
 		for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
 			if (i < _vsHighest && _vsBufPtr[i] != NULL) {

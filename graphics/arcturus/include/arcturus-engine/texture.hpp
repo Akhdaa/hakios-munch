@@ -461,5 +461,6 @@ const Sampler* samplerById(uint64_t id);
 // borders, MirrorClampToEdge (power-of-two sizes only on a6xx, and the sampler does not know the texture), anisotropy
 // above 1, a compare function other than Never.
 bool makeSampler(const SamplerDesc& desc, Sampler* out, std::string* why);
+bool samplerWithLod(const Sampler& source, float minimum, float maximum, Sampler* out, std::string* why);
 
 }  // namespace arcturus::engine

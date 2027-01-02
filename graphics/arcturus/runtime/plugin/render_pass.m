@@ -126,14 +126,21 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	depth = [[d depthAttachment] texture];
 	stencil = [[d stencilAttachment] texture];
-	if (stencil != nil && stencil != depth) {
-		snprintf(why, size, "a stencil attachment (%s) that is not the depth attachment's texture; the stencil served is the S8 "
-			 "plane of the one Depth32Float_Stencil8 texture both name", class_getName(object_getClass(stencil)));
+	if (depth != nil && (![depth isKindOfClass:[ArcturusTexture class]] || [depth pixelFormat] == MTLPixelFormatStencil8)) {
+		snprintf(why, size, "the depth attachment is not a depth texture of this device");
 		return NO;
 	}
-	if (depth != nil && ![depth isKindOfClass:[ArcturusTexture class]]) {
-		snprintf(why, size, "the depth attachment is a %s, not a texture of this device", class_getName(object_getClass(depth)));
-		return NO;
+	if (stencil != nil) {
+		MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
+		const BOOL ours = [stencil isKindOfClass:[ArcturusTexture class]];
+		const BOOL combined = ours && stencil == depth && [stencil pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+		const BOOL separate = ours && [stencil pixelFormat] == MTLPixelFormatStencil8 &&
+			(depth == nil || [depth pixelFormat] == MTLPixelFormatDepth32Float);
+		if ((!combined && !separate) || [sa level] || [sa slice] || [sa depthPlane] || [sa resolveTexture] != nil) {
+			snprintf(why, size, "stencil needs the shared D32S8 texture or Stencil8 alone or beside Depth32Float, "
+				 "at level and slice zero without a stencil resolve");
+			return NO;
+		}
 	}
 	if ([d visibilityResultBuffer] != nil) {
 		/* occlusion queries: each draw's -setVisibilityResultMode:offset: counts into it (arcturus-engine's draw) */
@@ -163,7 +170,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	/* Unknown (4) is Metal's "decided later by -setColorStoreAction:"; until then it is a store, which is what sysmem does
 	 * anyway: the RB writes the memory as it draws, there is no tile to store from */
-	if (t0 == nil && depth == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
+	if (t0 == nil && depth == nil && stencil == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
 	    pass->more[3].texture == NULL && pass->more[4].texture == NULL && pass->more[5].texture == NULL && pass->more[6].texture == NULL) {
 		snprintf(why, size, "the pass has no attachment at all (no colour texture, no depth); nothing to draw into");
 		return NO;

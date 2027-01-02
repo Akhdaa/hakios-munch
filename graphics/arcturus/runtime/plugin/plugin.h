@@ -112,6 +112,7 @@
 #include <unistd.h>
 
 #include "arcturus-engine/arcturus_engine.h"
+#include "arcturus-engine/commit_order.h"
 #include "../ca_paths.h"
 
 #pragma GCC visibility push(hidden)
@@ -523,6 +524,47 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (arcturus_engine_sampler *)darwinSampler;
 @end
 
+struct hm_sampler_slot {
+	ArcturusSamplerState *state;
+	arcturus_engine_sampler *ranged;
+};
+
+static inline void
+hm_slot_reset(struct hm_sampler_slot *slot)
+{
+	if (slot->ranged != NULL) {
+		arcturus_engine_sampler_free(slot->ranged);
+		slot->ranged = NULL;
+	}
+	if (slot->state != nil) {
+		[slot->state release];
+		slot->state = nil;
+	}
+}
+
+static inline arcturus_engine_sampler *
+hm_slot_sampler(const struct hm_sampler_slot *slot)
+{
+	if (slot->ranged != NULL) return slot->ranged;
+	return slot->state != nil ? [slot->state darwinSampler] : NULL;
+}
+
+static inline BOOL
+hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const float *lod)
+{
+	if (state != nil && lod != NULL) {
+		arcturus_engine_sampler *ranged = arcturus_engine_sampler_with_lod([state darwinSampler], lod[0], lod[1]);
+		if (ranged == NULL) return NO;
+		hm_slot_reset(slot);
+		slot->ranged = ranged;
+	} else if (slot->ranged != NULL || slot->state != state) {
+		[state retain];
+		hm_slot_reset(slot);
+		slot->state = state;
+	}
+	return YES;
+}
+
 @interface ArcturusComputePipelineState : _MTLComputePipelineState {
 	ArcturusDevice *_device;
 	arcturus_engine_kernel *_kernel;
@@ -589,19 +631,26 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)darwinSpecSaid:(unsigned)why;
 @end
 
+extern char hm_delivery_key;
+
 @interface ArcturusCommandQueue : _MTLCommandQueue {
 	ArcturusDevice *_device;
 	arcturus_engine_queue *_queue;
 	NSUInteger _gpuPriority, _backgroundGPUPriority;
 	dispatch_queue_t _completionQueue;       /* only where Apple's own ivar is missing */
-	dispatch_queue_t _deferred;              /* commits held for an event, in commit order; made on the first one */
-	long _deferring;                         /* commits on _deferred not yet made (atomic) */
+	dispatch_queue_t _deferred;              /* submissions held for an event or an earlier reservation */
+	dispatch_queue_t _scheduleDelivery;      /* serial handler delivery independent of the submission worker */
+	struct arc_order _order;
+	long _deferring;                         /* reservations and pending submissions (atomic) */
 }
 - (instancetype)initWithDarwinDevice:(ArcturusDevice *)device descriptor:(id)descriptor;
 - (arcturus_engine_queue *)darwinQueue;
 - (dispatch_queue_t)darwinCompletionQueue;
-- (BOOL)darwinDeferring;
-- (void)darwinDefer:(dispatch_block_t)commit;
+- (BOOL)darwinReserve:(struct arc_ticket *)ticket required:(BOOL)required;
+- (BOOL)darwinCanSubmitHere:(struct arc_ticket *)ticket waits:(BOOL)waits;
+- (void)darwinWithdraw:(struct arc_ticket *)ticket;
+- (void)darwinReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit;
+- (dispatch_queue_t)darwinScheduleDelivery;
 @end
 
 @interface ArcturusCommandBuffer : _MTLCommandBuffer {
@@ -609,7 +658,10 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	arcturus_engine_cb *_cb;
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
-	BOOL _committed;
+	BOOL _committed, _enqueued;
+	unsigned _inlinePending;                 /* sole reservation, published once on submission or early completion */
+	struct arc_ticket _ticket;
+	dispatch_group_t _scheduledGroup;        /* scheduled handlers for a queued submission */
 	BOOL _completedTaken;                    /* (under @synchronized) darwinCompletedNow has taken _completed: a handler now is run at once */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
@@ -635,6 +687,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (void)darwinDrawsInto:(MTLRenderPassDescriptor *)descriptor;
 - (arcturus_engine_cb *)darwinCommandBuffer;
 - (double)darwinCreatedAt;
+- (double)darwinCommittedAt;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -667,7 +720,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	unsigned _highest;                          /* one past the highest index bound */
 	ArcturusTexture *_textures[HM_MAX_TEXTURES];         /* by Metal texture index: a sampled texture or an image, the kernel decides */
 	unsigned _highestTexture;
-	ArcturusSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
+	struct hm_sampler_slot _samplers[HM_MAX_SAMPLERS];   /* by Metal sampler index */
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
@@ -705,12 +758,12 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
 	ArcturusTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
-	ArcturusSamplerState *_fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
+	struct hm_sampler_slot _fsSamplers[HM_MAX_SAMPLERS];   /* ... and [[sampler(n)]] */
 	arcturus_engine_texture *_fsTexPtr[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *_fsSampPtr[HM_MAX_SAMPLERS];
 	unsigned _fsHighestTexture, _fsHighestSampler;
 	ArcturusTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
-	ArcturusSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
+	struct hm_sampler_slot _vsSamplers[HM_MAX_SAMPLERS];
 	arcturus_engine_texture *_vsTexPtr[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *_vsSampPtr[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;

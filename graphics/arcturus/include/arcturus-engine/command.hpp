@@ -90,8 +90,13 @@ public:
     void enqueue();
     void commit();
     void waitUntilCompleted();
-    // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
+    // how long the GPU had it: from commit to the fence, in nanoseconds
     int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
+    // Absolute host uptime observations for Metal. Published via finish's atomic status.
+    struct HostTimes { uint64_t submit = 0, accepted = 0, fence = 0; };
+    struct DeviceTimes { uint64_t start = 0, end = 0; bool sampled = false; };
+    DeviceTimes deviceTimes() const { return status() == kCompleted ? deviceTimes_ : DeviceTimes{}; }
+    HostTimes hostTimes() const { return status() == kCompleted ? hostTimes_ : HostTimes{}; }
 
     // --- the blit encoder's work, recorded into this command buffer ---
     bool copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length);
@@ -180,7 +185,8 @@ public:
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
-    void setProfile(bool on) { profile_ = on; }
+    void setProfile(bool on);
+    void setGpuTiming(bool on);
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
     // draws of a heavy frame are heavy is read off these (metal_fps=draws).
@@ -300,6 +306,7 @@ private:
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
     std::unordered_map<uint64_t, uint32_t> ordinals_;   // passes opened so far into each kind of target
+    bool counterPair_ = false;         // two slots at 2*kMaxProfiled..+1 bracket the whole stream
     std::vector<PassTime> profiled_;   // as recorded; us filled in by passTimes from the stamps
     std::shared_ptr<Buffer> profileStamps_;
     // the counter into stamp slot SLOT (two a pass: start, end), when profiling and there is room
@@ -572,6 +579,16 @@ private:
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
+    HostTimes hostTimes_{};
+    DeviceTimes deviceTimes_{};
+};
+
+// Pair the 19.2 MHz counter with uptime observations on one queue's serial waiter.
+class QueueClock {
+public:
+    CommandBuffer::DeviceTimes observe(CommandBuffer::HostTimes host, uint64_t start, uint64_t end);
+private:
+    uint64_t tick_ = 0, uptime_ = 0, previous_ = 0;
 };
 
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
@@ -693,6 +710,7 @@ private:
     std::unordered_map<uint64_t, Touched> touched_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
+    QueueClock clock_;   // used by waiter() only
     // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
     // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;
