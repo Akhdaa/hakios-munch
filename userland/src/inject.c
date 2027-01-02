@@ -749,6 +749,8 @@ my_function_uniform(void *context, unsigned index, size_t components, size_t cou
 	orig_function_uniform(context, index, components, count, values);
 }
 
+#include "replay_copy.h"
+
 static void
 window_server_fixes(void)
 {
@@ -2944,6 +2946,7 @@ hakios_init(void)
 		}
 		opengl_es();
 		window_server_fixes();
+		if (!has_boot_arg(arguments, "replay_display=0")) rp_install(length);
 		/*
 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the
